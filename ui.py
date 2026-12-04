@@ -14,6 +14,7 @@ get_tv_channel: Optional[Callable] = None
 repost_panel: Optional[Callable] = None
 update_panel: Optional[Callable] = None
 is_current_panel_message: Optional[Callable[[int], bool]] = None
+STREAM_SKIP_IN_PROGRESS = False
 
 
 async def ensure_live_panel(inter: discord.Interaction) -> bool:
@@ -1124,7 +1125,7 @@ class MainControlView(View):
             elif cid == "tv_skip":
                 item.label = "⏭ Next" if is_stream else "⏭"
                 item.style = discord.ButtonStyle.success if is_stream else discord.ButtonStyle.secondary
-                item.disabled = not bool(core.tv.current_show)
+                item.disabled = (not bool(core.tv.current_show)) or (is_stream and STREAM_SKIP_IN_PROGRESS)
 
             elif cid == "tv_add_stream":
                 item.label = "➕ Add"
@@ -1309,6 +1310,8 @@ class MainControlView(View):
         row=0,
     )
     async def next_ep(self, inter: discord.Interaction, btn: Button) -> None:
+        global STREAM_SKIP_IN_PROGRESS
+
         if not await ensure_live_panel(inter):
             return
 
@@ -1317,8 +1320,18 @@ class MainControlView(View):
             return
 
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
-            await inter.response.defer()
-            played_next = await core.tv._play_next_queue_item(resume_previous=False)
+            if STREAM_SKIP_IN_PROGRESS:
+                await inter.response.send_message("Skip is already in progress.", ephemeral=True)
+                return
+
+            STREAM_SKIP_IN_PROGRESS = True
+            await inter.response.edit_message(embed=build_embed(), view=MainControlView().sync_state())
+
+            try:
+                played_next = await core.tv._play_next_queue_item(resume_previous=False)
+            finally:
+                STREAM_SKIP_IN_PROGRESS = False
+
             if update_panel is not None:
                 await update_panel()
             if played_next:
