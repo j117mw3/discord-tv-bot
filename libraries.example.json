@@ -6,10 +6,17 @@
       "enabled": true
     },
     {
-      "name": "NAS Shows",
+      "name": "Mounted NAS",
       "path": "/mnt/shows",
       "enabled": false,
       "require_mount": true
+    },
+    {
+      "name": "HTTP-backed Library",
+      "path": "/mnt/archive",
+      "enabled": false,
+      "require_mount": true,
+      "playback_url_base": "https://media.example.com/Shows/"
     }
   ]
 }

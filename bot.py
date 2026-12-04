@@ -219,6 +219,9 @@ def _queue_state_signature() -> tuple:
 def _build_panel_state_signature() -> tuple:
     return (
         bool(core.PANEL_HIDDEN),
+        bool(getattr(core, "INTRODB_SKIP_ENABLED", False)),
+        bool(getattr(core, "INTRODB_SKIP_INTROS", False)),
+        bool(getattr(core, "INTRODB_SKIP_OUTROS", False)),
         core.tv.current_media_kind,
         core.tv.current_show,
         core.tv.get_current_ep_index(),
@@ -488,6 +491,8 @@ async def on_ready() -> None:
     shows = core.get_shows()
 
     core.PANEL_HIDDEN = state.get("panel_hidden", False)
+    if "introdb_skip_enabled" in state:
+        core.set_introdb_skip_enabled(bool(state.get("introdb_skip_enabled")))
 
     if state.get("media_kind", core.MEDIA_KIND_SHOW) == core.MEDIA_KIND_STREAM:
         await _restore_stream_state(state)

@@ -1,24 +1,25 @@
-# Discord TV Bot 8.1.0
+# Discord TV Bot 9.0.0
 
-## Multiple libraries and network storage
+## Automatic intro and outro skipping with TheIntroDB
 
-This release replaces the single show root with a configurable library list suitable for local disks, SMB/NAS mounts, and remote-backed media.
+Version 9 adds episode matching and segment lookup through TheIntroDB, then monitors local playback and skips configured segments automatically.
 
 ### Highlights
 
-- Copy `libraries.example.json` to `libraries.json`, then configure multiple named libraries or use environment variables.
-- Enable or disable individual libraries without changing code.
-- Mark network libraries with `require_mount` so an unavailable mount is not treated as an empty library.
-- Map scanned media to a `playback_url_base` when files should play through HTTP instead of the mounted path.
-- Refresh library availability in the background and keep show identity stable across roots.
-- Improve UI labels and counts for multi-library browsing.
+- Match local show/season/episode names to external IDs using metadata, cached lookups, and fallbacks.
+- Fetch intro, recap, credits, and preview segments from TheIntroDB.
+- Cache positive and empty responses to reduce repeated API traffic.
+- Toggle automatic segment skipping from the Discord show browser.
+- Preserve the feature state in the normal bot state file.
+- Continue to support multiple local, mounted, and HTTP-backed libraries from 8.1.0.
 
-### Upgrade notes
+### Breaking/upgrade notes
 
-- Existing `TV_SHOWS_PATH` configurations continue to work as a fallback.
-- Review `libraries.json` before launch and remove example paths that do not belong to your system.
-- State files are compatible with 8.0.0, but shows moved between roots may be rediscovered under their configured library.
+- This folder was corrected from the old local name `9.0.1` to `9.0.0`; it is the first 9.x release.
+- Set `THEINTRODB_API_KEY` if your TheIntroDB access requires a key. The bot still plays normally when lookup is unavailable.
+- Automatic skips depend on accurate episode naming and database coverage; unmatched episodes are left untouched.
+- Back up your state JSON before moving from 8.x.
 
 ### Install and run
 
-Install with `python -m pip install -r requirements.txt`, copy and configure `libraries.example.json`, set `TV_BOT_TOKEN` and `TV_CHANNEL_ID`, then run the Windows or Linux launcher.
+Install with `python -m pip install -r requirements.txt`, copy `libraries.example.json` to `libraries.json`, set `TV_BOT_TOKEN`, `TV_CHANNEL_ID`, and any optional TheIntroDB variables, then run the appropriate launcher.

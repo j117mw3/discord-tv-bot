@@ -16,6 +16,10 @@ import discord
 import vlc
 
 import platform_runtime
+try:
+    import introdb as introdb_tools
+except Exception:
+    introdb_tools = None
 from yt import yt_core as yt_tools
 from sptfy import sptfy_core as spotify_tools
 
@@ -145,6 +149,18 @@ SPOTIFY_COLLECTION_QUEUE_AHEAD = PLAYLIST_QUEUE_AHEAD
 SPOTIFY_COLLECTION_INITIAL_WINDOW = SPOTIFY_COLLECTION_QUEUE_AHEAD + 1
 spotify_tools.set_lyrics_buffer(SPOTIFY_LOAD_BUFFER_SECONDS) 
 KARAOKE_ENABLED = True                         # <-- NEW: turn lyrics on/off
+
+# TheIntroDB auto-skip settings. These are deliberately show-only. Streams,
+# YouTube, and Spotify never enter the skip monitor.
+INTRODB_SKIP_ENABLED = _env_flag("TV_INTRODB_ENABLED", True)
+INTRODB_SKIP_INTROS = _env_flag("TV_INTRODB_SKIP_INTROS", True)
+INTRODB_SKIP_OUTROS = _env_flag("TV_INTRODB_SKIP_OUTROS", True)
+INTRODB_SKIP_RECAPS = _env_flag("TV_INTRODB_SKIP_RECAPS", False)
+INTRODB_SKIP_PREVIEWS = _env_flag("TV_INTRODB_SKIP_PREVIEWS", False)
+INTRODB_POLL_INTERVAL = max(0.25, _env_float("TV_INTRODB_POLL_SECONDS", 1.0))
+INTRODB_SEEK_PAST_MS = max(0, int(_env_float("TV_INTRODB_SEEK_PAST_MS", 500)))
+INTRODB_MIN_SEGMENT_MS = max(1000, int(_env_float("TV_INTRODB_MIN_SEGMENT_MS", 1500)))
+
 ARTWORK_NAMES = [
     "poster.jpg", "poster.png", "folder.jpg", "folder.png",
     "banner.jpg", "banner.png", "fanart.jpg", "fanart.png",
@@ -222,6 +238,7 @@ def save_state(player: "TVPlayer") -> None:
         "shuffle_mode": player.shuffle_mode,
         "position_ms": pos_ms,
         "panel_hidden": PANEL_HIDDEN,
+        "introdb_skip_enabled": bool(INTRODB_SKIP_ENABLED),
         "stream_category": player.current_stream_category or "",
         "stream_name": player.current_stream_name or "",
         "stream_title": player.current_stream_title or "",
@@ -278,6 +295,9 @@ def load_state() -> dict:
 
     panel_hidden = raw.get("panel_hidden", False)
     state["panel_hidden"] = bool(panel_hidden)
+
+    introdb_skip_enabled = raw.get("introdb_skip_enabled", INTRODB_SKIP_ENABLED)
+    state["introdb_skip_enabled"] = bool(introdb_skip_enabled)
 
     stream_category = raw.get("stream_category", "")
     state["stream_category"] = stream_category if isinstance(stream_category, str) else ""
@@ -3069,6 +3089,10 @@ class TVPlayer:
         self._pending_spotify_audio_start_url: str = ""
         self._pending_spotify_audio_started_at: float = 0.0
         self._force_fresh_spotify_audio_on_next_start: bool = False
+        self._introdb_skip_task: Optional[Any] = None
+        self._introdb_skip_token: int = 0
+        self._introdb_current_key: str = ""
+        self._introdb_skipped_segment_keys: set[str] = set()
         self._recreate_player(stream_mode=False)
 
     def _capture_resume_from_current_show(self) -> None:
@@ -3148,6 +3172,222 @@ class TVPlayer:
         except RuntimeError:
             log.debug("Could not schedule panel progress updater: no running event loop")
 
+    def _cancel_introdb_skip_monitor(self) -> None:
+        self._introdb_skip_token += 1
+        task = self._introdb_skip_task
+        self._introdb_skip_task = None
+        self._introdb_current_key = ""
+        self._introdb_skipped_segment_keys.clear()
+        if task is not None:
+            try:
+                if hasattr(task, "done") and not task.done():
+                    task.cancel()
+                elif hasattr(task, "cancel"):
+                    task.cancel()
+            except Exception:
+                pass
+
+    def _introdb_segment_enabled(self, segment_type: str) -> bool:
+        value = str(segment_type or "").strip().lower()
+        if value == "intro":
+            return bool(INTRODB_SKIP_INTROS)
+        if value == "recap":
+            return bool(INTRODB_SKIP_RECAPS)
+        if value == "credits":
+            return bool(INTRODB_SKIP_OUTROS)
+        if value == "preview":
+            return bool(INTRODB_SKIP_PREVIEWS)
+        return False
+
+    def _restart_introdb_skip_monitor(self) -> None:
+        self._cancel_introdb_skip_monitor()
+
+        if not INTRODB_SKIP_ENABLED:
+            return
+        if introdb_tools is None:
+            return
+        if self.current_media_kind != MEDIA_KIND_SHOW:
+            return
+        if not self.current_show or not self.episodes:
+            return
+        if self.current_index < 0 or self.current_index >= len(self.episodes):
+            return
+
+        episode_path = self.episodes[self.current_index]
+        show_name = str(self.current_show or "")
+        episodes_snapshot = list(self.episodes)
+        episode_index = int(self.current_index)
+
+        self._introdb_skip_token += 1
+        token = self._introdb_skip_token
+        coro = self._introdb_skip_loop(token, show_name, episode_path, episodes_snapshot, episode_index)
+
+        if self._loop and self._loop.is_running():
+            self._introdb_skip_task = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._introdb_skip_task = loop.create_task(coro)
+        except RuntimeError:
+            log.debug("Could not schedule TheIntroDB auto-skip monitor: no running event loop")
+
+    def _introdb_same_episode(self, token: int, show_name: str, episode_path: Path, episode_index: int) -> bool:
+        if token != self._introdb_skip_token:
+            return False
+        if self.current_media_kind != MEDIA_KIND_SHOW:
+            return False
+        if str(self.current_show or "") != show_name:
+            return False
+        if int(self.current_index) != int(episode_index):
+            return False
+        if not self.episodes or episode_index < 0 or episode_index >= len(self.episodes):
+            return False
+        try:
+            return Path(self.episodes[episode_index]).resolve(strict=False) == Path(episode_path).resolve(strict=False)
+        except Exception:
+            return str(self.episodes[episode_index]) == str(episode_path)
+
+    async def _introdb_skip_loop(
+        self,
+        token: int,
+        show_name: str,
+        episode_path: Path,
+        episodes_snapshot: List[Path],
+        episode_index: int,
+    ) -> None:
+        if introdb_tools is None:
+            return
+
+        # Let VLC report duration first; TheIntroDB can use it for better matching.
+        duration_ms = 0
+        for _ in range(8):
+            if not self._introdb_same_episode(token, show_name, episode_path, episode_index):
+                return
+            try:
+                duration_ms = max(0, int(self.get_length_ms()))
+            except Exception:
+                duration_ms = 0
+            if duration_ms > 0:
+                break
+            await asyncio.sleep(0.5)
+
+        try:
+            lookup = await asyncio.to_thread(
+                introdb_tools.get_segments_for_episode,
+                show_name,
+                episode_path,
+                episodes_snapshot,
+                episode_index,
+                duration_ms,
+            )
+        except Exception as e:
+            log.debug("TheIntroDB lookup failed for %s: %s", episode_path, e)
+            return
+
+        if not self._introdb_same_episode(token, show_name, episode_path, episode_index):
+            return
+
+        segments = lookup.get("segments") if isinstance(lookup, dict) else []
+        if not isinstance(segments, list) or not segments:
+            reason = str(lookup.get("reason") or "no_segments") if isinstance(lookup, dict) else "no_segments"
+            log.debug("TheIntroDB: no skip segments for %s (%s)", episode_path.name, reason)
+            return
+
+        enabled_segments = [
+            segment for segment in segments
+            if isinstance(segment, dict) and self._introdb_segment_enabled(str(segment.get("type") or ""))
+        ]
+        if not enabled_segments:
+            return
+
+        episode_data = lookup.get("episode") if isinstance(lookup, dict) else {}
+        if isinstance(episode_data, dict):
+            log.info(
+                "TheIntroDB ready for %s S%sE%s: %d segment(s)",
+                show_name,
+                episode_data.get("season", "?"),
+                episode_data.get("episode", "?"),
+                len(enabled_segments),
+            )
+        else:
+            log.info("TheIntroDB ready for %s: %d segment(s)", show_name, len(enabled_segments))
+
+        while self._introdb_same_episode(token, show_name, episode_path, episode_index):
+            await asyncio.sleep(INTRODB_POLL_INTERVAL)
+
+            if not self._introdb_same_episode(token, show_name, episode_path, episode_index):
+                return
+            if self.is_paused():
+                continue
+
+            try:
+                current_ms = int(self.get_time_ms())
+                length_ms = int(self.get_length_ms())
+            except Exception:
+                continue
+
+            if current_ms < 0:
+                continue
+
+            for segment in enabled_segments:
+                seg_type = str(segment.get("type") or "").strip().lower()
+                start_ms = int(segment.get("start_ms") or 0)
+                raw_end = segment.get("end_ms")
+                end_ms = int(raw_end) if raw_end is not None else None
+                segment_key = str(segment.get("key") or f"{seg_type}:{start_ms}:{end_ms}")
+
+                if segment_key in self._introdb_skipped_segment_keys:
+                    continue
+                if current_ms < start_ms:
+                    continue
+                if end_ms is not None and current_ms >= max(start_ms, end_ms - 250):
+                    continue
+
+                if seg_type in {"intro", "recap"}:
+                    if end_ms is None:
+                        continue
+                    if end_ms - start_ms < INTRODB_MIN_SEGMENT_MS:
+                        continue
+                    target_ms = end_ms + INTRODB_SEEK_PAST_MS
+                    if length_ms > 0:
+                        target_ms = min(target_ms, max(0, length_ms - 1000))
+                    if target_ms <= current_ms:
+                        continue
+
+                    self._introdb_skipped_segment_keys.add(segment_key)
+                    with self._vlc_lock:
+                        if self.player is not None:
+                            self.player.set_time(target_ms)
+                    log.info(
+                        "TheIntroDB auto-skipped %s for %s: %s -> %s",
+                        seg_type,
+                        episode_path.name,
+                        format_ms(current_ms),
+                        format_ms(target_ms),
+                    )
+                    save_state(self)
+                    await _update_panel_safe()
+                    break
+
+                if seg_type in {"credits", "preview"}:
+                    if length_ms > 0 and start_ms >= length_ms - 1500:
+                        continue
+                    if end_ms is not None and end_ms - start_ms < INTRODB_MIN_SEGMENT_MS:
+                        continue
+
+                    self._introdb_skipped_segment_keys.add(segment_key)
+                    log.info(
+                        "TheIntroDB auto-skipped %s/outro for %s at %s",
+                        seg_type,
+                        episode_path.name,
+                        format_ms(current_ms),
+                    )
+                    async with player_lock:
+                        if self._introdb_same_episode(token, show_name, episode_path, episode_index):
+                            self.next_episode()
+                    return
+
     def _reset_to_idle_state(self) -> None:
         self.current_media_kind = MEDIA_KIND_SHOW
         self.current_show = None
@@ -3166,6 +3406,7 @@ class TVPlayer:
         self._ignore_stream_end_until = 0.0
         self._cancel_stream_start_watchdog()
         self._cancel_panel_progress_updates()
+        self._cancel_introdb_skip_monitor()
         self._spotify_duration_ms = 0
         self._spotify_started_at = 0.0
         self._pending_spotify_audio_start_url = ""
@@ -3500,6 +3741,7 @@ class TVPlayer:
 
         old_idx = self.current_index
         self.current_index = actual_idx
+        self._restart_introdb_skip_monitor()
         ep_name = self.get_current_ep_name() or ""
         shows = get_shows()
 
@@ -4032,6 +4274,7 @@ class TVPlayer:
         self._stamp_nav()
         self.list_player.play_item_at_index(self.current_index)
         self._set_fullscreen()
+        self._restart_introdb_skip_monitor()
         self._restart_panel_progress_updates()
         save_state(self)
 
@@ -4088,6 +4331,7 @@ class TVPlayer:
             self._stamp_nav()
             self.list_player.play_item_at_index(self.current_index)
             self._set_fullscreen()
+            self._restart_introdb_skip_monitor()
 
             log.info(
                 "Playing: %s — ep %d/%d",
@@ -4302,6 +4546,7 @@ class TVPlayer:
             else:
                 normalized_source_type = STREAM_SOURCE_DIRECT
 
+        self._cancel_introdb_skip_monitor()
         self.current_media_kind = MEDIA_KIND_STREAM
         self.current_show = f"Stream · {STREAM_LOADING_TITLE}"
         self.current_stream_category = display_category
@@ -4334,6 +4579,7 @@ class TVPlayer:
     ) -> None:
         if self.current_media_kind == MEDIA_KIND_SHOW:
             self._capture_resume_from_current_show()
+        self._cancel_introdb_skip_monitor()
         self.last_error = None
         self._vlc_advanced = False
         self._started_playback = False
@@ -4721,3 +4967,30 @@ class TVPlayer:
 
 
 tv = TVPlayer()
+
+
+def set_introdb_skip_enabled(enabled: bool) -> bool:
+    """Turn TheIntroDB show auto-skip on/off at runtime and restart the monitor safely."""
+    global INTRODB_SKIP_ENABLED
+
+    INTRODB_SKIP_ENABLED = bool(enabled)
+
+    try:
+        if INTRODB_SKIP_ENABLED:
+            tv._restart_introdb_skip_monitor()
+        else:
+            tv._cancel_introdb_skip_monitor()
+    except Exception as e:
+        log.debug("Could not refresh TheIntroDB skip monitor after toggle: %s", e)
+
+    try:
+        save_state(tv)
+    except Exception:
+        pass
+
+    return INTRODB_SKIP_ENABLED
+
+
+def toggle_introdb_skip_enabled() -> bool:
+    """Toggle TheIntroDB show auto-skip and return the new enabled state."""
+    return set_introdb_skip_enabled(not bool(INTRODB_SKIP_ENABLED))

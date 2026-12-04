@@ -1211,6 +1211,22 @@ def build_embed() -> discord.Embed:
         e.add_field(name="⚠️ Error", value=core.tv.last_error[:200], inline=False)
 
     footer = core.library_stats()
+    if (
+        not is_stream
+        and getattr(core, "INTRODB_SKIP_ENABLED", False)
+        and getattr(core, "introdb_tools", None) is not None
+    ):
+        intro_bits = []
+        if getattr(core, "INTRODB_SKIP_INTROS", False):
+            intro_bits.append("intro")
+        if getattr(core, "INTRODB_SKIP_OUTROS", False):
+            intro_bits.append("outro")
+        if getattr(core, "INTRODB_SKIP_RECAPS", False):
+            intro_bits.append("recap")
+        if getattr(core, "INTRODB_SKIP_PREVIEWS", False):
+            intro_bits.append("preview")
+        if intro_bits:
+            footer += "  ·  TheIntroDB auto-skip: " + "/".join(intro_bits)
     if core.tv.shuffle_mode == core.SHUFFLE_EPISODES and not is_stream:
         footer += "  ·  Random episode in current show"
     elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS and not is_stream:
@@ -1303,6 +1319,47 @@ async def _edit_component_message_safely(
         except Exception:
             pass
         return False
+
+
+class HistoryView(View):
+    def __init__(self, page: int = 0) -> None:
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
+        self.page = max(0, int(page or 0))
+
+        entries, total_pages = _history_page_entries(self.page)
+
+        for idx, entry in enumerate(entries, start=1):
+            btn = Button(label=str(idx), style=discord.ButtonStyle.primary, row=0)
+            btn.callback = self._make_entry_cb(entry)
+            self.add_item(btn)
+
+        if self.page > 0:
+            prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=1)
+            prev_btn.callback = self._make_page_cb(self.page - 1)
+            self.add_item(prev_btn)
+
+        if self.page < total_pages - 1:
+            next_btn = Button(label="➡", style=discord.ButtonStyle.secondary, row=1)
+            next_btn.callback = self._make_page_cb(self.page + 1)
+            self.add_item(next_btn)
+
+    def _make_entry_cb(self, entry: dict[str, Any]):
+        async def cb(inter: discord.Interaction) -> None:
+            await _play_history_entry(inter, dict(entry))
+        return cb
+
+    def _make_page_cb(self, new_page: int):
+        async def cb(inter: discord.Interaction) -> None:
+            if not await _defer_component_interaction_safely(inter, "history page"):
+                return
+            await _edit_component_message_safely(
+                inter,
+                action_name="history page",
+                embed=history_browser_embed(new_page),
+                view=HistoryView(new_page),
+                attachments=[],
+            )
+        return cb
 
 
 class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
@@ -2515,6 +2572,8 @@ def show_browser_embed(
     )
     if core.tv.current_show and not queue_mode:
         footer += "  ·  ▶ = current show"
+    if not queue_mode:
+        footer += "  ·  Intro button: green = watch intros, red = skip intros/outros"
     e.set_footer(text=footer)
     return e
 
@@ -2650,18 +2709,23 @@ class ShowBrowserView(View):
             suggestions_btn = Button(label="💡 Suggestions", style=discord.ButtonStyle.secondary, row=nav_row)
             suggestions_btn.callback = self._open_suggestions
             self.add_item(suggestions_btn)
+
+            intro_style = discord.ButtonStyle.danger if getattr(core, "INTRODB_SKIP_ENABLED", False) else discord.ButtonStyle.success
+            intro_btn = Button(label="Intro", style=intro_style, row=nav_row)
+            intro_btn.callback = self._toggle_intro_skip
+            self.add_item(intro_btn)
         else:
             add_stream_btn = Button(label="➕ Add Stream", style=discord.ButtonStyle.primary, row=nav_row)
             add_stream_btn.callback = self._open_add_stream
             self.add_item(add_stream_btn)
 
         if page > 0:
-            prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
+            prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=nav_row)
             prev_btn.callback = self._make_page_cb(page - 1)
             self.add_item(prev_btn)
 
         if page < total_pg - 1:
-            next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=nav_row)
+            next_btn = Button(label="➡", style=discord.ButtonStyle.secondary, row=nav_row)
             next_btn.callback = self._make_page_cb(page + 1)
             self.add_item(next_btn)
 
@@ -2678,6 +2742,34 @@ class ShowBrowserView(View):
                 attachments=[],
             )
         return cb
+
+    async def _toggle_intro_skip(self, inter: discord.Interaction) -> None:
+        if not await _defer_component_interaction_safely(inter, "toggle intro skip"):
+            return
+
+        toggler = getattr(core, "toggle_introdb_skip_enabled", None)
+        if callable(toggler):
+            enabled = bool(toggler())
+        else:
+            core.INTRODB_SKIP_ENABLED = not bool(getattr(core, "INTRODB_SKIP_ENABLED", False))
+            enabled = bool(core.INTRODB_SKIP_ENABLED)
+
+        shows = core.get_shows()
+        if update_panel is not None:
+            await update_panel()
+
+        status = "Intro skips are ON" if enabled else "Intros will play normally"
+        color_note = "red = skipping" if enabled else "green = watching intros"
+        embed = show_browser_embed(shows, self.page, queue_mode=self.queue_mode)
+        embed.add_field(name="Intro", value=f"**{status}**  ·  {color_note}", inline=False)
+
+        await _edit_component_message_safely(
+            inter,
+            action_name="toggle intro skip",
+            embed=embed,
+            view=ShowBrowserView(shows, self.page, queue_mode=self.queue_mode),
+            attachments=[],
+        )
 
     async def _open_suggestions(self, inter: discord.Interaction) -> None:
         if not await _defer_component_interaction_safely(inter, "open suggestions"):
@@ -3090,12 +3182,12 @@ class EpisodeBrowserView(View):
             self.add_item(back_btn)
 
         if page > 0:
-            prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
+            prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=nav_row)
             prev_btn.callback = self._make_page_cb(page - 1)
             self.add_item(prev_btn)
 
         if end < len(episodes):
-            next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=nav_row)
+            next_btn = Button(label="➡", style=discord.ButtonStyle.secondary, row=nav_row)
             next_btn.callback = self._make_page_cb(page + 1)
             self.add_item(next_btn)
 
@@ -3290,12 +3382,12 @@ class StreamCategoryBrowserView(View):
         self.add_item(add_btn)
 
         if page > 0:
-            prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=1)
+            prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=1)
             prev_btn.callback = self._make_page_cb(page - 1)
             self.add_item(prev_btn)
 
         if end < len(categories):
-            next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=1)
+            next_btn = Button(label="➡", style=discord.ButtonStyle.secondary, row=1)
             next_btn.callback = self._make_page_cb(page + 1)
             self.add_item(next_btn)
 
@@ -3659,12 +3751,12 @@ class StreamBrowserView(View):
         self.add_item(add_btn)
 
         if page > 0:
-            prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=1)
+            prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=1)
             prev_btn.callback = self._make_page_cb(page - 1)
             self.add_item(prev_btn)
 
         if end < len(streams):
-            next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=1)
+            next_btn = Button(label="➡", style=discord.ButtonStyle.secondary, row=1)
             next_btn.callback = self._make_page_cb(page + 1)
             self.add_item(next_btn)
 
