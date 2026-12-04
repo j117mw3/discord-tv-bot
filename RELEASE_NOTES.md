@@ -1,12 +1,8 @@
-# 9.0.6 - English audio selection
-
-### Added
-
-- Adds audio track selection for supported media sources.
+# 9.0.7 - Reliable YouTube backward seeking
 
 ### Fixed
 
-- Improves selection of English audio during playback.
+- Improves backward seeking for retained YouTube streams while preserving the active playback session.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.

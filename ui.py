@@ -2433,18 +2433,18 @@ class SeekToModal(discord.ui.Modal, title="Go To Position"):
             await inter.response.send_message(str(e), ephemeral=True)
             return
 
+        await inter.response.defer()
         try:
-            async with core.player_lock:
-                new_position = core.tv.seek_to_ms(target_ms)
+            new_position = await core.tv.async_seek_to_ms(target_ms)
         except Exception as e:
-            await inter.response.edit_message(
+            await inter.edit_original_response(
                 embed=build_seek_embed(error=str(e)),
                 view=SeekControlView(self.owner_id),
                 attachments=[],
             )
             return
 
-        await inter.response.edit_message(
+        await inter.edit_original_response(
             embed=build_seek_embed(
                 notice=f"Moved to {core.format_ms(new_position)}.",
                 position_override_ms=new_position,
@@ -2476,8 +2476,7 @@ class SeekControlView(View):
     async def _seek_relative(self, inter: discord.Interaction, seconds: int) -> None:
         await inter.response.defer()
         try:
-            async with core.player_lock:
-                new_position = core.tv.seek_relative(seconds)
+            new_position = await core.tv.async_seek_relative(seconds)
             notice = f"Moved to {core.format_ms(new_position)}."
             embed = build_seek_embed(notice=notice, position_override_ms=new_position)
         except Exception as e:
