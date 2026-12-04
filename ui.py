@@ -4,14 +4,17 @@ import random
 import time
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
+
 import discord
 from discord.ui import Button, Select, View
+
 import core
 
 get_tv_channel: Optional[Callable] = None
 repost_panel: Optional[Callable] = None
 update_panel: Optional[Callable] = None
 is_current_panel_message: Optional[Callable[[int], bool]] = None
+
 
 async def ensure_live_panel(inter: discord.Interaction) -> bool:
     if is_current_panel_message is None:
@@ -36,16 +39,19 @@ async def ensure_live_panel(inter: discord.Interaction) -> bool:
 
     return False
 
+
 MODE_LABELS = {
     core.SHUFFLE_OFF: "Normal",
     core.SHUFFLE_EPISODES: "Shuffle Episodes",
     core.SHUFFLE_SHOWS: "Random",
 }
+
 COLOR_BROWSE = 0x5865F2
 COLOR_QUEUE = 0x57F287
 COLOR_PAUSED = 0xF0A500
 COLOR_ERROR = 0xE74C3C
 COLOR_INFO = 0x2B2D31
+
 
 async def _play_stream_async(
     category: str,
@@ -61,6 +67,7 @@ async def _play_stream_async(
             stream_url,
             source_type,
         )
+
 
 def _load_history_entries() -> List[dict[str, Any]]:
     loaders = [
@@ -85,6 +92,7 @@ def _load_history_entries() -> List[dict[str, Any]]:
 
     return []
 
+
 def _history_entry_show_name(entry: dict[str, Any]) -> str:
     return str(
         entry.get("show_name")
@@ -94,6 +102,7 @@ def _history_entry_show_name(entry: dict[str, Any]) -> str:
         or "Unknown Show"
     )
 
+
 def _history_entry_episode_name(entry: dict[str, Any]) -> str:
     return str(
         entry.get("episode_name")
@@ -102,6 +111,7 @@ def _history_entry_episode_name(entry: dict[str, Any]) -> str:
         or entry.get("label")
         or "Unknown Episode"
     )
+
 
 def _history_entry_episode_index(entry: dict[str, Any]) -> int:
     raw = entry.get("episode_index")
@@ -115,9 +125,11 @@ def _history_entry_episode_index(entry: dict[str, Any]) -> int:
     except Exception:
         return 0
 
+
 def _history_entry_action(entry: dict[str, Any]) -> str:
     trigger = str(entry.get("trigger") or entry.get("action") or "played")
     return core.TRIGGER_LABELS.get(trigger, trigger)
+
 
 def _history_entry_stream_url(entry: dict[str, Any]) -> str:
     return str(
@@ -126,17 +138,20 @@ def _history_entry_stream_url(entry: dict[str, Any]) -> str:
         or ""
     ).strip()
 
+
 def _history_entry_stream_category(entry: dict[str, Any]) -> str:
     return str(
         entry.get("stream_category")
         or core.USER_STREAMS_CATEGORY
     ).strip()
 
+
 def _history_entry_stream_source_type(entry: dict[str, Any]) -> str:
     return str(
         entry.get("stream_source_type")
         or ""
     ).strip().lower()
+
 
 def _truncate_filename(name: str, limit: int = 38) -> str:
     if not name:
@@ -149,6 +164,7 @@ def _truncate_filename(name: str, limit: int = 38) -> str:
 
     return name[:limit].rstrip()
 
+
 def _history_page_entries(page: int) -> tuple[List[dict[str, Any]], int]:
     history = list(reversed(_load_history_entries()))
     per_page = max(1, getattr(core, "HISTORY_ITEMS_PER_PAGE", 5))
@@ -157,6 +173,7 @@ def _history_page_entries(page: int) -> tuple[List[dict[str, Any]], int]:
     start = safe_page * per_page
     end = start + per_page
     return history[start:end], total_pages
+
 
 def history_browser_embed(page: int = 0) -> discord.Embed:
     entries, total_pages = _history_page_entries(page)
@@ -196,6 +213,7 @@ def history_browser_embed(page: int = 0) -> discord.Embed:
     )
     embed.set_footer(text="Click the matching numbered button below to play that entry")
     return embed
+
 
 async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any]) -> None:
     stream_url = _history_entry_stream_url(entry)
@@ -289,6 +307,7 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
         channel = await get_tv_channel()
         await repost_panel(channel)
 
+
 def _try_set_fullscreen_on_player(player: Any) -> bool:
     if player is None:
         return False
@@ -321,6 +340,7 @@ def _try_set_fullscreen_on_player(player: Any) -> bool:
 
     return False
 
+
 def _run_fullscreen_fix() -> tuple[bool, str]:
     tv = getattr(core, "tv", None)
     if tv is None:
@@ -349,6 +369,7 @@ def _run_fullscreen_fix() -> tuple[bool, str]:
             return True, "Forced VLC back into fullscreen."
 
     return False, "Could not find a fullscreen-capable VLC player handle."
+
 
 def build_embed() -> discord.Embed:
     if not core.tv.current_show:
@@ -439,6 +460,7 @@ def build_embed() -> discord.Embed:
     e.set_footer(text=footer)
     return e
 
+
 class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
     show_input = discord.ui.TextInput(
         label="Show Name",
@@ -486,6 +508,7 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
             f"✅ **{name}** has been posted to chat for everyone to vote on!",
             ephemeral=True,
         )
+
 
 class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
     stream_url = discord.ui.TextInput(
@@ -575,6 +598,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                 ephemeral=True,
             )
 
+
 class SuggestionsView(View):
     def __init__(self) -> None:
         super().__init__(timeout=120)
@@ -582,6 +606,7 @@ class SuggestionsView(View):
     @discord.ui.button(label="➕  Suggest a Show", style=discord.ButtonStyle.primary, row=0)
     async def add_suggestion(self, inter: discord.Interaction, btn: Button) -> None:
         await inter.response.send_modal(SuggestionModal())
+
 
 class HistoryView(View):
     def __init__(self, page: int = 0) -> None:
@@ -631,6 +656,7 @@ class HistoryView(View):
                 attachments=[],
             )
         return cb
+
 
 class QueueView(View):
     def __init__(self) -> None:
@@ -735,6 +761,7 @@ class QueueView(View):
             embed=core.build_queue_embed(),
             view=self._sync_buttons(),
         )
+
 
 class ShowsMenu(Select):
     def __init__(self) -> None:
@@ -966,6 +993,7 @@ class ShowsMenu(Select):
                 ephemeral=True,
             )
             return
+
 
 class MainControlView(View):
     def __init__(self) -> None:
@@ -1200,6 +1228,7 @@ class MainControlView(View):
 
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
+
 def show_browser_embed(
     shows: dict[str, List[Path]],
     page: int,
@@ -1233,6 +1262,7 @@ def show_browser_embed(
         footer += "  ·  ▶ = current show"
     e.set_footer(text=footer)
     return e
+
 
 class ShowSelect(Select):
     def __init__(self, shows: dict[str, List[Path]], page: int, queue_mode: bool = False) -> None:
@@ -1312,6 +1342,7 @@ class ShowSelect(Select):
         else:
             await inter.response.edit_message(embed=embed, view=view, attachments=[])
 
+
 class ShowBrowserView(View):
     def __init__(self, shows: dict[str, List[Path]], page: int = 0, queue_mode: bool = False) -> None:
         super().__init__(timeout=120)
@@ -1359,6 +1390,7 @@ class ShowBrowserView(View):
             attachments=[],
         )
 
+
 def season_browser_embed(
     show_name: str,
     seasons: List[core.SeasonEntry],
@@ -1382,6 +1414,7 @@ def season_browser_embed(
         description="\n".join(lines) if lines else "No seasons found.",
         color=COLOR_QUEUE if queue_mode else COLOR_BROWSE,
     ).set_footer(text="Select a season below to view its episodes")
+
 
 class SeasonSelect(Select):
     def __init__(
@@ -1456,6 +1489,7 @@ class SeasonSelect(Select):
         else:
             await inter.response.edit_message(embed=embed, view=view, attachments=[])
 
+
 class SeasonBrowserView(View):
     def __init__(
         self,
@@ -1494,7 +1528,9 @@ class SeasonBrowserView(View):
             attachments=[],
         )
 
+
 _SeasonContext = Optional[Tuple[List[core.SeasonEntry], List[Path]]]
+
 
 def _parse_episode_display_name(ep_name: str) -> tuple[str, str]:
     name = ep_name.strip()
@@ -1531,6 +1567,7 @@ def _parse_episode_display_name(ep_name: str) -> tuple[str, str]:
         remaining = name
 
     return pretty_prefix, remaining
+
 
 def episode_browser_embed(
     show_name: str,
@@ -1578,6 +1615,7 @@ def episode_browser_embed(
         footer += "  ·  ▶ = now playing"
     e.set_footer(text=footer)
     return e
+
 
 class EpisodeSelect(Select):
     def __init__(
@@ -1686,6 +1724,7 @@ class EpisodeSelect(Select):
         if get_tv_channel is not None and repost_panel is not None:
             channel = await get_tv_channel()
             await repost_panel(channel)
+
 
 class EpisodeBrowserView(View):
     def __init__(
@@ -1802,6 +1841,7 @@ class EpisodeBrowserView(View):
             attachments=[],
         )
 
+
 def stream_category_browser_embed(page: int) -> discord.Embed:
     categories = core.get_stream_categories()
     total_pg = max(1, (len(categories) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
@@ -1823,6 +1863,7 @@ def stream_category_browser_embed(page: int) -> discord.Embed:
     )
     e.set_footer(text="Select a category below to browse streams")
     return e
+
 
 def stream_browser_embed(category: str, page: int) -> discord.Embed:
     streams = core.get_streams(category)
@@ -1848,6 +1889,7 @@ def stream_browser_embed(category: str, page: int) -> discord.Embed:
     )
     e.set_footer(text="Select a stream below to start playback")
     return e
+
 
 class StreamCategorySelect(Select):
     def __init__(self, page: int) -> None:
@@ -1897,6 +1939,7 @@ class StreamCategorySelect(Select):
             attachments=[],
         )
 
+
 class StreamCategoryBrowserView(View):
     def __init__(self, page: int) -> None:
         super().__init__(timeout=120)
@@ -1933,6 +1976,7 @@ class StreamCategoryBrowserView(View):
                 attachments=[],
             )
         return cb
+
 
 class StreamSelect(Select):
     def __init__(self, category: str, page: int) -> None:
@@ -2026,6 +2070,7 @@ class StreamSelect(Select):
             view=None,
             attachments=[],
         )
+
 
 class StreamBrowserView(View):
     def __init__(self, category: str, page: int, return_page: int = 0) -> None:

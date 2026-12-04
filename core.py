@@ -14,6 +14,7 @@ import importlib.util
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+
 import discord
 import vlc
 
@@ -21,18 +22,22 @@ on_update_panel: Optional[Callable[[], Awaitable[None]]] = None
 on_repost_panel: Optional[Callable[[discord.abc.Messageable], Awaitable[None]]] = None
 on_get_tv_channel: Optional[Callable[[], Awaitable[discord.abc.Messageable]]] = None
 
+
 async def _update_panel_safe() -> None:
     if on_update_panel is not None:
         await on_update_panel()
+
 
 async def _repost_panel_safe(channel) -> None:
     if on_repost_panel is not None:
         await on_repost_panel(channel)
 
+
 async def _get_tv_channel_safe():
     if on_get_tv_channel is None:
         raise RuntimeError("on_get_tv_channel callback has not been wired by bot.py")
     return await on_get_tv_channel()
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,15 +79,29 @@ VALID_SHUFFLE_MODES = {SHUFFLE_OFF, SHUFFLE_EPISODES, SHUFFLE_SHOWS}
 PANEL_HIDDEN = False
 MEDIA_KIND_SHOW = "show"
 MEDIA_KIND_STREAM = "stream"
+
 STREAM_SOURCE_DIRECT = "direct"
 STREAM_SOURCE_YOUTUBE = "youtube"
 USER_STREAMS_CATEGORY = "Submitted Stream"
 YTDLP_TIMEOUT_SECONDS = 45
+YOUTUBE_MAX_HEIGHT = 1080
+YOUTUBE_FALLBACK_HEIGHT = 720
+STREAM_TITLE_PANEL_LIMIT = 38
+LAST_YTDLP_AUTH_ERROR = ""
+LAST_YTDLP_COOKIE_SOURCE = ""
+YTDLP_AUTH_NEEDED = False
+
+YTDLP_COOKIES_TXT_CANDIDATES = [
+    "cookies.txt",
+]
+YTDLP_LOGGED_COOKIES_FILE = ""
+
 ARTWORK_NAMES = [
     "poster.jpg", "poster.png", "folder.jpg", "folder.png",
     "banner.jpg", "banner.png", "fanart.jpg", "fanart.png",
     "show.jpg", "show.png",
 ]
+
 IGNORED_EXTENSIONS = {
     ".srt", ".sub", ".ass", ".ssa", ".vtt", ".idx", ".sup",
     ".pgs", ".usf", ".smi", ".mpl", ".dks",
@@ -90,6 +109,7 @@ IGNORED_EXTENSIONS = {
     ".tbn", ".webp", ".bmp", ".ico",
     ".db", ".ini", ".sfv", ".md5", ".nzb", ".tmp",
 }
+
 TRIGGER_LABELS: Dict[str, str] = {
     "selected": "picked",
     "skipped": "skipped to",
@@ -103,11 +123,13 @@ TRIGGER_LABELS: Dict[str, str] = {
     "stream:history": "replayed stream from history",
 }
 
+
 def _natural_key(name: str) -> List[object]:
     return [
         int(c) if c.isdigit() else c.lower()
         for c in re.split(r"(\d+)", name)
     ]
+
 
 def find_show_art(show_name: str) -> Optional[Path]:
     folder = Path(TV_SHOWS_PATH) / show_name
@@ -116,6 +138,7 @@ def find_show_art(show_name: str) -> Optional[Path]:
         if candidate.exists():
             return candidate
     return None
+
 
 def save_state(player: "TVPlayer") -> None:
     pos_ms = max(0, player.get_time_ms())
@@ -130,9 +153,15 @@ def save_state(player: "TVPlayer") -> None:
         "panel_hidden": PANEL_HIDDEN,
         "stream_category": player.current_stream_category or "",
         "stream_name": player.current_stream_name or "",
+        "stream_title": player.current_stream_title or "",
+        "stream_uploader": player.current_stream_uploader or "",
         "stream_url": player.current_stream_url or "",
         "stream_original_url": player.current_stream_original_url or "",
         "stream_source_type": player.current_stream_source_type or STREAM_SOURCE_DIRECT,
+        "resume_show_name": player.resume_show_name or "",
+        "resume_episode_index": max(0, player.resume_episode_index),
+        "resume_position_ms": max(0, player.resume_position_ms),
+        "resume_shuffle_mode": player.resume_shuffle_mode if player.resume_shuffle_mode in VALID_SHUFFLE_MODES else SHUFFLE_OFF,
     }
     player._last_saved_position_ms = pos_ms
     tmp = STATE_FILE + ".tmp"
@@ -142,6 +171,7 @@ def save_state(player: "TVPlayer") -> None:
         os.replace(tmp, STATE_FILE)
     except Exception as e:
         log.warning("Could not save state: %s", e)
+
 
 def load_state() -> dict:
     try:
@@ -184,6 +214,12 @@ def load_state() -> dict:
     stream_name = raw.get("stream_name", "")
     state["stream_name"] = stream_name if isinstance(stream_name, str) else ""
 
+    stream_title = raw.get("stream_title", "")
+    state["stream_title"] = stream_title if isinstance(stream_title, str) else ""
+
+    stream_uploader = raw.get("stream_uploader", "")
+    state["stream_uploader"] = stream_uploader if isinstance(stream_uploader, str) else ""
+
     stream_url = raw.get("stream_url", "")
     state["stream_url"] = stream_url if isinstance(stream_url, str) else ""
 
@@ -196,7 +232,20 @@ def load_state() -> dict:
         else STREAM_SOURCE_DIRECT
     )
 
+    resume_show_name = raw.get("resume_show_name", "")
+    state["resume_show_name"] = resume_show_name if isinstance(resume_show_name, str) else ""
+
+    resume_episode_index = raw.get("resume_episode_index", 0)
+    state["resume_episode_index"] = resume_episode_index if isinstance(resume_episode_index, int) and resume_episode_index >= 0 else 0
+
+    resume_position_ms = raw.get("resume_position_ms", 0)
+    state["resume_position_ms"] = resume_position_ms if isinstance(resume_position_ms, int) and resume_position_ms >= 0 else 0
+
+    resume_shuffle_mode = raw.get("resume_shuffle_mode", SHUFFLE_OFF)
+    state["resume_shuffle_mode"] = resume_shuffle_mode if resume_shuffle_mode in VALID_SHUFFLE_MODES else SHUFFLE_OFF
+
     return state
+
 
 def load_suggestions() -> List[Dict]:
     try:
@@ -206,6 +255,7 @@ def load_suggestions() -> List[Dict]:
     except Exception:
         return []
 
+
 def save_suggestions(suggestions: List[Dict]) -> None:
     tmp = SUGGESTIONS_FILE + ".tmp"
     try:
@@ -214,6 +264,7 @@ def save_suggestions(suggestions: List[Dict]) -> None:
         os.replace(tmp, SUGGESTIONS_FILE)
     except Exception as e:
         log.warning("Could not save suggestions: %s", e)
+
 
 def build_suggestions_embed() -> discord.Embed:
     suggestions = load_suggestions()
@@ -236,6 +287,7 @@ def build_suggestions_embed() -> discord.Embed:
         text="React ✅ / ❌ on suggestion posts in chat to vote  ·  Click below to add yours"
     )
 
+
 def load_history() -> List[Dict]:
     try:
         with open(HISTORY_FILE, encoding="utf-8") as f:
@@ -243,6 +295,7 @@ def load_history() -> List[Dict]:
         return data if isinstance(data, list) else []
     except Exception:
         return []
+
 
 def _save_history(history: List[Dict]) -> None:
     tmp = HISTORY_FILE + ".tmp"
@@ -252,6 +305,7 @@ def _save_history(history: List[Dict]) -> None:
         os.replace(tmp, HISTORY_FILE)
     except Exception as e:
         log.warning("Could not save history: %s", e)
+
 
 def log_history(
     show: str,
@@ -263,6 +317,8 @@ def log_history(
     stream_original_url: str = "",
     stream_source_type: str = "",
     stream_category: str = "",
+    stream_title: str = "",
+    stream_uploader: str = "",
 ) -> None:
     if not show or not ep_name:
         return
@@ -284,11 +340,16 @@ def log_history(
         entry["stream_source_type"] = stream_source_type
     if stream_category:
         entry["stream_category"] = stream_category
+    if stream_title:
+        entry["stream_title"] = stream_title
+    if stream_uploader:
+        entry["stream_uploader"] = stream_uploader
 
     history = load_history()
     history.append(entry)
     _save_history(history)
     log.debug("[History] %s — %s (%s by %s)", show, ep_name, trigger, user)
+
 
 def build_history_embed() -> discord.Embed:
     history = load_history()
@@ -301,7 +362,8 @@ def build_history_embed() -> discord.Embed:
             user = entry.get("user", "Auto")
             ts = entry.get("timestamp", 0)
             time_str = time.strftime("%b %d %I:%M %p", time.localtime(ts))
-            ep_short = entry["episode"][:45]
+            ep_display = str(entry.get("stream_title") or entry["episode"])
+            ep_short = ep_display[:45]
             lines.append(
                 f"**{entry['show']}**  ·  {ep_short}\n"
                 f"↳ *{label}* by **{user}**  ·  {time_str}"
@@ -316,7 +378,9 @@ def build_history_embed() -> discord.Embed:
         text=f"Showing last {HISTORY_DISPLAY} entries (most recent first)"
     )
 
+
 play_queue: List[Dict] = []
+
 
 def load_queue() -> None:
     global play_queue
@@ -329,6 +393,7 @@ def load_queue() -> None:
     except Exception:
         play_queue = []
 
+
 def save_queue() -> None:
     tmp = QUEUE_FILE + ".tmp"
     try:
@@ -337,6 +402,7 @@ def save_queue() -> None:
         os.replace(tmp, QUEUE_FILE)
     except Exception as e:
         log.warning("Could not save TV queue: %s", e)
+
 
 def add_to_queue(show_name: str, episode_index: int, episode_name: str, added_by: str) -> None:
     play_queue.append(
@@ -356,6 +422,7 @@ def add_to_queue(show_name: str, episode_index: int, episode_name: str, added_by
         added_by,
         len(play_queue),
     )
+
 
 def build_queue_embed() -> discord.Embed:
     if not play_queue:
@@ -377,6 +444,7 @@ def build_queue_embed() -> discord.Embed:
         description=desc,
         color=0x5865F2,
     ).set_footer(text="Queue auto-loads when the current episode ends")
+
 
 def collect_episodes(show_folder: Path) -> List[Path]:
     result: List[Path] = []
@@ -422,8 +490,10 @@ def collect_episodes(show_folder: Path) -> List[Path]:
 
     return result
 
+
 shows_cache: Dict[str, List[Path]] = {}
 streams_cache: Dict[str, List[Dict[str, Any]]] = {}
+
 
 def is_youtube_url(url: str) -> bool:
     if not url:
@@ -441,6 +511,7 @@ def is_youtube_url(url: str) -> bool:
         host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
         or host.endswith(".youtube.com")
     )
+
 
 def _normalize_stream_item(item: dict) -> Optional[Dict[str, Any]]:
     if not isinstance(item, dict):
@@ -470,6 +541,7 @@ def _normalize_stream_item(item: dict) -> Optional[Dict[str, Any]]:
         normalized["added_at"] = added_at
 
     return normalized
+
 
 def load_streams_cache() -> None:
     global streams_cache
@@ -511,17 +583,21 @@ def load_streams_cache() -> None:
     total_streams = sum(len(v) for v in streams_cache.values())
     log.info("Streams loaded — %d categories, %d total streams", len(streams_cache), total_streams)
 
+
 def get_stream_categories() -> List[str]:
     return list(streams_cache.keys())
 
+
 def get_streams(category: str) -> List[Dict[str, Any]]:
     return streams_cache.get(category, [])
+
 
 def get_stream_by_name(category: str, stream_name: str) -> Optional[Dict[str, Any]]:
     for item in streams_cache.get(category, []):
         if item.get("name") == stream_name:
             return item
     return None
+
 
 def load_shows_cache() -> None:
     global shows_cache
@@ -543,8 +619,10 @@ def load_shows_cache() -> None:
     total_eps = sum(len(v) for v in shows_cache.values())
     log.info("Library loaded — %d shows, %d total episodes", len(shows_cache), total_eps)
 
+
 def get_shows() -> Dict[str, List[Path]]:
     return shows_cache
+
 
 def library_stats() -> str:
     n_shows = len(shows_cache)
@@ -553,6 +631,7 @@ def library_stats() -> str:
     n_streams = sum(len(v) for v in streams_cache.values())
     return f"{n_shows} shows · {n_eps} episodes · {n_stream_categories} stream categories · {n_streams} streams"
 
+
 def get_show_episode_index(show_name: str, episode_path: Path) -> int:
     episodes = shows_cache.get(show_name, [])
     try:
@@ -560,7 +639,9 @@ def get_show_episode_index(show_name: str, episode_path: Path) -> int:
     except ValueError:
         return -1
 
+
 SeasonEntry = Tuple[str, List[Path]]
+
 
 def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
     episodes = shows_cache.get(show_name, [])
@@ -583,6 +664,7 @@ def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
 
     return seasons, root_episodes
 
+
 def format_ms(ms: int) -> str:
     if ms is None or ms < 0:
         return "--:--"
@@ -595,84 +677,303 @@ def format_ms(ms: int) -> str:
         return f"{hours}:{minutes:02}:{seconds:02}"
     return f"{minutes:02}:{seconds:02}"
 
+
 def progress_bar(current: int, total: int, size: int = PROGRESS_BAR_SIZE) -> str:
     if total <= 0 or current < 0:
         return "░" * size
     filled = max(0, min(size, round((current / total) * size)))
     return "█" * filled + "░" * (size - filled)
 
+
 def _yt_dlp_command_base() -> List[str]:
+    remote_args = ["--remote-components", "ejs:npm"]
+
     if importlib.util.find_spec("yt_dlp") is not None:
-        return [sys.executable, "-m", "yt_dlp"]
+        return [sys.executable, "-m", "yt_dlp", *remote_args]
 
     yt_dlp_exe = shutil.which("yt-dlp")
     if yt_dlp_exe:
-        return [yt_dlp_exe]
+        return [yt_dlp_exe, *remote_args]
 
     raise RuntimeError(
         "yt-dlp is not available. Install it into the same Python that runs the bot, "
         "or make sure the standalone yt-dlp executable is on PATH."
     )
 
-def resolve_youtube_stream_url(url: str) -> str:
-    base_cmd = _yt_dlp_command_base()
-    
-    # Format priorities: mp4 single file -> any single file -> worst case m3u8
-    formats_to_try = [
-        "best[ext=mp4]/best",       # Prefer mp4 single file
-        "best",                      # Any single file
-        "bestvideo+bestaudio/best",  # Last resort (may return two URLs, but we'll handle)
-    ]
-    
-    last_error = None
-    for fmt in formats_to_try:
-        cmd = base_cmd + [
-            "--no-warnings",
-            "--no-playlist",
-            "--get-url",
-            "--format", fmt,
-            url,
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=YTDLP_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("yt-dlp timed out")
-        except Exception as e:
-            raise RuntimeError(f"yt-dlp failed to start: {e}")
-        
-        stdout = (proc.stdout or "").strip()
-        stderr = (proc.stderr or "").strip()
-        
-        if proc.returncode == 0 and stdout:
-            # For "bestvideo+bestaudio", yt-dlp prints two lines (video then audio)
-            # We need only the video URL (first line) for VLC
-            first_line = stdout.splitlines()[0].strip()
-            if first_line.startswith(("http://", "https://")):
-                return first_line
-        else:
-            last_error = stderr
-            log.debug("Format %s failed: %s", fmt, stderr)
-            continue
-    
-    raise RuntimeError(last_error or "No playable URL found")
 
-def resolve_stream_url(url: str, source_type: str = "") -> Tuple[str, str]:
+def _is_youtube_signin_error(stderr: str) -> bool:
+    value = (stderr or "").lower()
+    return "sign in to confirm you're not a bot" in value or "use --cookies-from-browser or --cookies" in value
+
+
+def get_ytdlp_auth_status() -> Dict[str, str]:
+    return {
+        "needed": "yes" if YTDLP_AUTH_NEEDED else "no",
+        "last_error": LAST_YTDLP_AUTH_ERROR,
+        "last_cookie_source": LAST_YTDLP_COOKIE_SOURCE,
+    }
+
+
+def _startup_restore_matches_saved_stream(category: str, stream_name: str, stream_url: str, source_type: str) -> bool:
+    if stream_url.strip() == "":
+        return False
+    if stream_name or category:
+        try:
+            state = load_state()
+        except Exception:
+            return False
+
+        saved_kind = str(state.get("media_kind") or "")
+        saved_url = str(state.get("stream_original_url") or state.get("stream_url") or "").strip()
+        saved_category = str(state.get("stream_category") or "").strip()
+        saved_name = str(state.get("stream_name") or "").strip()
+        saved_source = str(state.get("stream_source_type") or "").strip().lower()
+
+        return (
+            saved_kind == MEDIA_KIND_STREAM
+            and saved_url == stream_url.strip()
+            and saved_category == (category or "").strip()
+            and saved_name == (stream_name or "").strip()
+            and saved_source == (source_type or "").strip().lower()
+            and self_check_stream_restore_startup_state()
+        )
+    return False
+
+
+def self_check_stream_restore_startup_state() -> bool:
+    return tv.current_show is None and tv.current_media_kind in {MEDIA_KIND_SHOW, MEDIA_KIND_STREAM}
+
+
+def _find_cookies_txt_file() -> Optional[str]:
+    global YTDLP_LOGGED_COOKIES_FILE
+
+    candidates: List[Path] = []
+    script_dir = Path(__file__).resolve().parent
+    cwd = Path.cwd()
+
+    for name in YTDLP_COOKIES_TXT_CANDIDATES:
+        if not name:
+            continue
+        p = Path(name)
+        if p.is_absolute():
+            candidates.append(p)
+        else:
+            candidates.append(cwd / p)
+            candidates.append(script_dir / p)
+
+    seen = set()
+    ordered: List[Path] = []
+    for p in candidates:
+        key = str(p).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(p)
+
+    for p in ordered:
+        try:
+            if p.is_file():
+                resolved = str(p.resolve())
+                if YTDLP_LOGGED_COOKIES_FILE != resolved:
+                    log.info("yt-dlp will use cookies.txt: %s", resolved)
+                    YTDLP_LOGGED_COOKIES_FILE = resolved
+                return resolved
+        except Exception:
+            continue
+    return None
+
+
+def _run_yt_dlp_with_cookie_fallback(
+    yt_dlp_args: List[str],
+    *,
+    require_output: bool = True,
+    purpose: str = "yt-dlp request",
+) -> Tuple[subprocess.CompletedProcess, str]:
+    global LAST_YTDLP_AUTH_ERROR, LAST_YTDLP_COOKIE_SOURCE, YTDLP_AUTH_NEEDED
+
+    LAST_YTDLP_AUTH_ERROR = ""
+    LAST_YTDLP_COOKIE_SOURCE = ""
+    YTDLP_AUTH_NEEDED = False
+
+    cookies_file = _find_cookies_txt_file()
+    if not cookies_file:
+        raise RuntimeError(
+            "cookies.txt was not found next to core.py or in the current working folder. "
+            "Put a valid cookies.txt in the bot folder."
+        )
+
+    cmd = _yt_dlp_command_base() + ["--cookies", cookies_file] + yt_dlp_args
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=YTDLP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"{purpose} timed out while using cookies.txt: {cookies_file}") from e
+    except Exception as e:
+        raise RuntimeError(f"{purpose} failed to start with cookies.txt: {e}") from e
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+
+    if proc.returncode == 0 and (stdout or not require_output):
+        LAST_YTDLP_COOKIE_SOURCE = cookies_file
+        log.info("yt-dlp %s succeeded using cookies.txt: %s", purpose, cookies_file)
+        return proc, cookies_file
+
+    if stderr:
+        LAST_YTDLP_AUTH_ERROR = stderr
+        YTDLP_AUTH_NEEDED = _is_youtube_signin_error(stderr)
+        log.warning("yt-dlp %s failed with cookies.txt: %s", purpose, stderr)
+        return proc, cookies_file
+
+    raise RuntimeError(f"yt-dlp {purpose} failed with cookies.txt: {cookies_file}")
+
+
+_youtube_metadata_cache: Dict[str, Dict[str, str]] = {}
+
+
+def truncate_stream_title(name: str, limit: int = STREAM_TITLE_PANEL_LIMIT) -> str:
+    value = str(name or "").strip()
+    if not value:
+        return "Unknown"
+    if len(value) <= limit:
+        return value
+    return value[:limit].rstrip()
+
+
+def get_youtube_metadata(url: str) -> Dict[str, str]:
+    cached = _youtube_metadata_cache.get(url)
+    if cached is not None:
+        return dict(cached)
+
+    yt_dlp_args = [
+        "--no-warnings",
+        "--no-playlist",
+        "--dump-single-json",
+        url,
+    ]
+
+    try:
+        proc, _ = _run_yt_dlp_with_cookie_fallback(
+            yt_dlp_args,
+            require_output=True,
+            purpose="metadata lookup",
+        )
+    except Exception as e:
+        log.warning("yt-dlp metadata lookup failed to start: %s", e)
+        return {}
+
+    stdout = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not stdout:
+        stderr = (proc.stderr or "").strip()
+        if stderr:
+            log.warning("yt-dlp metadata lookup failed: %s", stderr)
+        return {}
+
+    try:
+        data = json.loads(stdout)
+    except Exception as e:
+        log.warning("Could not parse yt-dlp metadata JSON: %s", e)
+        return {}
+
+    meta = {
+        "title": str(data.get("title") or "").strip(),
+        "uploader": str(data.get("uploader") or data.get("channel") or data.get("channel_id") or "").strip(),
+    }
+    _youtube_metadata_cache[url] = meta
+    return dict(meta)
+
+
+def _run_ytdlp_get_urls(
+    url: str,
+    *,
+    format_selector: str,
+    sort_selector: Optional[str] = None,
+) -> Tuple[List[str], str]:
+    yt_dlp_args = [
+        "--no-warnings",
+        "--no-playlist",
+        "--get-url",
+        "--format",
+        format_selector,
+    ]
+
+    if sort_selector:
+        yt_dlp_args += ["--format-sort", sort_selector]
+
+    yt_dlp_args.append(url)
+
+    try:
+        proc, _ = _run_yt_dlp_with_cookie_fallback(
+            yt_dlp_args,
+            require_output=True,
+            purpose="stream url resolve",
+        )
+    except Exception as e:
+        raise RuntimeError(str(e)) from e
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+
+    if proc.returncode != 0 or not stdout:
+        return [], stderr or "No playable URL found"
+
+    lines = [
+        line.strip()
+        for line in stdout.splitlines()
+        if line.strip().startswith(("http://", "https://"))
+    ]
+
+    if not lines:
+        return [], stderr or "No playable URL found"
+
+    return lines, ""
+
+
+def resolve_youtube_stream_url(url: str) -> Tuple[str, Optional[str]]:
+    # Attempts: from most specific (1080p) to most generic
+    attempts = [
+        "best",                                   # ultimate fallback
+    ]
+
+    last_error = "No playable URL found"
+
+    for fmt in attempts:
+        lines, err = _run_ytdlp_get_urls(
+            url,
+            format_selector=fmt,
+            sort_selector=None,      # no custom sort – let yt-dlp decide
+        )
+        if lines:
+            if len(lines) >= 2:
+                return lines[0], lines[1]
+            return lines[0], None
+        if err:
+            last_error = err
+
+    raise RuntimeError(last_error)
+
+
+def resolve_stream_url(url: str, source_type: str = "") -> Tuple[str, str, Optional[str], Dict[str, str]]:
     normalized_type = (source_type or "").strip().lower()
     if normalized_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE}:
         normalized_type = STREAM_SOURCE_YOUTUBE if is_youtube_url(url) else STREAM_SOURCE_DIRECT
 
     if normalized_type == STREAM_SOURCE_YOUTUBE:
-        return resolve_youtube_stream_url(url), STREAM_SOURCE_YOUTUBE
+        video_url, audio_url = resolve_youtube_stream_url(url)
+        metadata = get_youtube_metadata(url)
+        return video_url, STREAM_SOURCE_YOUTUBE, audio_url, metadata
 
-    return url, STREAM_SOURCE_DIRECT
+    return url, STREAM_SOURCE_DIRECT, None, {}
+
 
 player_lock = asyncio.Lock()
+
 
 class TVPlayer:
     def __init__(self) -> None:
@@ -683,9 +984,15 @@ class TVPlayer:
         self.current_media_kind: str = MEDIA_KIND_SHOW
         self.current_stream_category: Optional[str] = None
         self.current_stream_name: Optional[str] = None
+        self.current_stream_title: Optional[str] = None
+        self.current_stream_uploader: Optional[str] = None
         self.current_stream_url: Optional[str] = None
         self.current_stream_original_url: Optional[str] = None
         self.current_stream_source_type: str = STREAM_SOURCE_DIRECT
+        self.resume_show_name: Optional[str] = None
+        self.resume_episode_index: int = 0
+        self.resume_position_ms: int = 0
+        self.resume_shuffle_mode: str = SHUFFLE_OFF
         self.episodes: List[Path] = []
         self.current_index: int = 0
         self.shuffle_mode: str = SHUFFLE_OFF
@@ -701,6 +1008,72 @@ class TVPlayer:
         self._started_playback: bool = False
         self._restore_task: Optional[asyncio.Task] = None
         self._recreate_player(stream_mode=False)
+
+    def _capture_resume_from_current_show(self) -> None:
+        if self.current_media_kind != MEDIA_KIND_SHOW:
+            return
+        if not self.current_show:
+            return
+        if not self.episodes:
+            return
+
+        self.resume_show_name = self.current_show
+        self.resume_episode_index = max(0, self.current_index)
+
+        try:
+            pos_ms = self.get_time_ms()
+        except Exception:
+            pos_ms = 0
+
+        self.resume_position_ms = max(0, pos_ms)
+        self.resume_shuffle_mode = self.shuffle_mode if self.shuffle_mode in VALID_SHUFFLE_MODES else SHUFFLE_OFF
+
+    def _clear_resume_state(self) -> None:
+        self.resume_show_name = None
+        self.resume_episode_index = 0
+        self.resume_position_ms = 0
+        self.resume_shuffle_mode = SHUFFLE_OFF
+
+    async def _resume_previous_local_video(self) -> bool:
+        show_name = self.resume_show_name
+        if not show_name:
+            return False
+
+        shows = get_shows()
+        if show_name not in shows:
+            log.warning("[Resume] Saved show '%s' is no longer in the library", show_name)
+            self._clear_resume_state()
+            save_state(self)
+            return False
+
+        episodes = shows[show_name]
+        if not episodes:
+            log.warning("[Resume] Saved show '%s' has no episodes", show_name)
+            self._clear_resume_state()
+            save_state(self)
+            return False
+
+        ep_index = max(0, min(self.resume_episode_index, len(episodes) - 1))
+        pos_ms = max(0, self.resume_position_ms)
+        shuffle_mode = self.resume_shuffle_mode if self.resume_shuffle_mode in VALID_SHUFFLE_MODES else SHUFFLE_OFF
+
+        log.info(
+            "[Resume] Returning from ended YouTube video to %s ep %d at %s",
+            show_name,
+            ep_index + 1,
+            format_ms(pos_ms),
+        )
+
+        async with player_lock:
+            self.shuffle_mode = shuffle_mode
+            self.load_show(show_name, episodes, start_index=ep_index)
+            if pos_ms > 0:
+                self.restore_position(pos_ms)
+
+        log_history(show_name, episodes[ep_index].stem, ep_index, "restore", user="Auto")
+        self._clear_resume_state()
+        save_state(self)
+        return True
 
     def _build_instance(self, stream_mode: bool = False) -> vlc.Instance:
         options = [
@@ -897,6 +1270,12 @@ class TVPlayer:
         await asyncio.sleep(VLC_END_GRACE_SECONDS)
 
         if self.current_media_kind == MEDIA_KIND_STREAM:
+            if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
+                resumed = await self._resume_previous_local_video()
+                if resumed:
+                    channel = await _get_tv_channel_safe()
+                    await _repost_panel_safe(channel)
+                    return
             await _update_panel_safe()
             return
 
@@ -1107,6 +1486,8 @@ class TVPlayer:
         self.current_media_kind = MEDIA_KIND_SHOW
         self.current_stream_category = None
         self.current_stream_name = None
+        self.current_stream_title = None
+        self.current_stream_uploader = None
         self.current_stream_url = None
         self.current_stream_original_url = None
         self.current_stream_source_type = STREAM_SOURCE_DIRECT
@@ -1129,6 +1510,8 @@ class TVPlayer:
         self.current_media_kind = MEDIA_KIND_SHOW
         self.current_stream_category = None
         self.current_stream_name = None
+        self.current_stream_title = None
+        self.current_stream_uploader = None
         self.current_stream_url = None
         self.current_stream_original_url = None
         self.current_stream_source_type = STREAM_SOURCE_DIRECT
@@ -1178,12 +1561,14 @@ class TVPlayer:
         stream_url: str,
         source_type: str = "",
     ) -> None:
+        if self.current_media_kind == MEDIA_KIND_SHOW:
+            self._capture_resume_from_current_show()
         self.last_error = None
         self._vlc_advanced = False
         self._started_playback = False
 
         try:
-            resolved_url, resolved_source_type = resolve_stream_url(stream_url, source_type)
+            resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = resolve_stream_url(stream_url, source_type)
 
             self._recreate_player(stream_mode=True)
 
@@ -1199,11 +1584,20 @@ class TVPlayer:
             media.add_option(":clock-jitter=0")
             media.add_option(":clock-synchro=0")
 
+            if resolved_audio_url:
+                media.add_option(f":input-slave={resolved_audio_url}")
+
             self.player.set_media(media)
             self.current_media_kind = MEDIA_KIND_STREAM
-            self.current_show = f"Stream · {category}"
-            self.current_stream_category = category
-            self.current_stream_name = stream_name
+            youtube_title = str(stream_metadata.get("title") or "").strip()
+            youtube_uploader = str(stream_metadata.get("uploader") or "").strip()
+            display_title = youtube_title or stream_name
+
+            self.current_stream_category = youtube_uploader or category
+            self.current_show = f"Stream · {self.current_stream_category}"
+            self.current_stream_name = display_title
+            self.current_stream_title = display_title
+            self.current_stream_uploader = youtube_uploader or category
             self.current_stream_url = resolved_url
             self.current_stream_original_url = stream_url
             self.current_stream_source_type = resolved_source_type
@@ -1214,14 +1608,30 @@ class TVPlayer:
             self._set_fullscreen()
 
             log.info(
-                "Playing stream: %s / %s (%s)",
-                category,
-                stream_name,
+                "Playing stream: %s / %s (%s%s)",
+                self.current_stream_category,
+                self.current_stream_name,
                 resolved_source_type,
+                " + separate audio" if resolved_audio_url else "",
             )
             save_state(self)
         except Exception as e:
             self.last_error = str(e)
+            restore_like_startup = _startup_restore_matches_saved_stream(category, stream_name, stream_url, source_type)
+            if restore_like_startup:
+                self.current_media_kind = MEDIA_KIND_SHOW
+                self.current_show = None
+                self.current_stream_category = None
+                self.current_stream_name = None
+                self.current_stream_title = None
+                self.current_stream_uploader = None
+                self.current_stream_url = None
+                self.current_stream_original_url = None
+                self.current_stream_source_type = STREAM_SOURCE_DIRECT
+                self.episodes = []
+                self.current_index = 0
+                log.warning("play_stream restore skipped during startup: %s", e)
+                return
             log.error("play_stream failed: %s", e)
             raise
 
@@ -1299,6 +1709,11 @@ class TVPlayer:
             return 0
         return self.current_index
 
+    def get_current_stream_panel_name(self, limit: int = STREAM_TITLE_PANEL_LIMIT) -> Optional[str]:
+        if self.current_media_kind != MEDIA_KIND_STREAM:
+            return None
+        return truncate_stream_title(self.current_stream_title or self.current_stream_name or "", limit)
+
     def get_current_ep_name(self) -> Optional[str]:
         if self.current_media_kind == MEDIA_KIND_STREAM:
             return self.current_stream_name
@@ -1349,5 +1764,6 @@ class TVPlayer:
         if not self.episodes:
             return 0
         return random.randint(0, len(self.episodes) - 1)
+
 
 tv = TVPlayer()

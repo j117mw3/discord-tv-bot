@@ -1,7 +1,9 @@
 from __future__ import annotations
 import asyncio
 from typing import Optional
+
 import discord
+
 import core
 import ui
 
@@ -14,11 +16,14 @@ _watchdog_task: Optional[asyncio.Task] = None
 _ready_called = False
 repost_lock: Optional[asyncio.Lock] = None
 
+
 async def get_tv_channel():
     return bot.get_channel(core.TV_CHANNEL_ID) or await bot.fetch_channel(core.TV_CHANNEL_ID)
 
+
 def is_current_panel_message(message_id: int) -> bool:
     return panel_message is not None and panel_message.id == message_id
+
 
 def is_panel_control_message(message: discord.Message) -> bool:
     if message.author.id != bot.user.id:
@@ -39,6 +44,7 @@ def is_panel_control_message(message: discord.Message) -> bool:
 
     return False
 
+
 async def delete_panel_message(message: Optional[discord.Message]) -> None:
     if not message:
         return
@@ -48,6 +54,7 @@ async def delete_panel_message(message: Optional[discord.Message]) -> None:
         pass
     except discord.HTTPException as e:
         core.log.warning("Could not delete panel message %s: %s", getattr(message, "id", "unknown"), e)
+
 
 async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, limit: int = 50) -> int:
     deleted = 0
@@ -72,11 +79,8 @@ async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, lim
 
     return deleted
 
+
 async def repost_panel(channel) -> None:
-    """
-    Delete the old panel and send a fresh one at the bottom of the channel.
-    Safe to call from VLC events, on_ready, the watchdog, and button callbacks.
-    """
     global panel_message, _panel_view, repost_lock
 
     if repost_lock is None:
@@ -103,10 +107,8 @@ async def repost_panel(channel) -> None:
 
         await cleanup_old_panels(channel, keep_message_id=panel_message.id, limit=25)
 
+
 async def update_panel() -> None:
-    """
-    Edit the panel in place. Falls back to repost if the message is gone.
-    """
     global panel_message, _panel_view
 
     if not panel_message:
@@ -142,6 +144,7 @@ async def update_panel() -> None:
     except discord.HTTPException as e:
         core.log.warning("update_panel HTTP error: %s", e)
 
+
 def wire_modules() -> None:
     core.on_update_panel = update_panel
     core.on_repost_panel = repost_panel
@@ -152,16 +155,15 @@ def wire_modules() -> None:
     ui.update_panel = update_panel
     ui.is_current_panel_message = is_current_panel_message
 
+
 async def playback_watchdog() -> None:
-    """
-    Heartbeat — keeps the panel progress fresh and recreates it if needed.
-    """
     while True:
         await asyncio.sleep(core.WATCHDOG_INTERVAL)
         try:
             await update_panel()
         except Exception as e:
             core.log.error("[Watchdog] Unhandled exception: %s", e, exc_info=True)
+
 
 @bot.event
 async def on_ready() -> None:
@@ -201,21 +203,33 @@ async def on_ready() -> None:
     if media_kind == core.MEDIA_KIND_STREAM:
         stream_category = state.get("stream_category", "")
         stream_name = state.get("stream_name", "")
-        stream = core.get_stream_by_name(stream_category, stream_name)
+        stream_original_url = state.get("stream_original_url", "")
+        stream_url = state.get("stream_url", "")
+        stream_source_type = state.get("stream_source_type", "")
+        stream = core.get_stream_by_name(stream_category, stream_name) if stream_category and stream_name else None
 
         core.tv.shuffle_mode = saved_shuffle_mode
         core.tv.set_volume(saved_volume)
 
-        if stream is not None:
+        restore_category = stream_category or core.USER_STREAMS_CATEGORY
+        restore_name = stream_name or (stream.get("name") if stream else "Restored Stream")
+        restore_url = stream_original_url or stream_url or (stream.get("url") if stream else "")
+        restore_source_type = stream_source_type or (stream.get("source_type", "") if stream else "")
+
+        if restore_name and restore_url:
             async with core.player_lock:
-                core.tv.play_stream(stream_category, stream_name, stream["url"])
+                core.tv.play_stream(restore_category, restore_name, restore_url, restore_source_type)
                 core.tv.set_volume(saved_volume)
             core.log_history(
-                f"Stream · {stream_category}",
-                stream_name,
+                f"Stream · {restore_category}",
+                restore_name,
                 0,
                 "restore",
                 user="Auto",
+                stream_url=restore_url,
+                stream_original_url=restore_url,
+                stream_source_type=restore_source_type,
+                stream_category=restore_category,
             )
     elif show_name and show_name in shows:
         episodes = shows[show_name]
@@ -246,6 +260,7 @@ async def on_ready() -> None:
     if _watchdog_task is None or _watchdog_task.done():
         _watchdog_task = asyncio.create_task(playback_watchdog())
 
+
 @bot.event
 async def on_message(message: discord.Message) -> None:
     if message.author.id == bot.user.id:
@@ -259,9 +274,11 @@ async def on_message(message: discord.Message) -> None:
         except Exception as e:
             core.log.error("Could not repost panel after chat message: %s", e, exc_info=True)
 
+
 @bot.event
 async def on_error(event: str, *args, **kwargs) -> None:
     core.log.exception("Unhandled Discord event error in %s", event)
+
 
 def main() -> None:
     wire_modules()
@@ -277,6 +294,7 @@ def main() -> None:
         raise RuntimeError("TV_CHANNEL_ID must be set in the environment")
 
     bot.run(core.BOT_TOKEN)
+
 
 if __name__ == "__main__":
     main()
