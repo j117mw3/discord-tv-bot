@@ -1,0 +1,915 @@
+# core.py
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import time
+from pathlib import Path
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+
+import discord
+import vlc
+
+
+
+# ─────────────────────────── CALLBACK HOOKS ────────────────────────────────
+
+on_update_panel: Optional[Callable[[], Awaitable[None]]] = None
+on_repost_panel: Optional[Callable[[discord.abc.Messageable], Awaitable[None]]] = None
+on_get_tv_channel: Optional[Callable[[], Awaitable[discord.abc.Messageable]]] = None
+
+
+async def _update_panel_safe() -> None:
+    if on_update_panel is not None:
+        await on_update_panel()
+
+
+async def _repost_panel_safe(channel) -> None:
+    if on_repost_panel is not None:
+        await on_repost_panel(channel)
+
+
+async def _get_tv_channel_safe():
+    if on_get_tv_channel is None:
+        raise RuntimeError("on_get_tv_channel callback has not been wired by bot.py")
+    return await on_get_tv_channel()
+
+
+# ─────────────────────────── LOGGING ───────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("tv_bot")
+
+
+# ─────────────────────────── CONFIG ────────────────────────────────────────
+
+TV_SHOWS_PATH = r"C:\Shows"
+BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
+GUILD_ID = int(os.getenv("TV_GUILD_ID") or "0")
+TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID") or "0")
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv"}
+EPISODES_PER_PAGE = 21
+SHOWS_PER_PAGE = 20
+STATE_FILE = "tv_state.json"
+SUGGESTIONS_FILE = "suggestions.json"
+HISTORY_FILE = "watch_history.json"
+QUEUE_FILE = "tv_queue.json"
+
+WATCHDOG_INTERVAL = 5
+FULLSCREEN_DELAY = 2.5
+PANEL_REFRESH_DELAY = 0.5
+PROGRESS_BAR_SIZE = 14
+SEEK_SECONDS = 10
+POSITION_MIN_RESTORE_MS = 5_000
+POSITION_END_MARGIN_MS = 10_000
+POSITION_SAVE_INTERVAL = 10.0
+HISTORY_MAX_DISK = 200
+HISTORY_DISPLAY = 10
+NAV_GUARD_SECONDS = 6
+VLC_END_GRACE_SECONDS = 1.0
+
+
+PANEL_EMBED_TITLE_PREFIX = "📺"
+
+SHUFFLE_OFF = "off"
+SHUFFLE_EPISODES = "episodes"
+SHUFFLE_SHOWS = "shows"
+VALID_SHUFFLE_MODES = {SHUFFLE_OFF, SHUFFLE_EPISODES, SHUFFLE_SHOWS}
+
+ARTWORK_NAMES = [
+    "poster.jpg", "poster.png", "folder.jpg", "folder.png",
+    "banner.jpg", "banner.png", "fanart.jpg", "fanart.png",
+    "show.jpg", "show.png",
+]
+
+IGNORED_EXTENSIONS = {
+    ".srt", ".sub", ".ass", ".ssa", ".vtt", ".idx", ".sup",
+    ".pgs", ".usf", ".smi", ".mpl", ".dks",
+    ".nfo", ".xml", ".txt", ".jpg", ".jpeg", ".png", ".gif",
+    ".tbn", ".webp", ".bmp", ".ico",
+    ".db", ".ini", ".sfv", ".md5", ".nzb", ".tmp",
+}
+
+TRIGGER_LABELS: Dict[str, str] = {
+    "selected": "picked",
+    "skipped": "skipped to",
+    "prev": "went back to",
+    "auto:ended": "auto-played",
+    "auto:shuffle": "shuffled to",
+    "auto:queue": "from queue",
+    "restore": "restored",
+}
+
+
+# ─────────────────────────── NATURAL SORT ──────────────────────────────────
+
+def _natural_key(name: str) -> List[object]:
+    return [
+        int(c) if c.isdigit() else c.lower()
+        for c in re.split(r"(\d+)", name)
+    ]
+
+
+# ─────────────────────────── ARTWORK LOOKUP ────────────────────────────────
+
+def find_show_art(show_name: str) -> Optional[Path]:
+    folder = Path(TV_SHOWS_PATH) / show_name
+    for name in ARTWORK_NAMES:
+        candidate = folder / name
+        if candidate.exists():
+            return candidate
+    return None
+
+
+# ─────────────────────────── PERSISTENCE — STATE ───────────────────────────
+
+def save_state(player: "TVPlayer") -> None:
+    pos_ms = max(0, player.get_time_ms())
+    state = {
+        "show": player.current_show,
+        "episode": player.current_index,
+        "episode_stem": player.get_current_ep_name() or "",
+        "volume": player.get_volume(),
+        "shuffle_mode": player.shuffle_mode,
+        "position_ms": pos_ms,
+    }
+    player._last_saved_position_ms = pos_ms
+    tmp = STATE_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp, STATE_FILE)
+    except Exception as e:
+        log.warning("Could not save state: %s", e)
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+
+    state: dict = {}
+
+    show = raw.get("show")
+    if isinstance(show, str) and show:
+        state["show"] = show
+
+    ep = raw.get("episode", 0)
+    state["episode"] = ep if isinstance(ep, int) and ep >= 0 else 0
+
+    stem = raw.get("episode_stem", "")
+    state["episode_stem"] = stem if isinstance(stem, str) else ""
+
+    vol = raw.get("volume", 70)
+    vol = vol if isinstance(vol, int) else 70
+    state["volume"] = max(0, min(100, vol))
+
+    smode = raw.get("shuffle_mode", SHUFFLE_OFF)
+    state["shuffle_mode"] = smode if smode in VALID_SHUFFLE_MODES else SHUFFLE_OFF
+
+    pos = raw.get("position_ms", 0)
+    state["position_ms"] = pos if isinstance(pos, int) and pos >= 0 else 0
+
+    return state
+
+
+# ─────────────────────────── PERSISTENCE — SUGGESTIONS ─────────────────────
+
+def load_suggestions() -> List[Dict]:
+    try:
+        with open(SUGGESTIONS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_suggestions(suggestions: List[Dict]) -> None:
+    tmp = SUGGESTIONS_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(suggestions, f, indent=2)
+        os.replace(tmp, SUGGESTIONS_FILE)
+    except Exception as e:
+        log.warning("Could not save suggestions: %s", e)
+
+
+def build_suggestions_embed() -> discord.Embed:
+    suggestions = load_suggestions()
+    if not suggestions:
+        desc = "No suggestions yet — be the first to request a show!"
+    else:
+        lines = []
+        for i, s in enumerate(suggestions, 1):
+            date_str = time.strftime("%b %d", time.localtime(s.get("timestamp", 0)))
+            lines.append(
+                f"**{i}.** {s['show_name']}  ·  by {s['suggested_by']}  ·  {date_str}"
+            )
+        desc = "\n".join(lines[-20:])
+
+    return discord.Embed(
+        title="💡  Show Suggestions",
+        description=desc,
+        color=0xF0A500,
+    ).set_footer(
+        text="React ✅ / ❌ on suggestion posts in chat to vote  ·  Click below to add yours"
+    )
+
+
+# ─────────────────────────── PERSISTENCE — HISTORY ─────────────────────────
+
+def load_history() -> List[Dict]:
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_history(history: List[Dict]) -> None:
+    tmp = HISTORY_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(history[-HISTORY_MAX_DISK:], f, indent=2)
+        os.replace(tmp, HISTORY_FILE)
+    except Exception as e:
+        log.warning("Could not save history: %s", e)
+
+
+def log_history(
+    show: str,
+    ep_name: str,
+    ep_index: int,
+    trigger: str,
+    user: str = "Auto",
+) -> None:
+    if not show or not ep_name:
+        return
+
+    entry = {
+        "show": show,
+        "episode": ep_name,
+        "index": ep_index,
+        "trigger": trigger,
+        "user": user,
+        "timestamp": time.time(),
+    }
+
+    history = load_history()
+    history.append(entry)
+    _save_history(history)
+    log.debug("[History] %s — %s (%s by %s)", show, ep_name, trigger, user)
+
+
+def build_history_embed() -> discord.Embed:
+    history = load_history()
+    if not history:
+        desc = "Nothing watched yet — pick a show to get started!"
+    else:
+        lines = []
+        for entry in reversed(history[-HISTORY_DISPLAY:]):
+            label = TRIGGER_LABELS.get(entry.get("trigger", ""), entry.get("trigger", ""))
+            user = entry.get("user", "Auto")
+            ts = entry.get("timestamp", 0)
+            time_str = time.strftime("%b %d %I:%M %p", time.localtime(ts))
+            ep_short = entry["episode"][:45]
+            lines.append(
+                f"**{entry['show']}**  ·  {ep_short}\n"
+                f"↳ *{label}* by **{user}**  ·  {time_str}"
+            )
+        desc = "\n\n".join(lines)
+
+    return discord.Embed(
+        title="📜  Watch History",
+        description=desc,
+        color=0x2B2D31,
+    ).set_footer(
+        text=f"Showing last {HISTORY_DISPLAY} entries (most recent first)"
+    )
+
+
+# ─────────────────────────── PERSISTENCE — TV QUEUE ────────────────────────
+
+play_queue: List[Dict] = []
+
+
+def load_queue() -> None:
+    global play_queue
+    try:
+        with open(QUEUE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        play_queue = data if isinstance(data, list) else []
+        if play_queue:
+            log.info("TV queue restored — %d item(s)", len(play_queue))
+    except Exception:
+        play_queue = []
+
+
+def save_queue() -> None:
+    tmp = QUEUE_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(play_queue, f, indent=2)
+        os.replace(tmp, QUEUE_FILE)
+    except Exception as e:
+        log.warning("Could not save TV queue: %s", e)
+
+
+def add_to_queue(show_name: str, episode_index: int, episode_name: str, added_by: str) -> None:
+    play_queue.append(
+        {
+            "show_name": show_name,
+            "episode_index": episode_index,
+            "episode_name": episode_name,
+            "added_by": added_by,
+            "added_at": time.time(),
+        }
+    )
+    save_queue()
+    log.info(
+        "TV queued: %s ep %d (by %s) — queue size: %d",
+        show_name,
+        episode_index + 1,
+        added_by,
+        len(play_queue),
+    )
+
+
+def build_queue_embed() -> discord.Embed:
+    if not play_queue:
+        desc = "The queue is empty.\nBrowse the library to add shows!"
+    else:
+        lines = []
+        for i, item in enumerate(play_queue, 1):
+            lines.append(
+                f"**{i}.** {item['show_name']}  ·  Ep {item['episode_index'] + 1}: "
+                f"{item['episode_name'][:35]}\n"
+                f"↳ added by {item['added_by']}"
+            )
+        desc = "\n\n".join(lines[:10])
+        if len(play_queue) > 10:
+            desc += f"\n\n*… and {len(play_queue) - 10} more*"
+
+    return discord.Embed(
+        title=f"📑  Watch Queue  ·  {len(play_queue)} item(s)",
+        description=desc,
+        color=0x5865F2,
+    ).set_footer(text="Queue auto-loads when the current episode ends")
+
+
+# ─────────────────────────── EPISODE COLLECTION ────────────────────────────
+
+def collect_episodes(show_folder: Path) -> List[Path]:
+    result: List[Path] = []
+    warned_exts: set = set()
+
+    def _check(f: Path) -> None:
+        ext = f.suffix.lower()
+        if ext not in VIDEO_EXTENSIONS and ext not in IGNORED_EXTENSIONS:
+            if ext not in warned_exts:
+                warned_exts.add(ext)
+                log.warning(
+                    "Skipping unexpected file type '%s' in '%s' (e.g. '%s')",
+                    ext,
+                    show_folder.name,
+                    f.name,
+                )
+
+    root_videos = []
+    for item in show_folder.iterdir():
+        if item.is_file():
+            if item.suffix.lower() in VIDEO_EXTENSIONS:
+                root_videos.append(item)
+            else:
+                _check(item)
+
+    result.extend(sorted(root_videos, key=lambda p: _natural_key(p.name)))
+
+    subfolders = sorted(
+        (d for d in show_folder.iterdir() if d.is_dir()),
+        key=lambda d: _natural_key(d.name),
+    )
+
+    for sub in subfolders:
+        sub_videos = []
+        for item in sub.rglob("*"):
+            if item.is_file():
+                if item.suffix.lower() in VIDEO_EXTENSIONS:
+                    sub_videos.append(item)
+                else:
+                    _check(item)
+        sub_videos.sort(key=lambda p: _natural_key(str(p.relative_to(sub))))
+        result.extend(sub_videos)
+
+    return result
+
+
+# ─────────────────────────── SHOWS CACHE ───────────────────────────────────
+
+shows_cache: Dict[str, List[Path]] = {}
+
+
+def load_shows_cache() -> None:
+    global shows_cache
+    base = Path(TV_SHOWS_PATH)
+
+    if not base.exists():
+        log.error("TV Shows path not found: %s", TV_SHOWS_PATH)
+        shows_cache = {}
+        return
+
+    result: Dict[str, List[Path]] = {}
+    for folder in sorted(base.iterdir(), key=lambda p: _natural_key(p.name)):
+        if folder.is_dir():
+            episodes = collect_episodes(folder)
+            if episodes:
+                result[folder.name] = episodes
+
+    shows_cache = result
+    total_eps = sum(len(v) for v in shows_cache.values())
+    log.info("Library loaded — %d shows, %d total episodes", len(shows_cache), total_eps)
+
+
+def get_shows() -> Dict[str, List[Path]]:
+    return shows_cache
+
+
+def library_stats() -> str:
+    n_shows = len(shows_cache)
+    n_eps = sum(len(v) for v in shows_cache.values())
+    return f"{n_shows} shows · {n_eps} episodes in library"
+
+
+# ─────────────────────────── SEASON DETECTION ──────────────────────────────
+
+SeasonEntry = Tuple[str, List[Path]]
+
+
+def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
+    episodes = shows_cache.get(show_name, [])
+    show_folder = Path(TV_SHOWS_PATH) / show_name
+    root_episodes = [ep for ep in episodes if ep.parent == show_folder]
+
+    try:
+        subfolders = sorted(
+            (d for d in show_folder.iterdir() if d.is_dir()),
+            key=lambda d: _natural_key(d.name),
+        )
+    except OSError:
+        return [], episodes
+
+    seasons: List[SeasonEntry] = []
+    for sub in subfolders:
+        sub_eps = [ep for ep in episodes if sub in ep.parents]
+        if sub_eps:
+            seasons.append((sub.name, sub_eps))
+
+    return seasons, root_episodes
+
+
+# ─────────────────────────── TIME / PROGRESS HELPERS ───────────────────────
+
+def format_ms(ms: int) -> str:
+    if ms is None or ms < 0:
+        return "--:--"
+
+    total_sec = ms // 1000
+    hours, rem = divmod(total_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+
+    if hours:
+        return f"{hours}:{minutes:02}:{seconds:02}"
+    return f"{minutes:02}:{seconds:02}"
+
+
+def progress_bar(current: int, total: int, size: int = PROGRESS_BAR_SIZE) -> str:
+    if total <= 0 or current < 0:
+        return "░" * size
+    filled = max(0, min(size, round((current / total) * size)))
+    return "█" * filled + "░" * (size - filled)
+
+
+# ─────────────────────────── VLC PLAYER ────────────────────────────────────
+
+player_lock = asyncio.Lock()
+
+
+class TVPlayer:
+    def __init__(self) -> None:
+        self.instance = vlc.Instance(
+            "--file-caching=3000",
+            "--network-caching=3000",
+            "--disc-caching=3000",
+            "--no-sub-autodetect-file",
+            "--no-spu",
+            "--avcodec-hw=none",
+            "--vout=direct3d9",
+            "--no-video-title-show",
+        )
+        self.player = self.instance.media_player_new()
+        self.list_player = self.instance.media_list_player_new()
+        self.list_player.set_media_player(self.player)
+
+        self.current_show: Optional[str] = None
+        self.episodes: List[Path] = []
+        self.current_index: int = 0
+        self.shuffle_mode: str = SHUFFLE_OFF
+        self.shuffle_last: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self._fullscreen_task: Optional[asyncio.Task] = None
+        self._last_nav_time: float = 0.0
+        self._last_saved_position_ms: int = -1
+
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._vlc_advanced: bool = False
+        self._last_pos_save_time: float = 0.0
+        self._last_playing_evt_time: float = 0.0
+
+        lp_em = self.list_player.event_manager()
+        lp_em.event_attach(
+            vlc.EventType.MediaListPlayerNextItemSet,
+            self._on_vlc_next_item,
+        )
+
+        p_em = self.player.event_manager()
+        p_em.event_attach(vlc.EventType.MediaPlayerEncounteredError, self._on_vlc_error)
+        p_em.event_attach(vlc.EventType.MediaPlayerEndReached, self._on_vlc_end_reached)
+        p_em.event_attach(vlc.EventType.MediaPlayerLengthChanged, self._on_vlc_length_changed)
+        p_em.event_attach(vlc.EventType.MediaPlayerTimeChanged, self._on_vlc_time_changed)
+        p_em.event_attach(vlc.EventType.MediaPlayerPaused, self._on_vlc_paused)
+        p_em.event_attach(vlc.EventType.MediaPlayerPlaying, self._on_vlc_playing)
+        p_em.event_attach(vlc.EventType.MediaPlayerMediaChanged, self._on_vlc_media_changed)
+
+    def _dispatch(self, coro) -> None:
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    def _on_vlc_next_item(self, event) -> None:
+        self._vlc_advanced = True
+        self._dispatch(self._handle_auto_advance())
+
+    def _on_vlc_end_reached(self, event) -> None:
+        self._dispatch(self._handle_end_reached())
+
+    def _on_vlc_error(self, event) -> None:
+        self._dispatch(self._handle_error())
+
+    def _on_vlc_length_changed(self, event) -> None:
+        self._dispatch(_update_panel_safe())
+
+    def _on_vlc_time_changed(self, event) -> None:
+        if time.monotonic() - self._last_pos_save_time >= POSITION_SAVE_INTERVAL:
+            self._dispatch(self._handle_time_changed())
+
+    def _on_vlc_paused(self, event) -> None:
+        self._dispatch(_update_panel_safe())
+
+    def _on_vlc_playing(self, event) -> None:
+        now = time.monotonic()
+        if now - self._last_playing_evt_time >= 2.0:
+            self._last_playing_evt_time = now
+            self._dispatch(_update_panel_safe())
+
+    def _on_vlc_media_changed(self, event) -> None:
+        self._dispatch(_update_panel_safe())
+
+    async def _handle_auto_advance(self) -> None:
+        if self.nav_guard_active():
+            return
+
+        actual_idx = self.get_actual_ep_index()
+        if actual_idx < 0 or actual_idx == self.current_index:
+            return
+
+        old_idx = self.current_index
+        self.current_index = actual_idx
+        ep_name = self.get_current_ep_name() or ""
+
+        log.info(
+            "[VLC Event] Auto-advanced: ep %d → ep %d (%s)",
+            old_idx + 1,
+            actual_idx + 1,
+            ep_name,
+        )
+        log_history(self.current_show, ep_name, actual_idx, "auto:ended", user="Auto")
+        save_state(self)
+
+        if play_queue and self.shuffle_mode == SHUFFLE_OFF:
+            shows = get_shows()
+            next_item = play_queue.pop(0)
+            save_queue()
+
+            q_show = next_item["show_name"]
+            q_ep = next_item["episode_index"]
+            q_user = next_item.get("added_by", "Auto")
+
+            if q_show in shows:
+                log.info("[Queue] Loading on ep transition: %s ep %d", q_show, q_ep + 1)
+                async with player_lock:
+                    self.load_show(q_show, shows[q_show], start_index=q_ep)
+                log_history(q_show, shows[q_show][q_ep].stem, q_ep, "auto:queue", user=q_user)
+                channel = await _get_tv_channel_safe()
+                await _repost_panel_safe(channel)
+                return
+            else:
+                log.warning("[Queue] '%s' not in library — skipping", q_show)
+
+        await _update_panel_safe()
+
+    async def _handle_end_reached(self) -> None:
+        await asyncio.sleep(VLC_END_GRACE_SECONDS)
+
+        if self._vlc_advanced:
+            self._vlc_advanced = False
+            return
+
+        if not self.current_show:
+            return
+
+        log.info("[VLC Event] End of show: %s", self.current_show)
+        shows = get_shows()
+
+        if self.shuffle_mode == SHUFFLE_EPISODES:
+            show_name = self.pick_shuffle_show()
+            if show_name:
+                episodes = shows[show_name]
+                ep_index = random.randint(0, len(episodes) - 1)
+                async with player_lock:
+                    self.load_show(show_name, episodes, start_index=ep_index)
+                log_history(show_name, episodes[ep_index].stem, ep_index, "auto:shuffle", user="Auto")
+
+        elif self.shuffle_mode == SHUFFLE_SHOWS:
+            show_name = self.pick_shuffle_show()
+            if show_name:
+                episodes = shows[show_name]
+                ep_index = random.randint(0, len(episodes) - 1)
+                async with player_lock:
+                    self.load_show(show_name, episodes, start_index=ep_index)
+                log_history(show_name, episodes[ep_index].stem, ep_index, "auto:shuffle", user="Auto")
+
+        else:
+            if play_queue:
+                next_item = play_queue.pop(0)
+                save_queue()
+
+                q_show = next_item["show_name"]
+                q_ep = next_item["episode_index"]
+                q_user = next_item.get("added_by", "Auto")
+
+                if q_show in shows:
+                    async with player_lock:
+                        self.load_show(q_show, shows[q_show], start_index=q_ep)
+                    log_history(q_show, shows[q_show][q_ep].stem, q_ep, "auto:queue", user=q_user)
+                else:
+                    if self.current_show in shows:
+                        async with player_lock:
+                            self.load_show(self.current_show, shows[self.current_show], start_index=0)
+                        log_history(
+                            self.current_show,
+                            shows[self.current_show][0].stem,
+                            0,
+                            "auto:ended",
+                            user="Auto",
+                        )
+            elif self.current_show in shows:
+                async with player_lock:
+                    self.load_show(self.current_show, shows[self.current_show], start_index=0)
+                log_history(
+                    self.current_show,
+                    shows[self.current_show][0].stem,
+                    0,
+                    "auto:ended",
+                    user="Auto",
+                )
+
+        channel = await _get_tv_channel_safe()
+        await _repost_panel_safe(channel)
+
+    async def _handle_error(self) -> None:
+        if self.last_error is not None:
+            return
+
+        ep_name = self.get_current_ep_name() or "unknown file"
+        self.last_error = f"VLC error on: {ep_name}"
+        log.error("[VLC Event] Error — %s", ep_name)
+
+        channel = await _get_tv_channel_safe()
+        try:
+            await channel.send(
+                embed=discord.Embed(
+                    title="⚠️  Playback Error",
+                    description=(
+                        f"VLC hit an error on:\n**{ep_name}**\n\n"
+                        "Attempting to skip to the next episode…"
+                    ),
+                    color=0xE74C3C,
+                ),
+                silent=True,
+            )
+        except Exception as exc:
+            log.warning("Could not post error message: %s", exc)
+
+        if self.episodes and self.current_index < len(self.episodes) - 1:
+            await asyncio.sleep(1.0)
+            async with player_lock:
+                self.next_episode()
+            self.last_error = None
+
+        await _update_panel_safe()
+
+    async def _handle_time_changed(self) -> None:
+        now = time.monotonic()
+        if now - self._last_pos_save_time < POSITION_SAVE_INTERVAL:
+            return
+        self._last_pos_save_time = now
+        if self.get_time_ms() > 0:
+            save_state(self)
+
+    def _set_fullscreen(self) -> None:
+        if self._fullscreen_task and not self._fullscreen_task.done():
+            self._fullscreen_task.cancel()
+
+        async def _do() -> None:
+            await asyncio.sleep(FULLSCREEN_DELAY)
+            try:
+                self.player.set_fullscreen(True)
+            except Exception as e:
+                log.warning("Could not set VLC fullscreen: %s", e)
+
+        self._fullscreen_task = asyncio.create_task(_do())
+
+    def _stamp_nav(self) -> None:
+        self._last_nav_time = time.monotonic()
+
+    def nav_guard_active(self) -> bool:
+        return (time.monotonic() - self._last_nav_time) < NAV_GUARD_SECONDS
+
+    def play_index(self, index: int) -> None:
+        if not self.episodes:
+            return
+
+        self.last_error = None
+        self.current_index = max(0, min(index, len(self.episodes) - 1))
+        self._stamp_nav()
+        self.list_player.play_item_at_index(self.current_index)
+        save_state(self)
+
+    def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> None:
+        if not episodes:
+            log.warning("load_show: empty list for '%s' — ignoring", show_name)
+            return
+
+        self.last_error = None
+        self._vlc_advanced = False
+
+        try:
+            media_list = self.instance.media_list_new()
+            for ep in episodes:
+                media = self.instance.media_new(str(ep))
+                media.add_option(":avcodec-hw=none")
+                media.add_option(":no-avcodec-dr")
+                media.add_option(":no-spu")
+                media.add_option(":no-sub-autodetect-file")
+                media_list.add_media(media)
+
+            self.list_player.set_media_list(media_list)
+            self.current_show = show_name
+            self.episodes = episodes
+            self.current_index = max(0, min(start_index, len(episodes) - 1))
+            self._stamp_nav()
+            self.list_player.play_item_at_index(self.current_index)
+            self._set_fullscreen()
+
+            log.info(
+                "Playing: %s — ep %d/%d",
+                show_name,
+                self.current_index + 1,
+                len(episodes),
+            )
+            save_state(self)
+
+        except Exception as e:
+            self.last_error = str(e)
+            log.error("load_show failed: %s", e)
+
+    def restore_position(self, position_ms: int) -> None:
+        if position_ms < POSITION_MIN_RESTORE_MS:
+            return
+
+        async def _do() -> None:
+            for _ in range(10):
+                await asyncio.sleep(0.5)
+                dur = self.player.get_length()
+                if dur > 0:
+                    if position_ms < dur - POSITION_END_MARGIN_MS:
+                        self.player.set_time(position_ms)
+                        log.info("Restored position: %s", format_ms(position_ms))
+                    else:
+                        log.info("Saved position near end — starting from beginning")
+                    return
+            log.warning("Could not restore position — no duration reported")
+
+        asyncio.create_task(_do())
+
+    def next_episode(self) -> None:
+        if not self.episodes:
+            return
+        if self.current_index < len(self.episodes) - 1:
+            self.play_index(self.current_index + 1)
+        else:
+            self.play_index(0)
+
+    def prev_episode(self) -> None:
+        if self.current_index > 0:
+            self.play_index(self.current_index - 1)
+
+    def toggle_pause(self) -> None:
+        self.player.pause()
+        save_state(self)
+
+    def seek_relative(self, seconds: int) -> None:
+        cur = self.player.get_time()
+        dur = self.player.get_length()
+        if cur < 0 or dur <= 0:
+            return
+        self.player.set_time(max(0, min(dur - 1000, cur + seconds * 1000)))
+
+    def set_volume(self, pct: int) -> None:
+        clamped = max(0, min(100, pct))
+        if clamped != self.get_volume():
+            self.player.audio_set_volume(clamped)
+            save_state(self)
+
+    def get_volume(self) -> int:
+        vol = self.player.audio_get_volume()
+        return vol if vol >= 0 else 70
+
+    def get_state(self):
+        return self.list_player.get_state()
+
+    def is_paused(self) -> bool:
+        return self.player.get_state() == vlc.State.Paused
+
+    def get_current_ep_index(self) -> int:
+        return self.current_index
+
+    def get_current_ep_name(self) -> Optional[str]:
+        if not self.episodes or self.current_index >= len(self.episodes):
+            return None
+        return self.episodes[self.current_index].stem
+
+    def get_time_ms(self) -> int:
+        return self.player.get_time()
+
+    def get_length_ms(self) -> int:
+        return self.player.get_length()
+
+    def get_actual_ep_index(self) -> int:
+        if not self.episodes:
+            return -1
+
+        media = self.player.get_media()
+        if not media:
+            return -1
+
+        try:
+            mrl = media.get_mrl()
+            for i, ep in enumerate(self.episodes):
+                if ep.as_uri() == mrl:
+                    return i
+        except Exception:
+            pass
+
+        return -1
+
+    def pick_shuffle_show(self) -> Optional[str]:
+        shows = get_shows()
+        if not shows:
+            return None
+
+        choices = [s for s in shows if s != self.shuffle_last]
+        if not choices:
+            choices = list(shows.keys())
+
+        pick = random.choice(choices)
+        self.shuffle_last = pick
+        return pick
+
+    def pick_random_episode_in_current_show(self) -> int:
+        if not self.episodes:
+            return 0
+        return random.randint(0, len(self.episodes) - 1)
+
+
+tv = TVPlayer()
