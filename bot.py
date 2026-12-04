@@ -8,6 +8,7 @@ import discord
 
 import core
 import ui
+from tv_overlays import Overlays
 from browser_requests import BrowserRequests, canonical_youtube_share, gf2_http_url
 
 intents = discord.Intents.default()
@@ -485,7 +486,6 @@ async def _restore_stream_state(state: dict) -> None:
     core.tv.resume_shuffle_mode = state.get("resume_shuffle_mode", core.SHUFFLE_OFF)
     context = state.get("online_episode")
     if context:
-        core.tv.set_volume(state.get("volume", 70))
         if state.get("online_continuation_paused"):
             ep = core.online_catalog.catalog.get(context["episode_id"])
             core.tv.begin_stream_loading(core.online_catalog.SHOW_NAME, core.online_catalog.display(ep), ep.get("url", ""), core.STREAM_SOURCE_YOUTUBE, context)
@@ -500,13 +500,11 @@ async def _restore_stream_state(state: dict) -> None:
     stream_original_url = state.get("stream_original_url", "")
     stream_url = state.get("stream_url", "")
     stream_source_type = state.get("stream_source_type", "")
-    saved_volume = state.get("volume", 70)
     saved_shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
 
     stream = core.get_stream_by_name(stream_category, stream_name) if stream_category and stream_name else None
 
     core.tv.shuffle_mode = saved_shuffle_mode
-    core.tv.set_volume(saved_volume)
     core.tv.resume_show_name = state.get("resume_show_name") or None
     core.tv.resume_episode_index = state.get("resume_episode_index", 0)
     core.tv.resume_position_ms = state.get("resume_position_ms", 0)
@@ -527,7 +525,6 @@ async def _restore_stream_state(state: dict) -> None:
                     restore_url,
                     restore_source_type,
                 )
-                core.tv.set_volume(saved_volume)
         except Exception as e:
             if restore_source_type == core.STREAM_SOURCE_YOUTUBE and core.is_youtube_auth_error(e):
                 core.tv.last_error = None
@@ -554,12 +551,10 @@ async def _restore_show_state(state: dict, shows: dict) -> None:
     show_name = state.get("show")
     episode_index = state.get("episode", 0)
     position_ms = state.get("position_ms", 0)
-    saved_volume = state.get("volume", 70)
     saved_shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
 
     if not show_name or show_name not in shows:
         core.tv.shuffle_mode = saved_shuffle_mode
-        core.tv.set_volume(saved_volume)
         return
 
     episodes = shows[show_name]
@@ -568,7 +563,6 @@ async def _restore_show_state(state: dict, shows: dict) -> None:
     async with core.player_lock:
         core.tv.shuffle_mode = saved_shuffle_mode
         core.tv.load_show(show_name, episodes, start_index=episode_index)
-        core.tv.set_volume(saved_volume)
 
     if position_ms > 0:
         core.tv.restore_position(position_ms)
@@ -622,6 +616,10 @@ async def on_ready() -> None:
             core.log.warning("TV channel is not available yet. Panel will retry from watchdog: %s", e)
 
         state = core.load_state()
+        try:
+            core.apply_tv_settings(state.get("volume", core.VLC_DEFAULT_VOLUME))
+        except OSError:
+            core.log.warning("Could not persist migrated TV settings", exc_info=True)
         shows = core.get_shows()
 
         core.PANEL_HIDDEN = state.get("panel_hidden", False)
@@ -652,6 +650,8 @@ async def on_ready() -> None:
             _library_watchdog_task = _create_background_task(library_watchdog(), "library-watchdog")
 
         _create_background_task(online_catalog_watchdog(), "online-catalog-watchdog")
+        overlays = Overlays(core.tv.overlay_snapshot, lambda: core.settings)
+        _create_background_task(overlays.run(), "social-overlays")
         if browser_requests.webhook_ids and channel is not None:
             permissions = channel.permissions_for(channel.guild.me)
             if not permissions.manage_messages:

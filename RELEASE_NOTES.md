@@ -1,12 +1,12 @@
-# 9.0.9 - Stremio playback and Goonflix GF2
+# 9.0.10 - Playback settings and overlays
 
 ### Added
 
-- Adds Stremio playback integration and GF2 playback request handling.
+- Adds playback settings and configurable on-screen overlays.
 
 ### Changed
 
-- Improves stream request validation and playback recovery.
+- Improves synchronization between overlay controls and the active player.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.

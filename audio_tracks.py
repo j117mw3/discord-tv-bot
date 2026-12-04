@@ -50,13 +50,14 @@ def choose_english(tracks: list[AudioTrack], current_id: int) -> AudioTrack | No
     return min(candidates, key=lambda track: (secondary_audio(track), track.id != current_id))
 
 
-def read_tracks(vlc, media, player) -> list[AudioTrack]:
+def read_tracks(vlc, media, player, *, subtitles=False) -> list[AudioTrack]:
     """Snapshot LibVLC 3 metadata and release its C allocation on every path.
 
     python-vlc's tracks_get generator does not release its backing array in the
     deployed binding; use the paired native functions directly instead.
     """
-    labels = {int(identity): text(label) for identity, label in (player.audio_get_track_description() or []) if int(identity) >= 0}
+    descriptors = player.video_get_spu_description() if subtitles else player.audio_get_track_description()
+    labels = {int(identity): text(label) for identity, label in (descriptors or []) if int(identity) >= 0}
     metadata = {}
     pointer = ctypes.POINTER(vlc.MediaTrack)()
     count = vlc.libvlc_media_tracks_get(media, ctypes.byref(pointer))
@@ -64,7 +65,7 @@ def read_tracks(vlc, media, player) -> list[AudioTrack]:
         array = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(_NativeMediaTrack) * count))
         for index in range(count):
             track = array.contents[index].contents
-            if track.type == 0:  # libvlc_track_audio
+            if track.type == (2 if subtitles else 0):
                 metadata[track.id] = (text(track.language), text(track.description))
     finally:
         if pointer:

@@ -2070,79 +2070,184 @@ class QueueView(View):
             attachments=[],
         )
 
+_SETTINGS_TOGGLES = {
+    "subtitles": "Subtitles", "live_chat": "Live Chat", "comments": "Comments",
+    "skip_intro": "Skip Intro", "skip_outro": "Skip Outro",
+}
+_SETTINGS_NUMBERS = {
+    "chat_delay": ("Chat Delay", 120, " seconds"),
+    "local_volume": ("Default Local Volume", 100, "%"),
+    "stream_volume": ("Default Stream Volume", 200, "%"),
+}
+
+
+def _setting_enabled(key: str) -> bool:
+    if key == "skip_intro":
+        return core.INTRODB_SKIP_INTROS
+    if key == "skip_outro":
+        return core.INTRODB_SKIP_OUTROS
+    return getattr(core.settings, key)
+
+
+def settings_embed(note: str = "") -> discord.Embed:
+    rows = [f"**{label}**  {'On' if _setting_enabled(key) else 'Off'}" for key, label in _SETTINGS_TOGGLES.items()]
+    rows.append(f"**Chat Layout**  {'Side Panel' if core.settings.chat_layout == 'side' else 'Slow Mode'}")
+    for key, (label, _, unit) in _SETTINGS_NUMBERS.items():
+        rows.append(f"**{label}**  {getattr(core.settings, key)}{unit}")
+    rows.append("Default volumes apply the next time the bot starts.")
+    if not core.tv.stream_normalization_available():
+        rows.append("Stream normalization and boost above 100% are unavailable on this host or stream.")
+    if note:
+        rows.append(f"\n{note}")
+    return discord.Embed(title="Settings", description="\n".join(rows), color=COLOR_QUEUE)
+
+
+class SettingsNumberModal(discord.ui.Modal):
+    def __init__(self, key: str) -> None:
+        self.key = key
+        label, self.maximum, _ = _SETTINGS_NUMBERS[key]
+        super().__init__(title=label)
+        self.amount = discord.ui.TextInput(
+            label=f"Whole number from 0 to {self.maximum}",
+            default=str(getattr(core.settings, key)), max_length=3,
+        )
+        self.add_item(self.amount)
+
+    async def on_submit(self, inter: discord.Interaction) -> None:
+        value = self.amount.value.strip()
+        if not re.fullmatch(r"[0-9]{1,3}", value) or int(value) > self.maximum:
+            await inter.response.send_message(f"Enter a whole number from 0 to {self.maximum}.", ephemeral=True)
+            return
+        try:
+            core.update_tv_settings(**{self.key: int(value)})
+        except OSError:
+            core.log.warning("Could not save TV settings", exc_info=True)
+            await inter.response.send_message("Could not save Settings.", ephemeral=True)
+            return
+        await inter.response.edit_message(embed=settings_embed(), view=TVSettingsView())
+
+
+class TVSettingsView(View):
+    def __init__(self) -> None:
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
+        self.menu = Select(placeholder="Change a setting", options=[
+            *(discord.SelectOption(label=label, value=key) for key, label in _SETTINGS_TOGGLES.items()),
+            discord.SelectOption(label="Chat Layout", value="chat_layout"),
+            *(discord.SelectOption(label=label, value=key) for key, (label, _, _) in _SETTINGS_NUMBERS.items()),
+            discord.SelectOption(label="Refresh Library", value="refresh"),
+        ])
+        self.menu.callback = self.change
+        self.add_item(self.menu)
+
+    async def change(self, inter: discord.Interaction) -> None:
+        choice = self.menu.values[0]
+        if choice in _SETTINGS_NUMBERS:
+            await inter.response.send_modal(SettingsNumberModal(choice))
+            return
+        if choice == "refresh":
+            await inter.response.defer()
+            try:
+                await asyncio.to_thread(core.load_shows_cache)
+                await asyncio.to_thread(core.load_streams_cache)
+                note = core.library_stats()
+            except Exception:
+                core.log.exception("Library refresh failed")
+                note = "Could not refresh the library."
+            await inter.edit_original_response(embed=settings_embed(note), view=TVSettingsView())
+            if update_panel is not None:
+                await update_panel()
+            return
+        try:
+            if choice == "skip_intro":
+                core.toggle_introdb_skip_intros()
+            elif choice == "skip_outro":
+                core.toggle_introdb_skip_outros()
+            elif choice == "chat_layout":
+                core.update_tv_settings(chat_layout="side" if core.settings.chat_layout == "slow" else "slow")
+            else:
+                core.update_tv_settings(**{choice: not _setting_enabled(choice)})
+        except OSError:
+            core.log.warning("Could not save TV settings", exc_info=True)
+            await inter.response.send_message("Could not save Settings.", ephemeral=True)
+            return
+        await inter.response.edit_message(embed=settings_embed(), view=TVSettingsView())
+        if choice in {"skip_intro", "skip_outro"} and update_panel is not None:
+            await update_panel()
+
+
+def _shows_menu_options() -> list[discord.SelectOption]:
+    mode_label = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
+    vol = core.tv.get_volume()
+
+    return [
+        discord.SelectOption(
+            label="Browse Shows",
+            value="browse",
+            description="Open the show browser",
+            emoji="📺",
+        ),
+        discord.SelectOption(
+            label="TV Queue",
+            value="queue",
+            description="Open the current TV queue",
+            emoji="📑",
+        ),
+        discord.SelectOption(
+            label="Open Stream",
+            value="streams",
+            description="Browse live streams by category",
+            emoji="📡",
+        ),
+        discord.SelectOption(
+            label=f"Shuffle Mode ({mode_label})",
+            value="shuffle",
+            description="Cycle shuffle mode",
+            emoji="🔀",
+        ),
+        discord.SelectOption(
+            label=("Show Panel" if core.PANEL_HIDDEN else "Hide Panel"),
+            value="toggle_panel",
+            description=("Restore the panel embed" if core.PANEL_HIDDEN else "Hide the panel embed and keep the buttons"),
+            emoji="🫥" if not core.PANEL_HIDDEN else "🪄",
+        ),
+        discord.SelectOption(
+            label="Watch History",
+            value="history",
+            description="Show recent history",
+            emoji="📜",
+        ),
+        discord.SelectOption(
+            label="Settings", value="settings", description="Playback and display settings",
+        ),
+        discord.SelectOption(
+            label="Fullscreen Fix",
+            value="fullscreen_fix",
+            description="Force VLC back into fullscreen",
+            emoji="🖥️",
+        ),
+        discord.SelectOption(
+            label=f"Volume Up ({vol}%)",
+            value="volup",
+            description="Raise VLC volume by 10%",
+            emoji="🔊",
+        ),
+        discord.SelectOption(
+            label=f"Volume Down ({vol}%)",
+            value="voldown",
+            description="Lower VLC volume by 10%",
+            emoji="🔉",
+        ),
+    ]
+
+
 class ShowsMenu(Select):
     def __init__(self) -> None:
-        mode_label = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
-        vol = core.tv.get_volume()
-
-        options = [
-            discord.SelectOption(
-                label="Browse Shows",
-                value="browse",
-                description="Open the show browser",
-                emoji="📺",
-            ),
-            discord.SelectOption(
-                label="TV Queue",
-                value="queue",
-                description="Open the current TV queue",
-                emoji="📑",
-            ),
-            discord.SelectOption(
-                label="Open Stream",
-                value="streams",
-                description="Browse live streams by category",
-                emoji="📡",
-            ),
-            discord.SelectOption(
-                label=f"Shuffle Mode ({mode_label})",
-                value="shuffle",
-                description="Cycle shuffle mode",
-                emoji="🔀",
-            ),
-            discord.SelectOption(
-                label=("Show Panel" if core.PANEL_HIDDEN else "Hide Panel"),
-                value="toggle_panel",
-                description=("Restore the panel embed" if core.PANEL_HIDDEN else "Hide the panel embed and keep the buttons"),
-                emoji="🫥" if not core.PANEL_HIDDEN else "🪄",
-            ),
-            discord.SelectOption(
-                label="Refresh Library",
-                value="refresh",
-                description=f"Rescan {core.library_path_summary()}",
-                emoji="🔄",
-            ),
-            discord.SelectOption(
-                label="Watch History",
-                value="history",
-                description="Show recent history",
-                emoji="📜",
-            ),
-            discord.SelectOption(
-                label="Fullscreen Fix",
-                value="fullscreen_fix",
-                description="Force VLC back into fullscreen",
-                emoji="🖥️",
-            ),
-            discord.SelectOption(
-                label=f"Volume Up ({vol}%)",
-                value="volup",
-                description="Raise VLC volume by 10%",
-                emoji="🔊",
-            ),
-            discord.SelectOption(
-                label=f"Volume Down ({vol}%)",
-                value="voldown",
-                description="Lower VLC volume by 10%",
-                emoji="🔉",
-            ),
-        ]
 
         super().__init__(
             placeholder="Shows & Streams",
             min_values=1,
             max_values=1,
-            options=options,
+            options=_shows_menu_options(),
             custom_id="shows_menu",
             row=1,
         )
@@ -2228,25 +2333,8 @@ class ShowsMenu(Select):
 
             return
 
-        if choice == "refresh":
-            await inter.response.defer(ephemeral=True)
-
-            await asyncio.to_thread(core.load_shows_cache)
-            await asyncio.to_thread(core.load_streams_cache)
-
-            if update_panel is not None:
-                await update_panel()
-
-            msg = await inter.followup.send(
-                embed=discord.Embed(
-                    title="🔄  Library Refreshed",
-                    description=core.library_stats(),
-                    color=COLOR_QUEUE,
-                ),
-                ephemeral=True,
-                wait=True,
-            )
-            asyncio.create_task(_delete_message_later(msg))
+        if choice == "settings":
+            await inter.response.send_message(embed=settings_embed(), view=TVSettingsView(), ephemeral=True)
             return
 
         if choice == "history":
@@ -2624,70 +2712,7 @@ class MainControlView(View):
                 item.disabled = False
 
             elif cid == "shows_menu":
-                mode_label = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
-                vol = core.tv.get_volume()
-                item.options = [
-                    discord.SelectOption(
-                        label="Browse Shows",
-                        value="browse",
-                        description="Open the show browser",
-                        emoji="📺",
-                    ),
-                    discord.SelectOption(
-                        label="TV Queue",
-                        value="queue",
-                        description="Open the current TV queue",
-                        emoji="📑",
-                    ),
-                    discord.SelectOption(
-                        label="Open Stream",
-                        value="streams",
-                        description="Browse live streams by category",
-                        emoji="📡",
-                    ),
-                    discord.SelectOption(
-                        label=f"Shuffle Mode ({mode_label})",
-                        value="shuffle",
-                        description="Cycle shuffle mode",
-                        emoji="🔀",
-                    ),
-                    discord.SelectOption(
-                        label=("Show Panel" if core.PANEL_HIDDEN else "Hide Panel"),
-                        value="toggle_panel",
-                        description=("Restore the panel embed" if core.PANEL_HIDDEN else "Hide the panel embed and keep the buttons"),
-                        emoji="🫥" if not core.PANEL_HIDDEN else "🪄",
-                    ),
-                    discord.SelectOption(
-                        label="Refresh Library",
-                        value="refresh",
-                        description=f"Rescan {core.library_path_summary()}",
-                        emoji="🔄",
-                    ),
-                    discord.SelectOption(
-                        label="Watch History",
-                        value="history",
-                        description="Show recent history",
-                        emoji="📜",
-                    ),
-                    discord.SelectOption(
-                        label="Fullscreen Fix",
-                        value="fullscreen_fix",
-                        description="Force VLC back into fullscreen",
-                        emoji="🖥️",
-                    ),
-                    discord.SelectOption(
-                        label=f"Volume Up ({vol}%)",
-                        value="volup",
-                        description="Raise VLC volume by 10%",
-                        emoji="🔊",
-                    ),
-                    discord.SelectOption(
-                        label=f"Volume Down ({vol}%)",
-                        value="voldown",
-                        description="Lower VLC volume by 10%",
-                        emoji="🔉",
-                    ),
-                ]
+                item.options = _shows_menu_options()
 
         self._arrange_controls()
         return self

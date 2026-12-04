@@ -1,0 +1,296 @@
+"""Playback-scoped social overlays. Provider and display failures are optional."""
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import aiohttp
+
+log = logging.getLogger(__name__)
+SHARE_ID = re.compile(r"/live/([0-9a-f]{32})\.m3u8")
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+TEXT_LIMIT = 240
+CHAT_RETENTION = 150
+
+
+def source_for(url, metadata, settings):
+    try:
+        source = urlsplit(url or "")
+        if source.scheme != "https" or source.username or source.password or source.port not in (None, 443):
+            return None
+        if source.hostname == "gf.xevio.org" and settings.live_chat:
+            match = SHARE_ID.fullmatch(source.path)
+            if match:
+                return ("chat", match[1])
+        if not settings.comments or source.hostname not in {"www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"}:
+            return None
+        if source.hostname == "youtu.be":
+            video = source.path.strip("/")
+        elif source.path.startswith("/shorts/"):
+            video = source.path.removeprefix("/shorts/")
+        elif source.path == "/watch":
+            video = parse_qs(source.query).get("v", [""])[0]
+        else:
+            return None
+        if not VIDEO_ID.fullmatch(video) or metadata.get("live_status") != "not_live":
+            return None
+        duration = float(metadata["duration"])
+        width, height = int(metadata["width"]), int(metadata["height"])
+        if 0 < duration <= 180 and 0 < width <= height:
+            return ("comments", video, duration, width, height)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
+    return None
+
+
+def comment_at(comments, time_ms, duration):
+    index = (time_ms - 3000) // 4000
+    count = min(10, len(comments), max(0, math.floor((duration - 3) / 4)))
+    return comments[index] if 0 <= index < count else None
+
+
+def safe_text(text, limit=TEXT_LIMIT):
+    if not isinstance(text, str):
+        return ""
+    return " ".join("".join(ch for ch in text[:limit * 4] if ch.isprintable() or ch.isspace()).split())[:limit]
+
+
+class Chat:
+    def __init__(self):
+        self.messages = OrderedDict()
+        self.seen = OrderedDict()
+        self.connected = False
+        self.last_slow = []
+        self.last_slow_update = -1e9
+
+    def accept(self, event, now):
+        kind = event.get("type")
+        message_id = safe_text(event.get("id"), 128)
+        author_id = safe_text(event.get("author_id"), 128)
+        if kind == "ready":
+            self.connected = True
+            return
+        if kind == "unavailable":
+            self.connected = False
+            self.messages.clear()
+        if kind in {"clear", "delete", "clear_user", "unavailable"}:
+            self.last_slow_update = -1e9
+        if kind == "clear":
+            self.messages.clear()
+        elif kind == "clear_user" and author_id:
+            for key, (_, owner, _, _) in list(self.messages.items()):
+                if owner == author_id:
+                    self.messages.pop(key)
+        elif kind == "delete" and message_id:
+            self.messages.pop(message_id, None)
+            self._remember(message_id)
+        elif kind == "message" and message_id and message_id not in self.seen:
+            name, text = safe_text(event.get("name"), 32), safe_text(event.get("text"))
+            if text:
+                self._remember(message_id)
+                self.messages[message_id] = (now, author_id, name, text)
+                if len(self.messages) > 2000:
+                    self.messages.popitem(last=False)
+
+    def _remember(self, message_id):
+        self.seen[message_id] = None
+        if len(self.seen) > 4000:
+            self.seen.popitem(last=False)
+
+    def visible(self, now, delay, side):
+        while self.messages and now - next(iter(self.messages.values()))[0] > CHAT_RETENTION:
+            self.messages.popitem(last=False)
+        rows = [(time_received, name, text) for time_received, _, name, text in self.messages.values()
+                if now - time_received >= delay]
+        if side:
+            return [(name, text, 1) for _, name, text in rows[-80:]]
+        if now - self.last_slow_update < 1:
+            return self.last_slow
+        self.last_slow_update = now
+        clustered = OrderedDict()
+        for received, name, text in rows:
+            if now - received - delay > 12:
+                continue
+            key = text.casefold()
+            count = clustered.get(key, ("", "", 0))[2]
+            clustered[key] = (name, text if len(text) <= 100 else text[:99] + "…", count + 1)
+            clustered.move_to_end(key)
+        self.last_slow = list(clustered.values())[-3:]
+        return self.last_slow
+
+
+class OverlayDisplay:
+    def __init__(self):
+        self.process = None
+        self.last = None
+        self.retry_at = 0
+
+    async def send(self, frame):
+        if self.process and self.process.returncode is not None:
+            self.process = None
+            self.last = None
+            self.retry_at = time.monotonic() + 5
+        if not self.process:
+            if not frame or time.monotonic() < self.retry_at:
+                return
+            self.process = await asyncio.create_subprocess_exec(
+                sys.executable, str(Path(__file__).with_name("tv_overlay_window.py")), str(os.getpid()),
+                stdin=asyncio.subprocess.PIPE,
+            )
+        if frame == self.last:
+            return
+        self.process.stdin.write((json.dumps(frame, ensure_ascii=True) + "\n").encode())
+        try:
+            await asyncio.wait_for(self.process.stdin.drain(), 0.5)
+        except (TimeoutError, BrokenPipeError, ConnectionResetError):
+            await self.close()
+            self.retry_at = time.monotonic() + 5
+            return
+        self.last = frame
+
+    async def close(self):
+        process, self.process = self.process, None
+        self.last = None
+        if process and process.returncode is None:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), 2)
+            except TimeoutError:
+                process.terminate()
+                await process.wait()
+
+
+class Overlays:
+    def __init__(self, snapshot, preferences, display=None):
+        self.snapshot = snapshot
+        self.preferences = preferences
+        self.display = display or OverlayDisplay()
+        endpoint = os.getenv("GOONFLIX_OVERLAY_URL", "https://gf.xevio.org").rstrip("/")
+        try:
+            parsed = urlsplit(endpoint)
+            allowed = parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1")
+            self.endpoint = endpoint if allowed and parsed.hostname and not (
+                parsed.username or parsed.password or parsed.query or parsed.fragment
+            ) else ""
+        except ValueError:
+            self.endpoint = ""
+        self.token = os.getenv("GOONFLIX_OVERLAY_TOKEN", "")
+        self.chat = Chat()
+        self.comments = []
+
+    async def run(self):
+        if not self.endpoint or not sys.platform.startswith("linux") or not os.getenv("DISPLAY"):
+            return
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        feed = None
+        current = None
+        async with aiohttp.ClientSession(headers=headers) as session:
+            try:
+                while True:
+                    settings = self.preferences()
+                    sample = None
+                    if settings.comments or settings.live_chat:
+                        try:
+                            sample = await asyncio.to_thread(self.snapshot, settings)
+                        except (OSError, RuntimeError, ValueError):
+                            log.debug("Could not read the active video for overlays", exc_info=True)
+                    key, playback_ms = sample or (None, 0)
+                    if key != current:
+                        if feed:
+                            feed.cancel()
+                            await asyncio.gather(feed, return_exceptions=True)
+                        self.chat = Chat()
+                        self.comments = []
+                        current = key
+                        feed = asyncio.create_task(self._receive(session, key[1])) if key else None
+                    frame = {}
+                    if key:
+                        source = key[1]
+                        if source[0] == "comments":
+                            comment = comment_at(self.comments, playback_ms, source[2])
+                            if comment:
+                                frame = {"comment": comment, "aspect": source[3] / source[4], "playback": key[0]}
+                        else:
+                            side = settings.chat_layout == "side"
+                            chat = self.chat.visible(time.monotonic(), settings.chat_delay, side)
+                            if chat or (side and self.chat.connected):
+                                frame = {"chat": chat, "side": side, "playback": key[0]}
+                    try:
+                        if settings.comments or settings.live_chat:
+                            await self.display.send(frame)
+                        else:
+                            await self.display.close()
+                    except (OSError, RuntimeError):
+                        log.warning("Could not show the desktop overlay", exc_info=True)
+                        await self.display.close()
+                        self.display.retry_at = time.monotonic() + 10
+                    await asyncio.sleep(0.2 if sample else 0.5)
+            finally:
+                if feed:
+                    feed.cancel()
+                    await asyncio.gather(feed, return_exceptions=True)
+                await self.display.close()
+
+    async def _receive(self, session, source):
+        if source[0] == "comments":
+            await self._receive_comments(session, source[1])
+            return
+        await self._receive_chat(session, source[1])
+
+    async def _receive_comments(self, session, video):
+        try:
+            async with session.get(f"{self.endpoint}/overlays/youtube/{video}/comments",
+                                   timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False) as response:
+                if response.status != 200:
+                    return
+                body = await read_limited(response.content, 64 * 1024)
+                comments = json.loads(body).get("comments", [])
+                self.comments = [
+                    (safe_text(record.get("name"), 32), safe_text(record.get("text"), 170))
+                    for record in comments[:10] if isinstance(record, dict) and safe_text(record.get("text"), 170)
+                ]
+        except (aiohttp.ClientError, OSError, ValueError, TypeError, AttributeError, TimeoutError):
+            log.debug("Comment overlay feed unavailable")
+
+    async def _receive_chat(self, session, share):
+        retry = 1
+        while True:
+            try:
+                timeout = aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=35)
+                async with session.get(f"{self.endpoint}/overlays/chat/{share}/events",
+                                       timeout=timeout, allow_redirects=False) as response:
+                    if response.status in {401, 403, 404, 410}:
+                        return
+                    if response.status == 200:
+                        retry = 1
+                        async for line in response.content:
+                            if line.startswith(b"data: ") and len(line) <= 4096:
+                                try:
+                                    event = json.loads(line[6:])
+                                    if isinstance(event, dict):
+                                        self.chat.accept(event, time.monotonic())
+                                except ValueError:
+                                    continue
+            except (aiohttp.ClientError, OSError, ValueError, TimeoutError):
+                log.debug("Chat overlay disconnected")
+            self.chat.accept({"type": "unavailable"}, time.monotonic())
+            await asyncio.sleep(retry)
+            retry = min(30, retry * 2)
+
+
+async def read_limited(stream, maximum):
+    body = bytearray()
+    async for block in stream.iter_chunked(4096):
+        body.extend(block)
+        if len(body) > maximum:
+            raise ValueError("Overlay response too large")
+    return body

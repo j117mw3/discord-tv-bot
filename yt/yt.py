@@ -736,6 +736,8 @@ def _metadata_from_ytdlp_json(data: Dict[str, Any]) -> Dict[str, str]:
     return {
         "title": str(data.get("title") or "").strip(),
         "uploader": str(data.get("uploader") or data.get("channel") or data.get("channel_id") or "").strip(),
+        **{key: str(data[key]) for key in ("duration", "width", "height", "live_status")
+           if data.get(key) is not None},
     }
 
 

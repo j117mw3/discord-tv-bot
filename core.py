@@ -21,6 +21,11 @@ import discord
 import vlc
 
 import gf2_media
+import tv_settings
+from tv_audio import StreamGain
+from tv_overlays import source_for
+from tv_subtitles import Subtitles
+from dataclasses import asdict
 import platform_runtime
 import online_catalog
 import audio_tracks
@@ -213,6 +218,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".we
 EPISODES_PER_PAGE = 25
 SHOWS_PER_PAGE = 25
 STATE_FILE = "tv_state.json"
+SETTINGS_FILE = "tv_settings.json"
 SHOW_BOOKMARKS_FILE = "tv_show_bookmarks.json"
 STREAMS_FILE = "Streams.json"
 SUGGESTIONS_FILE = "suggestions.json"
@@ -400,6 +406,28 @@ def save_state(player: "TVPlayer") -> None:
         _atomic_write_json(STATE_FILE, state)
     except Exception as e:
         log.warning("Could not save state: %s", e)
+
+
+def apply_tv_settings(legacy_volume: int) -> None:
+    global settings
+    raw = _read_json_file(SETTINGS_FILE, None)
+    settings = tv_settings.Settings.load(raw, legacy_volume)
+    tv._session_volumes.update(local=settings.local_volume, stream=settings.stream_volume)
+    tv._apply_target_volume()
+    if raw is None:
+        _atomic_write_json(SETTINGS_FILE, asdict(settings))
+
+
+def update_tv_settings(**changes) -> None:
+    global settings
+    candidate = settings.updated(**changes)
+    _atomic_write_json(SETTINGS_FILE, asdict(candidate))
+    settings = candidate
+    if "subtitles" in changes:
+        tv.schedule_subtitles()
+
+
+settings = tv_settings.Settings()
 
 
 def load_state() -> dict:
@@ -3356,7 +3384,18 @@ class TVPlayer:
         self._last_saved_position_ms: int = -1
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._vlc_advanced: bool = False
-        self._target_volume: int = VLC_DEFAULT_VOLUME
+        self._session_volumes = {"local": VLC_DEFAULT_VOLUME, "stream": VLC_DEFAULT_VOLUME}
+        self._audio_filter_active = False
+        self._stream_gain = StreamGain()
+        if self._stream_gain.available:
+            self._stream_gain.enable_discovery()
+        self._reported_filter_unavailable = False
+        self._normalization_checked_token = None
+        self._normalization_failed_token = None
+        self._subtitles = Subtitles()
+        self._subtitles_pending = False
+        self._subtitles_dirty = False
+        self._overlay_metadata = {}
         self._last_volume_reapply_time: float = 0.0
         self._last_pos_save_time: float = 0.0
         self._last_playing_evt_time: float = 0.0
@@ -4272,7 +4311,7 @@ class TVPlayer:
         save_state(self)
         return True
 
-    def _build_instance(self, stream_mode: bool = False) -> vlc.Instance:
+    def _build_instance(self, stream_mode: bool = False, normalize: bool = False) -> vlc.Instance:
         options = [
             "--quiet",
             "--verbose=-1",
@@ -4281,7 +4320,6 @@ class TVPlayer:
             "--disc-caching=3000",
             "--live-caching=5000",
             "--no-sub-autodetect-file",
-            "--no-spu",
             "--avcodec-hw=none",
             "--no-video-title-show",
             "--no-snapshot-preview",
@@ -4294,6 +4332,7 @@ class TVPlayer:
         # Force a plain X11 software video output on Linux by default. Windows
         # keeps the exact old behavior. Set VLC_LINUX_VOUT=auto to let VLC choose.
         if getattr(platform_runtime, "IS_LINUX", False):
+            options.append(f"--video-title=Goonflix VLC {os.getpid()}")
             linux_vout = os.getenv("VLC_LINUX_VOUT", "xcb_x11").strip()
             if linux_vout and linux_vout.lower() not in {"auto", "default"}:
                 options.append(f"--vout={linux_vout}")
@@ -4318,6 +4357,12 @@ class TVPlayer:
                 "--live-caching=8000",
             ])
 
+        if normalize:
+            options.extend([
+                "--audio-filter=goonflix_loudness",
+                f"--goonflix-gain-file={self._stream_gain.path}",
+                "--no-spdif",
+            ])
         return vlc.Instance(*options)
 
     def _wire_vlc_events(self) -> None:
@@ -4337,6 +4382,10 @@ class TVPlayer:
             p_em.event_attach(vlc.EventType.MediaPlayerPaused, self._on_vlc_paused)
             p_em.event_attach(vlc.EventType.MediaPlayerPlaying, self._on_vlc_playing)
             p_em.event_attach(vlc.EventType.MediaPlayerMediaChanged, self._on_vlc_media_changed)
+            for name in ("MediaPlayerESAdded", "MediaPlayerESSelected"):
+                event_type = getattr(vlc.EventType, name, None)
+                if event_type is not None:
+                    p_em.event_attach(event_type, self._on_vlc_subtitle_event)
 
     def _recreate_player(self, stream_mode: bool = False) -> None:
         """Ensure VLC exists without creating a fresh audio session every time.
@@ -4353,11 +4402,12 @@ class TVPlayer:
         troubleshooting if you intentionally want the old rebuild behavior.
         """
         with self._vlc_lock:
-            volume = max(0, min(100, int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))))
+            normalize = stream_mode and self._stream_gain.available
             force_recreate = os.getenv("TV_VLC_FORCE_RECREATE", "0").strip().lower() in {"1", "true", "yes", "on"}
 
             if (
                 not force_recreate
+                and self._audio_filter_active == normalize
                 and self.instance is not None
                 and self.player is not None
                 and self.list_player is not None
@@ -4384,7 +4434,7 @@ class TVPlayer:
                 # One normal set is fine. Do not repeatedly force volume during
                 # playback; the slider was not the source of the ramp/dip.
                 try:
-                    self.player.audio_set_volume(volume)
+                    self.player.audio_set_volume(self._vlc_volume())
                 except Exception:
                     pass
                 return
@@ -4418,14 +4468,23 @@ class TVPlayer:
                     pass
 
             self._youtube_retired_streams.clear()
-            self.instance = self._build_instance(stream_mode=stream_mode)
+            self._audio_filter_active = False
+            self.instance = self._build_instance(stream_mode=stream_mode, normalize=normalize)
+            if normalize and self.instance is None:
+                self._stream_gain.close()
+                normalize = False
+                self.instance = self._build_instance(stream_mode=stream_mode)
+            self._audio_filter_active = normalize
+            if stream_mode and not normalize and not self._reported_filter_unavailable:
+                self._reported_filter_unavailable = True
+                log.warning("Video-stream loudness normalization is unavailable on this host")
             self.player = self.instance.media_player_new()
             self.list_player = self.instance.media_list_player_new()
             self.list_player.set_media_player(self.player)
             self._wire_vlc_events()
 
             try:
-                self.player.audio_set_volume(volume)
+                self.player.audio_set_volume(self._vlc_volume())
             except Exception:
                 pass
 
@@ -4469,7 +4528,8 @@ class TVPlayer:
             log.debug("VLC instance released")
 
     def _ensure_vlc(self, stream_mode: bool = False) -> None:
-        if self.instance is not None and self.player is not None and self.list_player is not None:
+        if (self.instance is not None and self.player is not None and self.list_player is not None
+                and self._audio_filter_active == (stream_mode and self._stream_gain.available)):
             return
         self._recreate_player(stream_mode=stream_mode)
 
@@ -4513,7 +4573,7 @@ class TVPlayer:
             if self.player is None:
                 return False
 
-            target = max(0, min(100, int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))))
+            target = self._vlc_volume()
             try:
                 current = self.player.audio_get_volume()
             except Exception:
@@ -4523,7 +4583,10 @@ class TVPlayer:
                 return False
 
             try:
-                self.player.audio_set_volume(target)
+                if self.player.audio_set_volume(target) == -1:
+                    self.player.audio_set_volume(min(100, target))
+                    log.warning("VLC rejected the requested video volume of %d%%", target)
+                    return False
                 if current >= 0 and current != target:
                     log.info(
                         "VLC volume drift corrected%s: %s%% -> %s%%",
@@ -4586,8 +4649,56 @@ class TVPlayer:
     def _on_vlc_paused(self, event) -> None:
         self._dispatch(_update_panel_safe())
 
+    def _on_vlc_subtitle_event(self, event) -> None:
+        self.schedule_subtitles()
+
+    def schedule_subtitles(self) -> None:
+        self._dispatch(self._refresh_subtitles(), "subtitle selection")
+
+    async def _refresh_subtitles(self) -> None:
+        self._subtitles_dirty = True
+        if self._subtitles_pending:
+            return
+        self._subtitles_pending = True
+        try:
+            # ES-added may precede the selectable track list. Coalesce a burst
+            # of events without dropping a Settings change during the read.
+            while self._subtitles_dirty:
+                await asyncio.sleep(0.08)
+                self._subtitles_dirty = False
+                await asyncio.to_thread(self._apply_subtitles)
+        finally:
+            self._subtitles_pending = False
+
+    def _apply_subtitles(self) -> None:
+        with self._vlc_lock:
+            if self.player is not None:
+                local_path = None
+                if settings.subtitles and self.current_media_kind == MEDIA_KIND_SHOW and self.episodes:
+                    index = self.get_actual_ep_index()
+                    if 0 <= index < len(self.episodes):
+                        local_path = self.episodes[index]
+                self._subtitles.apply(vlc, self.player, settings.subtitles, self._playback_token, local_path)
+
+    async def _verify_stream_loudness(self, token) -> None:
+        for _ in range(12):
+            await asyncio.sleep(0.2)
+            if token != self._playback_token or not self._audio_filter_active:
+                return
+            if self._stream_gain.processing:
+                await asyncio.to_thread(self._apply_target_volume)
+                return
+        if token == self._playback_token and self._audio_filter_active:
+            self._normalization_failed_token = token
+            log.warning("The VLC loudness filter did not report processing this video stream")
+            await _update_panel_safe()
+
     def _on_vlc_playing(self, event) -> None:
+        if self._audio_filter_active and self._normalization_checked_token != self._playback_token:
+            self._normalization_checked_token = self._playback_token
+            self._dispatch(self._verify_stream_loudness(self._playback_token), "stream loudness verification")
         self._schedule_audio_selection()
+        self.schedule_subtitles()
         self._started_playback = True
         self._cancel_stream_start_watchdog()
         if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
@@ -5387,7 +5498,6 @@ class TVPlayer:
                 media.add_option(":audio-language=eng,en,English")
                 media.add_option(":avcodec-hw=none")
                 media.add_option(":no-avcodec-dr")
-                media.add_option(":no-spu")
                 media.add_option(":no-sub-autodetect-file")
                 media_list.add_media(media)
 
@@ -5397,6 +5507,7 @@ class TVPlayer:
             self.current_index = max(0, min(start_index, len(episodes) - 1))
             self._stamp_nav()
             self._begin_playback_attempt()
+            self._apply_target_volume()
             if self.list_player.play_item_at_index(self.current_index) == -1:
                 raise RuntimeError("VLC rejected the selected episode")
             self._set_fullscreen()
@@ -6131,7 +6242,6 @@ class TVPlayer:
             media.add_option(":file-caching=3000")
             media.add_option(":avcodec-hw=none")
             media.add_option(":no-avcodec-dr")
-            media.add_option(":no-spu")
             media.add_option(":no-sub-autodetect-file")
 
             # Combined YouTube formats still go directly to VLC and need yt-dlp's
@@ -6158,6 +6268,7 @@ class TVPlayer:
             self.current_stream_url = stream_url if gf2_download is not None else playback_url
             self.current_stream_original_url = stream_url
             self.current_stream_source_type = resolved_source_type
+            self._overlay_metadata = stream_metadata
             self._stream_started_at = time.monotonic()
             self._ignore_stream_end_until = self._stream_started_at + STREAM_END_IGNORE_SECONDS
             self._schedule_stream_start_watchdog(stream_url, self._stream_started_at)
@@ -6165,6 +6276,7 @@ class TVPlayer:
             self.current_index = 0
             self._stamp_nav()
             self._begin_playback_attempt()
+            self._apply_target_volume()
             self.player.play()
             self._set_fullscreen()
 
@@ -6461,38 +6573,45 @@ class TVPlayer:
             raise ValueError("Seek offset must be a number of seconds.") from e
         return self.seek_to_ms(current_ms + offset_ms)
 
+    def _volume_category(self) -> str:
+        return "stream" if self.current_media_kind == MEDIA_KIND_STREAM else "local"
+
+    def _vlc_volume(self) -> int:
+        if self._audio_filter_active:
+            self._stream_gain.set(self._session_volumes["stream"])
+            if self._stream_gain.processing:
+                return 100
+        return min(100, self.get_volume())
+
+    def stream_normalization_available(self) -> bool:
+        return self._stream_gain.available and self._normalization_failed_token != self._playback_token
+
     def set_volume(self, pct: int) -> None:
-        try:
-            requested = int(pct)
-        except Exception:
-            requested = VLC_DEFAULT_VOLUME
-        clamped = max(0, min(100, requested))
-        changed = clamped != int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))
-        self._target_volume = clamped
-
         if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
-            if changed:
-                save_state(self)
             return
-
-        with self._vlc_lock:
-            if self.player is not None:
-                try:
-                    current = self.player.audio_get_volume()
-                except Exception:
-                    current = -1
-
-                if current != clamped:
-                    try:
-                        self.player.audio_set_volume(clamped)
-                    except Exception:
-                        pass
-
-        if changed:
-            save_state(self)
+        category = self._volume_category()
+        ceiling = 200 if category == "stream" else 100
+        self._session_volumes[category] = tv_settings.bounded(pct, ceiling, self.get_volume())
+        self._apply_target_volume()
 
     def get_volume(self) -> int:
-        return max(0, min(100, int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))))
+        return self._session_volumes[self._volume_category()]
+
+    def overlay_snapshot(self, preferences):
+        with self._vlc_lock:
+            if (self.player is None or not self._started_playback or self.current_online_episode
+                    or self.current_media_kind != MEDIA_KIND_STREAM
+                    or self.current_stream_source_type == STREAM_SOURCE_SPOTIFY):
+                return None
+            if self.player.get_state() not in (vlc.State.Playing, vlc.State.Paused, vlc.State.Buffering):
+                return None
+            source = source_for(self.current_stream_original_url, self._overlay_metadata, preferences)
+            if source is not None:
+                if (source[0] == "chat" and preferences.chat_layout == "side" and
+                        self._fullscreen_task is not None and not self._fullscreen_task.done()):
+                    return None
+                return ((self._playback_token, source), self.get_time_ms())
+        return None
 
     def get_state(self):
         with self._vlc_lock:
@@ -6528,6 +6647,7 @@ class TVPlayer:
         except Exception as e:
             log.warning("Could not release VLC cleanly during shutdown: %s", e)
         finally:
+            self._stream_gain.close()
             self._loop = None
 
     def is_paused(self) -> bool:
