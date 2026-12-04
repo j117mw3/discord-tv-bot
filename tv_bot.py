@@ -34,17 +34,18 @@ SUGGESTIONS_FILE  = "suggestions.json"
 HISTORY_FILE      = "watch_history.json"
 QUEUE_FILE        = "tv_queue.json"
 
-WATCHDOG_INTERVAL        = 5
-FULLSCREEN_DELAY         = 1.5
-PANEL_REFRESH_DELAY      = 0.5
-PROGRESS_BAR_SIZE        = 14
-SEEK_SECONDS             = 10
-POSITION_SAVE_THRESHOLD  = 10_000
-POSITION_MIN_RESTORE_MS  = 5_000
-POSITION_END_MARGIN_MS   = 10_000
-HISTORY_MAX_DISK         = 200   # entries kept on disk
-HISTORY_DISPLAY          = 10    # entries shown in embed
-NAV_GUARD_SECONDS        = 6
+WATCHDOG_INTERVAL       = 5      # seconds between heartbeat ticks
+FULLSCREEN_DELAY        = 1.5
+PANEL_REFRESH_DELAY     = 0.5
+PROGRESS_BAR_SIZE       = 14
+SEEK_SECONDS            = 10
+POSITION_MIN_RESTORE_MS = 5_000
+POSITION_END_MARGIN_MS  = 10_000
+POSITION_SAVE_INTERVAL  = 10.0   # seconds between event-driven position saves
+HISTORY_MAX_DISK        = 200
+HISTORY_DISPLAY         = 10
+NAV_GUARD_SECONDS       = 6
+VLC_END_GRACE_SECONDS   = 1.0    # grace window after EndReached for NextItemSet
 
 PANEL_EMBED_TITLE_PREFIX = "📺"
 
@@ -67,7 +68,6 @@ IGNORED_EXTENSIONS = {
     '.db', '.ini', '.sfv', '.md5', '.nzb', '.tmp',
 }
 
-# Human-readable labels for history trigger codes.
 TRIGGER_LABELS: Dict[str, str] = {
     "selected":     "picked",
     "skipped":      "skipped to",
@@ -145,7 +145,6 @@ def load_state() -> dict:
 # ─────────────────────────── PERSISTENCE — SUGGESTIONS ─────────────────────
 
 def load_suggestions() -> List[Dict]:
-    """Each entry: {show_name, suggested_by, timestamp, message_id}."""
     try:
         with open(SUGGESTIONS_FILE) as f:
             data = json.load(f)
@@ -213,12 +212,6 @@ def log_history(
     trigger: str,
     user: str = "Auto",
 ) -> None:
-    """
-    Append one episode-start event to watch_history.json.
-
-    ``user`` should be the Discord display name of whoever caused the change.
-    Pass "Auto" (default) for watchdog-driven transitions with no human actor.
-    """
     if not show or not ep_name:
         return
     entry = {
@@ -261,7 +254,6 @@ def build_history_embed() -> discord.Embed:
 
 # ─────────────────────────── PERSISTENCE — QUEUE ───────────────────────────
 
-# In-memory queue. Each entry: {show_name, episode_index, episode_name, added_by, added_at}
 play_queue: List[Dict] = []
 
 
@@ -318,7 +310,7 @@ def build_queue_embed() -> discord.Embed:
         title=f"📑  Watch Queue  ·  {len(play_queue)} item(s)",
         description=desc,
         color=0x5865f2,
-    ).set_footer(text="Queue auto-loads when the current show ends")
+    ).set_footer(text="Queue auto-loads when the current episode ends")
 
 
 # ─────────────────────────── EPISODE COLLECTION ────────────────────────────
@@ -403,7 +395,6 @@ SeasonEntry = Tuple[str, List[Path]]
 
 
 def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
-    """Split a show's episodes into (seasons, root_episodes). Returns ([], all) for flat shows."""
     episodes    = shows_cache.get(show_name, [])
     show_folder = Path(TV_SHOWS_PATH) / show_name
     root_episodes = [ep for ep in episodes if ep.parent == show_folder]
@@ -460,17 +451,244 @@ class TVPlayer:
         self.list_player = self.instance.media_list_player_new()
         self.list_player.set_media_player(self.player)
 
-        self.current_show:           Optional[str]          = None
-        self.episodes:               List[Path]             = []
-        self.current_index:          int                    = 0
-        self.shuffle_mode:           str                    = SHUFFLE_OFF
-        self.shuffle_last:           Optional[str]          = None
-        self.last_error:             Optional[str]          = None
-        self._fullscreen_task:       Optional[asyncio.Task] = None
-        self._last_nav_time:         float                  = 0.0
-        self._last_saved_position_ms: int                   = -1
+        self.current_show:            Optional[str]          = None
+        self.episodes:                List[Path]             = []
+        self.current_index:           int                    = 0
+        self.shuffle_mode:            str                    = SHUFFLE_OFF
+        self.shuffle_last:            Optional[str]          = None
+        self.last_error:              Optional[str]          = None
+        self._fullscreen_task:        Optional[asyncio.Task] = None
+        self._last_nav_time:          float                  = 0.0
+        self._last_saved_position_ms: int                    = -1
 
-    # ── Internal ───────────────────────────────────────────────────────────
+        # Event system state
+        self._loop:                  Optional[asyncio.AbstractEventLoop] = None
+        self._vlc_advanced:          bool  = False  # set by NextItemSet
+        self._last_pos_save_time:    float = 0.0    # debounce for TimeChanged
+        self._last_playing_evt_time: float = 0.0    # debounce for Playing
+
+        # ── Wire up VLC events ────────────────────────────────────────────
+        lp_em = self.list_player.event_manager()
+        lp_em.event_attach(
+            vlc.EventType.MediaListPlayerNextItemSet,
+            self._on_vlc_next_item,
+        )
+
+        p_em = self.player.event_manager()
+        p_em.event_attach(vlc.EventType.MediaPlayerEncounteredError, self._on_vlc_error)
+        p_em.event_attach(vlc.EventType.MediaPlayerEndReached,       self._on_vlc_end_reached)
+        p_em.event_attach(vlc.EventType.MediaPlayerLengthChanged,    self._on_vlc_length_changed)
+        p_em.event_attach(vlc.EventType.MediaPlayerTimeChanged,      self._on_vlc_time_changed)
+        p_em.event_attach(vlc.EventType.MediaPlayerPaused,           self._on_vlc_paused)
+        p_em.event_attach(vlc.EventType.MediaPlayerPlaying,          self._on_vlc_playing)
+        p_em.event_attach(vlc.EventType.MediaPlayerMediaChanged,     self._on_vlc_media_changed)
+
+    # ── Thread-safe dispatch helper ────────────────────────────────────────
+
+    def _dispatch(self, coro) -> None:
+        """Schedule a coroutine on the asyncio loop from VLC's thread."""
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    # ── VLC event callbacks (VLC's internal thread) ────────────────────────
+
+    def _on_vlc_next_item(self, event) -> None:
+        self._vlc_advanced = True
+        self._dispatch(self._handle_auto_advance())
+
+    def _on_vlc_end_reached(self, event) -> None:
+        self._dispatch(self._handle_end_reached())
+
+    def _on_vlc_error(self, event) -> None:
+        self._dispatch(self._handle_error())
+
+    def _on_vlc_length_changed(self, event) -> None:
+        """Duration is now known — refresh so the progress bar fills in."""
+        self._dispatch(update_panel())
+
+    def _on_vlc_time_changed(self, event) -> None:
+        """Very frequent — debounce to at most once per POSITION_SAVE_INTERVAL."""
+        if time.monotonic() - self._last_pos_save_time >= POSITION_SAVE_INTERVAL:
+            self._dispatch(self._handle_time_changed())
+
+    def _on_vlc_paused(self, event) -> None:
+        """Paused from anywhere (PC keyboard, VLC window, Discord button)."""
+        self._dispatch(update_panel())
+
+    def _on_vlc_playing(self, event) -> None:
+        """Resume / seek / initial play — debounced to avoid flood."""
+        now = time.monotonic()
+        if now - self._last_playing_evt_time >= 2.0:
+            self._last_playing_evt_time = now
+            self._dispatch(update_panel())
+
+    def _on_vlc_media_changed(self, event) -> None:
+        """New file loaded into the player."""
+        self._dispatch(update_panel())
+
+    # ── Async handlers (asyncio loop) ─────────────────────────────────────
+
+    async def _handle_auto_advance(self) -> None:
+        """
+        VLC auto-advanced mid-playlist.  Sync current_index, log history,
+        and pop the queue if one is waiting.
+        """
+        if self.nav_guard_active():
+            return
+
+        actual_idx = self.get_actual_ep_index()
+        if actual_idx < 0 or actual_idx == self.current_index:
+            return
+
+        old_idx            = self.current_index
+        self.current_index = actual_idx
+        ep_name            = self.get_current_ep_name() or ""
+        log.info("[VLC Event] Auto-advanced: ep %d → ep %d (%s)",
+                 old_idx + 1, actual_idx + 1, ep_name)
+        log_history(self.current_show, ep_name, actual_idx, "auto:ended", user="Auto")
+        save_state(self)
+
+        if play_queue and self.shuffle_mode == SHUFFLE_OFF:
+            shows = get_shows()
+            next_item = play_queue.pop(0)
+            save_queue()
+            q_show = next_item["show_name"]
+            q_ep   = next_item["episode_index"]
+            q_user = next_item.get("added_by", "Auto")
+            if q_show in shows:
+                log.info("[Queue] Loading on ep transition: %s ep %d", q_show, q_ep + 1)
+                async with player_lock:
+                    self.load_show(q_show, shows[q_show], start_index=q_ep)
+                log_history(q_show, shows[q_show][q_ep].stem, q_ep, "auto:queue", user=q_user)
+                channel = await get_tv_channel()
+                await repost_panel(channel)
+                return
+            else:
+                log.warning("[Queue] '%s' not in library — skipping item", q_show)
+
+        await update_panel()
+
+    async def _handle_end_reached(self) -> None:
+        """
+        Any media file finished.  Wait briefly for NextItemSet; if it doesn't
+        arrive we are at the true end of the playlist and handle
+        shuffle/queue/restart ourselves.
+        """
+        await asyncio.sleep(VLC_END_GRACE_SECONDS)
+
+        if self._vlc_advanced:
+            self._vlc_advanced = False
+            return
+
+        if not self.current_show:
+            return
+
+        log.info("[VLC Event] End of show: %s", self.current_show)
+        shows = get_shows()
+
+        if self.shuffle_mode == SHUFFLE_EPISODES:
+            show_name = self.pick_shuffle_show()
+            if show_name:
+                episodes = shows[show_name]
+                ep_index = random.randint(0, len(episodes) - 1)
+                async with player_lock:
+                    self.load_show(show_name, episodes, start_index=ep_index)
+                log_history(show_name, episodes[ep_index].stem, ep_index,
+                            "auto:shuffle", user="Auto")
+                log.info("[Shuffle:Eps] → %s ep %d", show_name, ep_index + 1)
+
+        elif self.shuffle_mode == SHUFFLE_SHOWS:
+            show_name = self.pick_shuffle_show()
+            if show_name:
+                episodes = shows[show_name]
+                ep_index = random.randint(0, len(episodes) - 1)
+                async with player_lock:
+                    self.load_show(show_name, episodes, start_index=ep_index)
+                log_history(show_name, episodes[ep_index].stem, ep_index,
+                            "auto:shuffle", user="Auto")
+                log.info("[Shuffle:Show] → %s ep %d", show_name, ep_index + 1)
+
+        else:
+            if play_queue:
+                next_item = play_queue.pop(0)
+                save_queue()
+                q_show = next_item["show_name"]
+                q_ep   = next_item["episode_index"]
+                q_user = next_item.get("added_by", "Auto")
+                if q_show in shows:
+                    log.info("[Queue] Auto-loading at end of show: %s ep %d",
+                             q_show, q_ep + 1)
+                    async with player_lock:
+                        self.load_show(q_show, shows[q_show], start_index=q_ep)
+                    log_history(q_show, shows[q_show][q_ep].stem, q_ep,
+                                "auto:queue", user=q_user)
+                else:
+                    log.warning("[Queue] '%s' not in library — falling back to restart", q_show)
+                    if self.current_show in shows:
+                        async with player_lock:
+                            self.load_show(self.current_show, shows[self.current_show],
+                                           start_index=0)
+                        log_history(self.current_show,
+                                    shows[self.current_show][0].stem, 0,
+                                    "auto:ended", user="Auto")
+            elif self.current_show in shows:
+                log.info("[VLC Event] %s finished — restarting from ep 1", self.current_show)
+                async with player_lock:
+                    self.load_show(self.current_show, shows[self.current_show], start_index=0)
+                log_history(self.current_show, shows[self.current_show][0].stem, 0,
+                            "auto:ended", user="Auto")
+
+        channel = await get_tv_channel()
+        await repost_panel(channel)
+
+    async def _handle_error(self) -> None:
+        """
+        VLC hit a playback error.  Post a silent notification to the TV
+        channel and attempt to auto-skip to the next episode.
+        """
+        if self.last_error is not None:
+            return  # Already handling — don't double-fire.
+
+        ep_name = self.get_current_ep_name() or "unknown file"
+        self.last_error = f"VLC error on: {ep_name}"
+        log.error("[VLC Event] Error — %s", ep_name)
+
+        channel = await get_tv_channel()
+        try:
+            await channel.send(
+                embed=discord.Embed(
+                    title="⚠️  Playback Error",
+                    description=(
+                        f"VLC hit an error on:\n**{ep_name}**\n\n"
+                        "Attempting to skip to the next episode…"
+                    ),
+                    color=0xe74c3c,
+                ),
+                silent=True,   # no ping
+            )
+        except Exception as exc:
+            log.warning("Could not post error message: %s", exc)
+
+        if self.episodes and self.current_index < len(self.episodes) - 1:
+            await asyncio.sleep(1.0)
+            async with player_lock:
+                self.next_episode()
+            self.last_error = None
+            log.info("[VLC Event] Auto-skipped past error to ep %d",
+                     self.current_index + 1)
+
+        await update_panel()
+
+    async def _handle_time_changed(self) -> None:
+        """Debounced position save."""
+        now = time.monotonic()
+        if now - self._last_pos_save_time < POSITION_SAVE_INTERVAL:
+            return
+        self._last_pos_save_time = now
+        if self.get_time_ms() > 0:
+            save_state(self)
+
+    # ── Internal helpers ───────────────────────────────────────────────────
 
     def _set_fullscreen(self) -> None:
         if self._fullscreen_task and not self._fullscreen_task.done():
@@ -501,7 +719,8 @@ class TVPlayer:
         if not episodes:
             log.warning("load_show called with empty episode list for '%s' — ignoring", show_name)
             return
-        self.last_error = None
+        self.last_error    = None
+        self._vlc_advanced = False
         try:
             media_list = self.instance.media_list_new()
             for ep in episodes:
@@ -536,10 +755,10 @@ class TVPlayer:
                         self.player.set_time(position_ms)
                         log.info("Restored position: %s", format_ms(position_ms))
                     else:
-                        log.info("Saved position %s is near episode end — starting from beginning",
+                        log.info("Saved position %s near end — starting from beginning",
                                  format_ms(position_ms))
                     return
-            log.warning("Could not restore position — episode did not report duration in time")
+            log.warning("Could not restore position — episode never reported a duration")
         asyncio.create_task(_do())
 
     def next_episode(self) -> None:
@@ -601,6 +820,22 @@ class TVPlayer:
     def get_length_ms(self) -> int:
         return self.player.get_length()
 
+    def get_actual_ep_index(self) -> int:
+        """Match VLC's currently playing MRL back to our episode list."""
+        if not self.episodes:
+            return -1
+        media = self.player.get_media()
+        if not media:
+            return -1
+        try:
+            mrl = media.get_mrl()
+            for i, ep in enumerate(self.episodes):
+                if ep.as_uri() == mrl:
+                    return i
+        except Exception:
+            pass
+        return -1
+
     # ── Shuffle ────────────────────────────────────────────────────────────
 
     def pick_shuffle_show(self) -> Optional[str]:
@@ -625,7 +860,7 @@ tv = TVPlayer()
 # ─────────────────────────── BOT SETUP ─────────────────────────────────────
 
 intents          = discord.Intents.default()
-intents.messages = True           # needed for on_message panel re-anchoring
+intents.messages = True
 bot              = discord.Client(intents=intents)
 
 panel_message: Optional[discord.Message]  = None
@@ -692,7 +927,6 @@ def build_embed() -> discord.Embed:
     e.add_field(name="Now Playing", value=f"**{ep_name}**",          inline=False)
     e.add_field(name="Progress",    value=progress,                  inline=False)
 
-    # Show the front of the queue so everyone can see what's up next.
     if play_queue:
         q   = play_queue[0]
         qty = f"+{len(play_queue)-1} more" if len(play_queue) > 1 else "only item"
@@ -722,10 +956,20 @@ async def get_tv_channel():
 
 
 async def repost_panel(channel) -> None:
+    """
+    Delete the current panel and send a brand-new one at the bottom of the
+    channel so it's always the most recent message and easy to see.
+
+    A lock (repost_lock) ensures only one repost runs at a time — VLC events,
+    on_message, the watchdog, and button callbacks can all safely call this
+    concurrently without ever creating duplicate panels.
+
+    Every send uses silent=True so nobody gets pinged.
+    """
     global panel_message, _panel_view
     async with repost_lock:
         old = panel_message
-        panel_message = None
+        panel_message = None          # Clear immediately; no race can see stale ref.
         if old:
             try:
                 await old.delete()
@@ -738,8 +982,21 @@ async def repost_panel(channel) -> None:
 
 
 async def update_panel() -> None:
+    """
+    Edit the existing panel message in-place (cheaper than a full repost).
+
+    If the message is missing for any reason — deleted externally, never
+    created yet, lost due to a reconnect — fall back to repost_panel so the
+    channel is never left without a working control panel.
+    """
     global panel_message, _panel_view
     if not panel_message:
+        # Panel is gone — restore it silently rather than doing nothing.
+        try:
+            channel = await get_tv_channel()
+            await repost_panel(channel)
+        except Exception as e:
+            log.warning("update_panel: could not repost missing panel: %s", e)
         return
     if _panel_view is None:
         _panel_view = MainControlView()
@@ -748,104 +1005,62 @@ async def update_panel() -> None:
             embed=build_embed(), view=_panel_view.sync_state()
         )
     except discord.NotFound:
+        # Deleted between our existence-check and the edit call.
+        log.info("Panel message not found during update — reposting")
         panel_message = None
         _panel_view   = None
+        try:
+            channel = await get_tv_channel()
+            await repost_panel(channel)
+        except Exception as e:
+            log.warning("update_panel: repost after NotFound failed: %s", e)
     except discord.HTTPException as e:
         log.warning("update_panel HTTP error (will retry next cycle): %s", e)
 
 
 # ─────────────────────────── WATCHDOG TASK ─────────────────────────────────
+# Now just a heartbeat — all discrete state changes are event-driven above.
+# Its only jobs are:
+#   1. Keep the progress bar ticking every 5 seconds.
+#   2. Act as a last-resort safety net: if the panel is somehow gone and
+#      no event has caught it yet, update_panel will repost it.
 
 async def playback_watchdog() -> None:
-    prev_state = None
     while True:
         await asyncio.sleep(WATCHDOG_INTERVAL)
         try:
-            if not tv.current_show:
-                prev_state = None
-                continue
-
-            state = tv.get_state()
-
-            if state == vlc.State.Error:
-                if tv.last_error is None:
-                    ep_name = tv.get_current_ep_name() or "unknown file"
-                    tv.last_error = f"VLC error on: {ep_name}"
-                    log.error("[Watchdog] VLC error — %s", ep_name)
-                prev_state = state
-                await update_panel()
-                continue
-
-            if state == vlc.State.Ended and not tv.nav_guard_active():
-
-                if tv.shuffle_mode == SHUFFLE_EPISODES:
-                    async with player_lock:
-                        show_name = tv.pick_shuffle_show()
-                        if show_name:
-                            episodes = get_shows()[show_name]
-                            ep_index = random.randint(0, len(episodes) - 1)
-                            tv.load_show(show_name, episodes, start_index=ep_index)
-                            log_history(show_name, episodes[ep_index].stem, ep_index, "auto:shuffle", user="Auto")
-                            log.info("[Shuffle:Eps] → %s ep %d", show_name, ep_index + 1)
-
-                elif tv.shuffle_mode == SHUFFLE_SHOWS:
-                    if prev_state != vlc.State.Ended:
-                        async with player_lock:
-                            show_name = tv.pick_shuffle_show()
-                            if show_name:
-                                episodes = get_shows()[show_name]
-                                ep_index = random.randint(0, len(episodes) - 1)
-                                tv.load_show(show_name, episodes, start_index=ep_index)
-                                log_history(show_name, episodes[ep_index].stem, ep_index, "auto:shuffle", user="Auto")
-                                log.info("[Shuffle:Show] → new show %s ep %d", show_name, ep_index + 1)
-
-                else:
-                    # Normal mode — check the queue before falling back to ep-1 restart.
-                    if prev_state != vlc.State.Ended:
-                        shows = get_shows()
-                        if play_queue:
-                            next_item = play_queue.pop(0)
-                            save_queue()
-                            q_show    = next_item["show_name"]
-                            q_ep      = next_item["episode_index"]
-                            # Credit the person who queued the item, not "Auto".
-                            q_user    = next_item.get("added_by", "Auto")
-                            if q_show in shows:
-                                log.info("[Queue] Auto-loading: %s ep %d", q_show, q_ep + 1)
-                                async with player_lock:
-                                    tv.load_show(q_show, shows[q_show], start_index=q_ep)
-                                log_history(q_show, shows[q_show][q_ep].stem, q_ep, "auto:queue", user=q_user)
-                            else:
-                                log.warning("[Queue] Show '%s' not in library — skipping item", q_show)
-                                # Fall back to restarting the current show from ep 1.
-                                if tv.current_show in shows:
-                                    async with player_lock:
-                                        tv.load_show(tv.current_show, shows[tv.current_show], start_index=0)
-                                    log_history(tv.current_show, shows[tv.current_show][0].stem, 0, "auto:ended", user="Auto")
-                        elif tv.current_show in shows:
-                            log.info("[Watchdog] %s finished — restarting from ep 1", tv.current_show)
-                            async with player_lock:
-                                tv.load_show(tv.current_show, shows[tv.current_show], start_index=0)
-                            log_history(tv.current_show, shows[tv.current_show][0].stem, 0, "auto:ended", user="Auto")
-
-            prev_state = state
-
-            cur_pos = tv.get_time_ms()
-            if (cur_pos > 0
-                    and abs(cur_pos - tv._last_saved_position_ms) > POSITION_SAVE_THRESHOLD):
-                save_state(tv)
-
             await update_panel()
-
         except Exception as e:
-            log.error("[Watchdog] Unhandled exception (loop continues): %s", e, exc_info=True)
+            log.error("[Watchdog] Unhandled exception: %s", e, exc_info=True)
+
+
+# ─────────────────────────── STARTUP CLEANUP ───────────────────────────────
+
+async def cleanup_old_panels(channel) -> None:
+    """
+    Scan the last 50 messages and delete any panel embeds left behind by
+    previous bot sessions.  Guarantees we start with exactly zero old panels
+    before repost_panel creates the fresh one.
+    """
+    deleted = 0
+    async for msg in channel.history(limit=50):
+        if msg.author.id != bot.user.id:
+            continue
+        if (msg.embeds
+                and msg.embeds[0].title
+                and msg.embeds[0].title.startswith(PANEL_EMBED_TITLE_PREFIX)):
+            try:
+                await msg.delete()
+                deleted += 1
+            except (discord.Forbidden, discord.NotFound):
+                pass
+    if deleted:
+        log.info("Cleaned up %d old panel message(s)", deleted)
 
 
 # ─────────────────────────── SUGGESTION MODAL ──────────────────────────────
 
 class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
-    """Text input modal — opened by the ➕ button inside SuggestionsView."""
-
     show_input = discord.ui.TextInput(
         label="Show Name",
         placeholder="e.g. Breaking Bad, The Sopranos, Severance…",
@@ -859,7 +1074,6 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
             await inter.response.send_message("Please enter a show name.", ephemeral=True)
             return
 
-        # Persist first so it's never lost even if the channel post fails.
         suggestions = load_suggestions()
         entry: Dict = {
             "show_name":    name,
@@ -870,7 +1084,6 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
         suggestions.append(entry)
         save_suggestions(suggestions)
 
-        # Post a visible message to the TV channel for reaction voting.
         try:
             channel = await get_tv_channel()
             msg = await channel.send(
@@ -879,15 +1092,14 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
                     description=f"**{name}**\nSuggested by {inter.user.display_name}",
                     color=0xf0a500,
                 ).set_footer(text="React ✅ to upvote  ·  React ❌ to downvote"),
-                silent=True,
+                silent=True,   # no ping
             )
             await msg.add_reaction("✅")
             await msg.add_reaction("❌")
-            # Store the message id so we can link to it later.
             suggestions[-1]["message_id"] = msg.id
             save_suggestions(suggestions)
         except Exception as e:
-            log.warning("Could not post suggestion message to channel: %s", e)
+            log.warning("Could not post suggestion message: %s", e)
 
         await inter.response.send_message(
             f"✅ **{name}** has been posted to chat for everyone to vote on!",
@@ -898,7 +1110,6 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
 # ─────────────────────────── SUGGESTIONS VIEW ──────────────────────────────
 
 class SuggestionsView(View):
-    """Ephemeral view: current suggestions list + Add button."""
     def __init__(self) -> None:
         super().__init__(timeout=120)
 
@@ -910,7 +1121,6 @@ class SuggestionsView(View):
 # ─────────────────────────── HISTORY VIEW ──────────────────────────────────
 
 class HistoryView(View):
-    """Ephemeral read-only view — just holds the embed timeout."""
     def __init__(self) -> None:
         super().__init__(timeout=120)
 
@@ -918,13 +1128,11 @@ class HistoryView(View):
 # ─────────────────────────── QUEUE VIEW ────────────────────────────────────
 
 class QueueView(View):
-    """Ephemeral view: queue list with Browse / Play Next / Clear buttons."""
     def __init__(self) -> None:
         super().__init__(timeout=120)
         self._sync_buttons()
 
     def _sync_buttons(self) -> "QueueView":
-        """Disable destructive buttons when the queue is empty."""
         for item in self.children:
             cid = getattr(item, "custom_id", None)
             if cid in ("qv_playnext", "qv_clear"):
@@ -1036,7 +1244,7 @@ class MainControlView(View):
                 item.style = discord.ButtonStyle.success if count else discord.ButtonStyle.secondary
         return self
 
-    # ── Row 0: Episode + seek controls ────────────────────────────────────
+    # ── Row 0 ─────────────────────────────────────────────────────────────
 
     @discord.ui.button(label="⏮  Prev Ep", style=discord.ButtonStyle.secondary,
                        custom_id="tv_prev", row=0)
@@ -1092,26 +1300,22 @@ class MainControlView(View):
                     tv.load_show(show_name, episodes, start_index=ep_index)
                     log_history(show_name, episodes[ep_index].stem, ep_index, "auto:shuffle",
                                 user=inter.user.display_name)
-                    log.info("[Skip/Shuffle:Eps] → %s ep %d", show_name, ep_index + 1)
-
         elif tv.shuffle_mode == SHUFFLE_SHOWS:
             async with player_lock:
                 ep_index = tv.pick_random_episode_in_current_show()
                 tv.play_index(ep_index)
-                log_history(tv.current_show, tv.get_current_ep_name() or "", ep_index, "auto:shuffle",
-                            user=inter.user.display_name)
-                log.info("[Skip/Shuffle:Show] → ep %d in %s", ep_index + 1, tv.current_show)
-
+                log_history(tv.current_show, tv.get_current_ep_name() or "", ep_index,
+                            "auto:shuffle", user=inter.user.display_name)
         else:
             async with player_lock:
                 tv.next_episode()
             await asyncio.sleep(PANEL_REFRESH_DELAY)
-            log_history(tv.current_show, tv.get_current_ep_name() or "", tv.current_index, "skipped",
-                        user=inter.user.display_name)
+            log_history(tv.current_show, tv.get_current_ep_name() or "", tv.current_index,
+                        "skipped", user=inter.user.display_name)
 
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
-    # ── Row 1: Volume ──────────────────────────────────────────────────────
+    # ── Row 1 ─────────────────────────────────────────────────────────────
 
     @discord.ui.button(label="🔉  Vol -", style=discord.ButtonStyle.secondary,
                        custom_id="tv_vold", row=1)
@@ -1127,7 +1331,7 @@ class MainControlView(View):
             tv.set_volume(tv.get_volume() + 10)
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
-    # ── Row 2: Show / shuffle / refresh ───────────────────────────────────
+    # ── Row 2 ─────────────────────────────────────────────────────────────
 
     @discord.ui.button(label="📺  Pick Show", style=discord.ButtonStyle.primary,
                        custom_id="tv_shows", row=2)
@@ -1146,13 +1350,11 @@ class MainControlView(View):
     async def toggle_shuffle(self, inter: discord.Interaction, btn: Button) -> None:
         if tv.shuffle_mode == SHUFFLE_OFF:
             tv.shuffle_mode = SHUFFLE_EPISODES
-            log.info("Shuffle → Episodes")
         elif tv.shuffle_mode == SHUFFLE_EPISODES:
             tv.shuffle_mode = SHUFFLE_SHOWS
-            log.info("Shuffle → In Show")
         else:
             tv.shuffle_mode = SHUFFLE_OFF
-            log.info("Shuffle → OFF")
+        log.info("Shuffle → %s", tv.shuffle_mode)
         save_state(tv)
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
@@ -1163,11 +1365,11 @@ class MainControlView(View):
         old_show = tv.current_show
         load_shows_cache()
         shows = get_shows()
+        channel = await get_tv_channel()
         if old_show:
             if old_show not in shows:
                 tv.last_error = f"'{old_show}' not found in library after refresh."
                 log.warning("Current show '%s' missing after library refresh", old_show)
-                channel = await get_tv_channel()
                 await repost_panel(channel)
                 await inter.edit_original_response(
                     content=f"⚠️ Library refreshed, but **{old_show}** is no longer found."
@@ -1175,19 +1377,17 @@ class MainControlView(View):
             else:
                 tv.episodes      = shows[old_show]
                 tv.current_index = min(tv.current_index, len(tv.episodes) - 1)
-                channel = await get_tv_channel()
                 await repost_panel(channel)
                 await inter.edit_original_response(
                     content=f"✅ Library refreshed — {library_stats()}"
                 )
         else:
-            channel = await get_tv_channel()
             await repost_panel(channel)
             await inter.edit_original_response(
                 content=f"✅ Library refreshed — {library_stats()}"
             )
 
-    # ── Row 3: Suggestions / History / Queue ──────────────────────────────
+    # ── Row 3 ─────────────────────────────────────────────────────────────
 
     @discord.ui.button(label="💡  Suggestions", style=discord.ButtonStyle.secondary,
                        custom_id="tv_suggestions", row=3)
@@ -1472,7 +1672,6 @@ class EpisodeBrowserView(View):
             abs_i = start + i
             btn = Button(
                 label=f"{abs_i + 1}. {ep.stem[:20]}",
-                # In queue mode never highlight as "currently playing" — it's misleading.
                 style=discord.ButtonStyle.success if (abs_i == current_ep and not queue_mode)
                       else discord.ButtonStyle.secondary,
                 row=i // 5,
@@ -1480,11 +1679,7 @@ class EpisodeBrowserView(View):
             btn.callback = self._make_ep_cb(abs_i)
             self.add_item(btn)
 
-        # Back button label adapts to both the mode and the nav depth.
-        if season_context:
-            back_label = "🔙 Seasons"
-        else:
-            back_label = "🔙 Shows"
+        back_label = "🔙 Seasons" if season_context else "🔙 Shows"
         back = Button(label=back_label, style=discord.ButtonStyle.primary, row=4)
         back.callback = self._back
         self.add_item(back)
@@ -1503,7 +1698,6 @@ class EpisodeBrowserView(View):
             ep_name = self.episodes[index].stem
 
             if self.queue_mode:
-                # ── Queue mode — add and confirm, never start playback ─────
                 add_to_queue(self.show_name, index, ep_name, inter.user.display_name)
                 await inter.response.edit_message(
                     embed=discord.Embed(
@@ -1513,19 +1707,17 @@ class EpisodeBrowserView(View):
                             f"**{ep_name}**\n"
                             f"Episode {index + 1} of {len(self.episodes)}\n\n"
                             f"Queue now has **{len(play_queue)}** item(s).\n"
-                            f"It will load automatically when the current show ends."
+                            f"It will load automatically when the current episode ends."
                         ),
                         color=0x57f287,
                     ).set_footer(text="You can close this menu or browse to add more."),
                     view=None,
                     attachments=[],
                 )
-                # Refresh the panel so the Queue button count updates immediately.
                 channel = await get_tv_channel()
                 await repost_panel(channel)
 
             else:
-                # ── Normal mode — load and play immediately ────────────────
                 async with player_lock:
                     tv.shuffle_mode = SHUFFLE_OFF
                     tv.load_show(self.show_name, self.episodes, start_index=index)
@@ -1589,24 +1781,6 @@ class EpisodeBrowserView(View):
             )
 
 
-# ─────────────────────────── STARTUP CLEANUP ───────────────────────────────
-
-async def cleanup_old_panels(channel) -> None:
-    deleted = 0
-    async for msg in channel.history(limit=50):
-        if msg.author.id != bot.user.id:
-            continue
-        if msg.embeds and msg.embeds[0].title and \
-                msg.embeds[0].title.startswith(PANEL_EMBED_TITLE_PREFIX):
-            try:
-                await msg.delete()
-                deleted += 1
-            except (discord.Forbidden, discord.NotFound):
-                pass
-    if deleted:
-        log.info("Cleaned up %d old panel message(s)", deleted)
-
-
 # ─────────────────────────── BOT EVENTS ────────────────────────────────────
 
 @bot.event
@@ -1617,6 +1791,10 @@ async def on_ready() -> None:
         log.warning("on_ready fired again (reconnect) — skipping re-init")
         return
     _ready_called = True
+
+    # Give TVPlayer access to the running loop so VLC event callbacks can
+    # safely schedule coroutines from VLC's internal thread.
+    tv._loop = asyncio.get_running_loop()
 
     bot.add_view(MainControlView())
     load_shows_cache()
@@ -1643,8 +1821,7 @@ async def on_ready() -> None:
             else:
                 ep_idx = min(saved_idx, len(episodes) - 1)
                 log.warning(
-                    "Saved episode '%s' not found in current list for '%s'; "
-                    "falling back to index %d",
+                    "Saved episode '%s' not found in '%s'; falling back to index %d",
                     saved_stem, state["show"], ep_idx,
                 )
         else:
@@ -1668,6 +1845,7 @@ async def on_ready() -> None:
         log.error("Could not find TV channel ID %d", TV_CHANNEL_ID)
         return
 
+    # Purge any leftover panels from previous sessions, then post a fresh one.
     await cleanup_old_panels(channel)
     await repost_panel(channel)
     log.info("Control panel posted in #%s", channel.name)
@@ -1676,16 +1854,19 @@ async def on_ready() -> None:
 @bot.event
 async def on_message(message: discord.Message) -> None:
     """
-    Re-anchor the control panel whenever anyone else sends a message in the TV
-    channel, so buttons always stay visible at the bottom.
+    Re-anchor the panel whenever anyone else sends a message in the TV channel
+    so the buttons always stay at the very bottom.
+
+    Bot messages are skipped to avoid an infinite loop — our own repost, error
+    notifications, and suggestion posts would otherwise trigger another repost.
     """
     if message.channel.id != TV_CHANNEL_ID:
         return
     if message.author.id == bot.user.id:
-        return
+        return   # Ignore our own messages.
     if panel_message is None:
         return
-    log.info("User message in TV channel — reposting panel to bottom")
+    log.info("User message in TV channel — re-anchoring panel to bottom")
     try:
         channel = await get_tv_channel()
         await repost_panel(channel)
@@ -1695,15 +1876,20 @@ async def on_message(message: discord.Message) -> None:
 
 @bot.event
 async def on_message_delete(message: discord.Message) -> None:
+    """
+    If the panel message was deleted externally (mod purge, manual delete, etc.)
+    repost it immediately so the channel is never left without controls.
+    The watchdog will also catch it within 5 seconds as a secondary safety net.
+    """
     global panel_message
     if panel_message and message.id == panel_message.id:
         panel_message = None
-        log.info("Panel deleted externally — reposting")
+        log.info("Panel deleted externally — reposting immediately")
         try:
             channel = await get_tv_channel()
             await repost_panel(channel)
         except Exception as e:
-            log.error("Failed to repost panel: %s", e)
+            log.error("Failed to repost panel after external delete: %s", e)
 
 
 # ───────────────────────────────────────────────────────────────────────────
