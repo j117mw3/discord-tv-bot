@@ -14,6 +14,18 @@ STREAM_SOURCE_DIRECT = "direct"
 STREAM_SOURCE_YOUTUBE = "youtube"
 YOUTUBE_MAX_HEIGHT = int(getattr(yt, "YOUTUBE_MAX_HEIGHT", 1080))
 YOUTUBE_FALLBACK_HEIGHT = int(getattr(yt, "YOUTUBE_FALLBACK_HEIGHT", 720))
+YOUTUBE_FORMAT_SELECTOR_1080 = getattr(
+    yt,
+    "YOUTUBE_FORMAT_SELECTOR_1080",
+    (
+        f"bestvideo*[height={YOUTUBE_MAX_HEIGHT}]+bestaudio/"
+        f"best*[vcodec!=none][acodec!=none][height={YOUTUBE_MAX_HEIGHT}]/"
+        f"bestvideo*[height<={YOUTUBE_MAX_HEIGHT}]+bestaudio/"
+        f"best*[vcodec!=none][acodec!=none][height<={YOUTUBE_MAX_HEIGHT}]/"
+        f"best[height<={YOUTUBE_MAX_HEIGHT}]"
+    ),
+)
+YOUTUBE_FORMAT_SORT_1080 = getattr(yt, "YOUTUBE_FORMAT_SORT_1080", f"res:{YOUTUBE_MAX_HEIGHT},ext:mp4:m4a")
 
 
 def is_youtube_url(url: str) -> bool:
@@ -23,8 +35,22 @@ def is_youtube_url(url: str) -> bool:
 def is_youtube_playlist_url(url: str) -> bool:
     checker = getattr(yt, "is_youtube_playlist_url", None)
     if callable(checker):
-        return checker(url)
+        return bool(checker(url))
     return False
+
+
+def extract_youtube_playlist_id(url: str) -> str:
+    extractor = getattr(yt, "extract_youtube_playlist_id", None)
+    if callable(extractor):
+        return str(extractor(url) or "").strip()
+    return ""
+
+
+def normalize_youtube_playlist_url(url: str) -> str:
+    normalizer = getattr(yt, "normalize_youtube_playlist_url", None)
+    if callable(normalizer):
+        return str(normalizer(url) or "").strip()
+    return str(url or "").strip()
 
 
 def get_youtube_playlist_items(
@@ -71,68 +97,56 @@ def _first_video_audio_pair(lines: List[str]) -> Tuple[str, Optional[str]]:
     return lines[0], None
 
 
+def _merge_metadata(existing: Optional[Dict[str, str]], resolved: Optional[Dict[str, str]]) -> Dict[str, str]:
+    metadata: Dict[str, str] = {}
+    if isinstance(existing, dict):
+        metadata.update({str(k): str(v) for k, v in existing.items() if str(v or "").strip()})
+    if isinstance(resolved, dict):
+        metadata.update({str(k): str(v) for k, v in resolved.items() if str(v or "").strip()})
+    return metadata
+
+
 def resolve_youtube_stream_url(url: str) -> Tuple[str, Optional[str]]:
-    attempts: List[Tuple[str, Optional[str], str]] = [
-        (
-            f"best*[vcodec!=none][acodec!=none][height<={YOUTUBE_MAX_HEIGHT}]/best[height<={YOUTUBE_MAX_HEIGHT}]/best",
-            "res:1080,ext:mp4:m4a",
-            "single-file 1080p",
-        ),
-        (
-            f"best*[vcodec!=none][acodec!=none][height<={YOUTUBE_FALLBACK_HEIGHT}]/best[height<={YOUTUBE_FALLBACK_HEIGHT}]/best",
-            "res:720,ext:mp4:m4a",
-            "single-file 720p",
-        ),
-        (
-            f"bestvideo*[height<={YOUTUBE_MAX_HEIGHT}]+bestaudio/best*[height<={YOUTUBE_MAX_HEIGHT}]/best",
-            "res:1080,vcodec:h264,acodec:m4a",
-            "1080p video + best audio",
-        ),
-        (
-            f"bestvideo*[height<={YOUTUBE_FALLBACK_HEIGHT}]+bestaudio/best*[height<={YOUTUBE_FALLBACK_HEIGHT}]/best",
-            "res:720,vcodec:h264,acodec:m4a",
-            "720p video + best audio",
-        ),
-        (
-            "bestvideo*[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best*[ext=mp4][height<=1080]/best[ext=mp4]/best",
-            "res:1080,ext:mp4:m4a",
-            "mp4 fallback",
-        ),
-        (
-            "best",
-            None,
-            "yt-dlp best fallback",
-        ),
-    ]
+    """Resolve YouTube with one yt-dlp request, capped at 1080p."""
+    resolver = getattr(yt, "resolve_youtube_stream", None)
+    if callable(resolver):
+        video_url, audio_url, _metadata = resolver(url)
+        return video_url, audio_url
 
-    last_error = "No playable URL found"
+    lines, err = _run_ytdlp_get_urls(
+        url,
+        format_selector=YOUTUBE_FORMAT_SELECTOR_1080,
+        sort_selector=YOUTUBE_FORMAT_SORT_1080,
+    )
+    if lines:
+        log.info("YouTube resolved with single 1080p-capped selector")
+        return _first_video_audio_pair(lines)
 
-    for fmt, sort_selector, label in attempts:
-        lines, err = _run_ytdlp_get_urls(
-            url,
-            format_selector=fmt,
-            sort_selector=sort_selector,
-        )
-        if lines:
-            log.info("YouTube resolved using %s", label)
-            return _first_video_audio_pair(lines)
-        if err:
-            last_error = err
-            log.warning("YouTube resolve attempt failed (%s): %s", label, err)
-
-    raise RuntimeError(last_error)
+    raise RuntimeError(err or "No playable URL found")
 
 
-def resolve_stream_url(url: str, source_type: str = "") -> Tuple[str, str, Optional[str], Dict[str, str]]:
+def resolve_stream_url(
+    url: str,
+    source_type: str = "",
+    existing_metadata: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str, Optional[str], Dict[str, str]]:
     normalized_type = (source_type or "").strip().lower()
     if normalized_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE}:
         normalized_type = STREAM_SOURCE_YOUTUBE if is_youtube_url(url) else STREAM_SOURCE_DIRECT
 
     if normalized_type == STREAM_SOURCE_YOUTUBE:
         # Playlist expansion is handled by ui.py/core.py in small rolling slices.
-        # resolve_stream_url() should only resolve the single video URL it is given.
-        video_url, audio_url = resolve_youtube_stream_url(url)
-        metadata = get_youtube_metadata(url)
+        # This should resolve only the single video URL it is given. If yt.py has
+        # the JSON resolver, stream URLs and metadata come from one yt-dlp call.
+        resolver = getattr(yt, "resolve_youtube_stream", None)
+        if callable(resolver):
+            video_url, audio_url, resolved_metadata = resolver(url)
+            metadata = _merge_metadata(existing_metadata, resolved_metadata)
+        else:
+            video_url, audio_url = resolve_youtube_stream_url(url)
+            metadata = dict(existing_metadata) if isinstance(existing_metadata, dict) else {}
+            if not metadata:
+                metadata = get_youtube_metadata(url)
         return video_url, STREAM_SOURCE_YOUTUBE, audio_url, metadata
 
     return url, STREAM_SOURCE_DIRECT, None, {}

@@ -171,16 +171,47 @@ def _panel_progress_bucket() -> Optional[int]:
     return current_ms // PANEL_PROGRESS_BUCKET_MS
 
 
+def _queue_item_signature(item: dict) -> tuple:
+    if not isinstance(item, dict):
+        return ("unknown",)
+
+    kind = str(item.get("media_kind") or "show").strip().lower()
+    if kind == getattr(core, "MEDIA_KIND_STREAM", "stream"):
+        return (
+            "stream",
+            item.get("queue_id"),
+            item.get("stream_name"),
+            item.get("stream_category"),
+            item.get("stream_source_type"),
+            item.get("prefetch_status"),
+            item.get("spotify_prefetch_status"),
+            item.get("prefetch_error"),
+            item.get("spotify_prefetch_error"),
+            item.get("resolved_audio_url"),
+            item.get("youtube_playlist_index"),
+            item.get("youtube_playlist_total"),
+            item.get("spotify_collection_index"),
+            item.get("spotify_collection_total"),
+        )
+
+    return (
+        "show",
+        item.get("show_name"),
+        item.get("episode_index"),
+        item.get("episode_name"),
+    )
+
+
 def _queue_state_signature() -> tuple:
     if not core.play_queue:
-        return (0, None)
+        return (0, ())
 
-    first = core.play_queue[0]
+    # Include the first few visible queue items and their resolving/prefetch fields.
+    # This lets the panel refresh when queued YouTube/Spotify metadata changes,
+    # instead of waiting for an unrelated panel state change.
     return (
         len(core.play_queue),
-        first.get("show_name"),
-        first.get("episode_index"),
-        first.get("episode_name"),
+        tuple(_queue_item_signature(item) for item in core.play_queue[:3]),
     )
 
 
@@ -268,7 +299,12 @@ async def update_panel() -> None:
                 await asyncio.sleep(remaining)
 
             try:
-                synced_view = _panel_view.sync_state()
+                # Rebuild the view on every panel edit instead of reusing the old
+                # instance. The button layout changes between show mode and stream
+                # mode (seek buttons vs Add button), and a reused View can keep
+                # half of the old layout after Spotify/YouTube returns to shows.
+                _panel_view = ui.MainControlView().sync_state()
+                synced_view = _panel_view
 
                 if core.PANEL_HIDDEN:
                     async def edit_hidden_panel():

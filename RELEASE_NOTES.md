@@ -1,27 +1,25 @@
-# Discord TV Bot 7.2.0
+# Discord TV Bot 7.2.1
 
-## Better Spotify timing and stream controls
+## Safer YouTube playlists and Play Next
 
-This release synchronizes Spotify progress with detected audio, keeps Discord progress moving, and makes adding a stream while another stream is active explicit.
+This maintenance release reduces unnecessary yt-dlp work, preserves playlist metadata, and adds a true Play Next action without interrupting the current item.
 
 ### Highlights
 
-- Start Spotify progress and auto-stop timing from real audio detection.
-- Choose Play Now or Play in Queue when adding a stream.
-- Refresh stream progress on the Discord panel every five seconds.
-- Load lyrics and album art into an already-open karaoke window.
-- Clean up temporary menus, old-panel notices, and replay messages automatically.
-- Fix early/late Spotify timing, frozen stream timestamps, and stale lyric updates.
+- Save YouTube playlists in the dedicated `YT-Playlists` category with duplicate detection.
+- Choose Play Now, Play Next, or Add to Queue.
+- Preserve playlist and album ordering when moving items next.
+- Reuse playlist metadata during playback and cap YouTube selection at 1080p.
+- Resolve Spotify short links and improve early audio detection for lyrics.
+- Prevent playlist URLs from falling through as broken single-video requests.
+- Disable background YouTube URL prefetch by default to reduce authentication bursts.
 
 ### Upgrade notes
 
-- Compatible with 7.1.0 state and queue files.
-- Keep your loopback audio device configured for the most accurate Spotify timing; the bot falls back to timer-based progress when detection is unavailable.
-- Supply your own `yt/cookies.txt` only if YouTube requires authentication. Do not publish it.
+- Compatible with 7.2.0 data files.
+- Existing saved streams remain valid; newly saved playlist URLs are normalized.
+- If YouTube requests sign-in, add your own Netscape-format `yt/cookies.txt` locally and keep it private.
 
 ### Install and run
 
-1. Install Python 3.11 and VLC/libVLC.
-2. Run `python -m pip install -r requirements.txt`.
-3. Set `TV_BOT_TOKEN`, `TV_CHANNEL_ID`, and `TV_SHOWS_PATH`.
-4. Start `run_bot.bat`.
+Install with `python -m pip install -r requirements.txt`, set `TV_BOT_TOKEN` and `TV_CHANNEL_ID`, then launch `run_bot.bat`.

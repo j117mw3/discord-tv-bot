@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import json
+import inspect
 import logging
 import os
 import random
@@ -10,6 +11,7 @@ import ctypes
 import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeAlias
+from urllib.parse import parse_qs, urlparse
 
 import discord
 import vlc
@@ -91,12 +93,24 @@ STREAM_SOURCE_DIRECT = "direct"
 STREAM_SOURCE_YOUTUBE = "youtube"
 STREAM_SOURCE_SPOTIFY = "spotify"
 USER_STREAMS_CATEGORY = "Submitted Stream"
+YOUTUBE_PLAYLISTS_CATEGORY = "YT-Playlists"
 STREAM_TITLE_PANEL_LIMIT = 38
 STREAM_LOADING_TITLE = "Loading Stream"
 SPOTIFY_LOAD_BUFFER_SECONDS = 7
 PLAYLIST_QUEUE_AHEAD = 2
-YOUTUBE_PLAYLIST_QUEUE_AHEAD = PLAYLIST_QUEUE_AHEAD
-YOUTUBE_PLAYLIST_INITIAL_WINDOW = YOUTUBE_PLAYLIST_QUEUE_AHEAD + 1
+YOUTUBE_PLAYLIST_CHUNK_SIZE = 2
+# YouTube playlists should only keep the current item plus one future item.
+# This keeps playlist metadata fetches small and prevents yt-dlp from being
+# kicked off for a pile of queued videos at once.
+YOUTUBE_PLAYLIST_QUEUE_AHEAD = 1
+YOUTUBE_PLAYLIST_INITIAL_WINDOW = YOUTUBE_PLAYLIST_CHUNK_SIZE
+YOUTUBE_QUEUE_PREFETCH_SPACING_SECONDS = 15.0
+YOUTUBE_PLAYLIST_PREFETCH_DELAY_SECONDS = 60.0
+YOUTUBE_PREFETCH_AUTH_COOLDOWN_SECONDS = 300.0
+# Hard safety switch: YouTube playable URL prefetch is disabled by default.
+# yt-dlp should only run for the current video when playback actually needs it.
+# This prevents hidden background resolves from tripping YouTube bot/cookie checks.
+YOUTUBE_BACKGROUND_PREFETCH_ENABLED = False
 SPOTIFY_COLLECTION_QUEUE_AHEAD = PLAYLIST_QUEUE_AHEAD
 SPOTIFY_COLLECTION_INITIAL_WINDOW = SPOTIFY_COLLECTION_QUEUE_AHEAD + 1
 spotify_tools.set_lyrics_buffer(SPOTIFY_LOAD_BUFFER_SECONDS) 
@@ -530,10 +544,12 @@ def build_queue_embed() -> discord.Embed:
                 if source_type == STREAM_SOURCE_YOUTUBE:
                     if prefetch_status == "ready":
                         status_badge = "  ·  ready"
-                    elif prefetch_status in {"pending", "resolving"}:
-                        status_badge = "  ·  resolving"
+                    elif prefetch_status == "resolving":
+                        status_badge = "  ·  resolving now"
+                    elif prefetch_status == "pending":
+                        status_badge = "  ·  resolves on play"
                     elif prefetch_status == "error":
-                        status_badge = "  ·  will retry"
+                        status_badge = "  ·  will retry on play"
 
                     playlist_total = _playlist_item_total(item)
                     playlist_index = _playlist_item_index(item)
@@ -650,6 +666,168 @@ def get_youtube_playlist_items(
     if callable(getter):
         return getter(url, max_items=max_items, start_index=start_index)
     return []
+
+
+def normalize_youtube_playlist_url(url: str) -> str:
+    normalizer = getattr(yt_tools, "normalize_youtube_playlist_url", None)
+    if callable(normalizer):
+        normalized = str(normalizer(url) or "").strip()
+        if normalized:
+            return normalized
+    return _normalize_youtube_playlist_url(url)
+
+
+def _extract_youtube_playlist_id(playlist_url: str) -> str:
+    """Return the YouTube playlist/list ID from a URL, or an empty string."""
+    value = str(playlist_url or "").strip()
+    if not value:
+        return ""
+
+    try:
+        parsed = urlparse(value)
+        query = parse_qs(parsed.query or "")
+        for raw in query.get("list", []):
+            playlist_id = str(raw or "").strip()
+            if playlist_id:
+                return playlist_id
+    except Exception:
+        return ""
+
+    # Allows a bare playlist ID to be used internally/tests without treating a
+    # random full URL as an ID. YouTube playlist IDs commonly start with PL/OL/RD.
+    if "://" not in value and "/" not in value and re.fullmatch(r"[A-Za-z0-9_-]{10,}", value):
+        return value
+
+    return ""
+
+
+def _normalize_youtube_playlist_url(playlist_url: str) -> str:
+    normalizer = getattr(yt_tools, "normalize_youtube_playlist_url", None)
+    if callable(normalizer):
+        normalized = str(normalizer(playlist_url) or "").strip()
+        if normalized:
+            return normalized
+
+    playlist_id = _extract_youtube_playlist_id(playlist_url)
+    if playlist_id:
+        return f"https://www.youtube.com/playlist?list={playlist_id}"
+    return str(playlist_url or "").strip()
+
+
+def _same_youtube_playlist_url(left: str, right: str) -> bool:
+    left_id = _extract_youtube_playlist_id(left)
+    right_id = _extract_youtube_playlist_id(right)
+    if left_id and right_id:
+        return left_id == right_id
+    return _normalize_youtube_playlist_url(left) == _normalize_youtube_playlist_url(right)
+
+
+def _streams_file_path() -> Path:
+    stream_file = Path(STREAMS_FILE)
+    if stream_file.exists():
+        return stream_file
+
+    module_file = Path(__file__).with_name(STREAMS_FILE)
+    if module_file.exists():
+        return module_file
+
+    return stream_file
+
+
+def _playlist_exists_in_items(items: Any, playlist_url: str) -> bool:
+    if not isinstance(items, list):
+        return False
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        saved_url = str(item.get("url") or "").strip()
+        if saved_url and _same_youtube_playlist_url(saved_url, playlist_url):
+            return True
+
+    return False
+
+
+def is_youtube_playlist_in_streams(playlist_url: str) -> bool:
+    """Return True if this YouTube playlist is already saved in Streams.json/cache."""
+    playlist_url = str(playlist_url or "").strip()
+    if not playlist_url:
+        return False
+
+    if _playlist_exists_in_items(streams_cache.get(YOUTUBE_PLAYLISTS_CATEGORY, []), playlist_url):
+        return True
+
+    stream_file = _streams_file_path()
+    if not stream_file.exists():
+        return False
+
+    try:
+        with open(stream_file, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return False
+
+    if not isinstance(raw, dict):
+        return False
+
+    return _playlist_exists_in_items(raw.get(YOUTUBE_PLAYLISTS_CATEGORY, []), playlist_url)
+
+
+def add_youtube_playlist_to_streams(name: str, url: str, added_by: str) -> bool:
+    """Save a YouTube playlist into Streams.json under YT-Playlists.
+
+    Returns True when a new item was saved, or False when the playlist already
+    exists. Duplicates are detected using the YouTube list/playlist ID.
+    """
+    playlist_url = _normalize_youtube_playlist_url(url)
+    if not playlist_url:
+        return False
+
+    stream_file = _streams_file_path()
+    raw: Dict[str, Any] = {}
+
+    if stream_file.exists():
+        try:
+            with open(stream_file, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                raw = loaded
+        except Exception as e:
+            log.warning("Could not read streams file before saving playlist '%s': %s", stream_file, e)
+
+    items = raw.get(YOUTUBE_PLAYLISTS_CATEGORY)
+    if not isinstance(items, list):
+        items = []
+        raw[YOUTUBE_PLAYLISTS_CATEGORY] = items
+
+    if _playlist_exists_in_items(items, playlist_url):
+        load_streams_cache()
+        return False
+
+    playlist_name = str(name or "").strip() or "Untitled Playlist"
+
+    items.append(
+        {
+            "name": playlist_name[:100],
+            "url": playlist_url,
+            "source_type": STREAM_SOURCE_YOUTUBE,
+            "added_by": str(added_by or "Unknown").strip() or "Unknown",
+            "added_at": time.time(),
+        }
+    )
+
+    try:
+        stream_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = stream_file.with_suffix(stream_file.suffix + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(raw, f, indent=2)
+        os.replace(tmp, stream_file)
+    except Exception as e:
+        log.warning("Could not save YouTube playlist to streams file '%s': %s", stream_file, e)
+        raise
+
+    load_streams_cache()
+    return True
 
 
 def is_spotify_playlist_url(url: str) -> bool:
@@ -799,15 +977,99 @@ def _playlist_item_index(item: Dict[str, Any], fallback: int = 1) -> int:
         return max(1, int(fallback or 1))
 
 
+def _youtube_playlist_entry_metadata(entry: Dict[str, Any]) -> Dict[str, str]:
+    """Small JSON-safe metadata payload saved with queued playlist items.
+
+    get_youtube_playlist_items() already has title/uploader/index data. Keeping
+    that metadata with the queue means playback can use it as a fallback and,
+    when yt_core supports it, pass it into the resolver instead of forcing extra
+    metadata lookups just to learn the same title/uploader again.
+    """
+    if not isinstance(entry, dict):
+        return {}
+
+    metadata: Dict[str, str] = {}
+    for source_key, target_key in (
+        ("title", "title"),
+        ("uploader", "uploader"),
+        ("channel", "uploader"),
+        ("playlist_title", "playlist_title"),
+        ("id", "id"),
+        ("video_id", "id"),
+        ("url", "webpage_url"),
+        ("webpage_url", "webpage_url"),
+        ("thumbnail", "thumbnail"),
+        ("duration", "duration"),
+        ("duration_string", "duration_string"),
+    ):
+        value = str(entry.get(source_key) or "").strip()
+        if value and target_key not in metadata:
+            metadata[target_key] = value[:500]
+
+    return metadata
+
+
+def _youtube_metadata_from_queue_item(item: Dict[str, Any]) -> Dict[str, str]:
+    if not isinstance(item, dict):
+        return {}
+
+    metadata = item.get("youtube_playlist_item_metadata")
+    if not isinstance(metadata, dict):
+        metadata = item.get("youtube_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    safe: Dict[str, str] = {}
+    for key, value in metadata.items():
+        value_text = str(value or "").strip()
+        if value_text:
+            safe[str(key)] = value_text[:500]
+
+    # Queue fields are still useful fallbacks if the stored metadata came from
+    # an older queue file that predates youtube_playlist_item_metadata.
+    title = str(item.get("stream_name") or "").strip()
+    uploader = str(item.get("stream_category") or "").strip()
+    if title and "title" not in safe:
+        safe["title"] = title[:500]
+    if uploader and "uploader" not in safe:
+        safe["uploader"] = uploader[:500]
+
+    return safe
+
+
+def _merge_youtube_metadata(
+    resolved_metadata: Optional[Dict[str, Any]],
+    stored_metadata: Optional[Dict[str, str]],
+) -> Dict[str, str]:
+    merged: Dict[str, str] = {}
+
+    if isinstance(stored_metadata, dict):
+        for key, value in stored_metadata.items():
+            value_text = str(value or "").strip()
+            if value_text:
+                merged[str(key)] = value_text[:500]
+
+    if isinstance(resolved_metadata, dict):
+        for key, value in resolved_metadata.items():
+            value_text = str(value or "").strip()
+            if value_text:
+                merged[str(key)] = value_text[:500]
+
+    return merged
+
+
 def _playlist_extra_fields(entry: Dict[str, str], playlist_url: str) -> Dict[str, Any]:
     item_index = _playlist_entry_index(entry)
     playlist_title = str(entry.get("playlist_title") or "YouTube Playlist").strip() or "YouTube Playlist"
     playlist_total = _playlist_entry_total(entry)
+    playlist_metadata = _youtube_playlist_entry_metadata(entry)
     extra: Dict[str, Any] = {
         "youtube_playlist_url": str(playlist_url or entry.get("playlist_url") or "").strip(),
         "youtube_playlist_index": item_index,
         "youtube_playlist_title": playlist_title,
         "youtube_playlist_buffered_at": time.time(),
+        "youtube_playlist_item_metadata": playlist_metadata,
+        "youtube_metadata": playlist_metadata,
     }
     if playlist_total > 0:
         extra["youtube_playlist_total"] = playlist_total
@@ -890,7 +1152,7 @@ def _same_youtube_playlist(item: Dict[str, Any], playlist_url: str) -> bool:
         isinstance(item, dict)
         and item.get("media_kind") == MEDIA_KIND_STREAM
         and str(item.get("stream_source_type") or "").strip().lower() == STREAM_SOURCE_YOUTUBE
-        and str(item.get("youtube_playlist_url") or "").strip() == str(playlist_url or "").strip()
+        and _same_youtube_playlist_url(str(item.get("youtube_playlist_url") or "").strip(), str(playlist_url or "").strip())
     )
 
 
@@ -937,10 +1199,11 @@ def queue_youtube_playlist_items(
     start_index: int = 0,
     playlist_url: str = "",
     insert_after_same_playlist: bool = False,
+    auto_prefetch: bool = False,
 ) -> List[Dict[str, Any]]:
     queued: List[Dict[str, Any]] = []
     safe_start = max(0, int(start_index or 0))
-    normalized_playlist_url = str(playlist_url or "").strip()
+    normalized_playlist_url = _normalize_youtube_playlist_url(playlist_url)
 
     for entry in playlist_items[safe_start:]:
         if not isinstance(entry, dict):
@@ -965,7 +1228,10 @@ def queue_youtube_playlist_items(
             item_category,
             STREAM_SOURCE_YOUTUBE,
             extra_fields=extra_fields,
-            auto_prefetch=True,
+            # Playlist items are intentionally metadata-buffered only here.
+            # yt-dlp prefetch is scheduled later for the item being played and
+            # the single next queued item, never for every item in the chunk.
+            auto_prefetch=False,
             insert_at=insert_at,
         )
         queued.append(queued_item)
@@ -992,6 +1258,13 @@ async def _buffer_youtube_playlist_from_item(item: Dict[str, Any]) -> None:
         current_index = 1
 
     future_count = _playlist_future_count(playlist_url, current_index)
+
+    playlist_total = _playlist_item_total(item)
+    if playlist_total > 0 and current_index + future_count >= playlist_total:
+        # The queue already contains the last known future item for this playlist.
+        # Avoid another lightweight playlist lookup just to rediscover EOF.
+        return
+
     needed = max(0, YOUTUBE_PLAYLIST_QUEUE_AHEAD - future_count)
     if needed <= 0:
         return
@@ -1002,7 +1275,7 @@ async def _buffer_youtube_playlist_from_item(item: Dict[str, Any]) -> None:
         new_items = await asyncio.to_thread(
             get_youtube_playlist_items,
             playlist_url,
-            max_items=needed,
+            max_items=min(needed, YOUTUBE_PLAYLIST_CHUNK_SIZE),
             start_index=start_index,
         )
     except Exception as e:
@@ -1022,6 +1295,7 @@ async def _buffer_youtube_playlist_from_item(item: Dict[str, Any]) -> None:
         start_index=0,
         playlist_url=playlist_url,
         insert_after_same_playlist=True,
+        auto_prefetch=False,
     )
     if queued:
         log.info("[Playlist] Buffered %d more item(s) from playlist", len(queued))
@@ -1292,22 +1566,41 @@ def schedule_spotify_collection_buffer(item: Optional[Dict[str, Any]]) -> None:
     loop.create_task(_buffer_spotify_collection_from_item(dict(item)))
 
 
-def schedule_playlist_prefetch_window(item: Optional[Dict[str, Any]]) -> None:
-    """When a rolling playlist advances, the next buffered item becomes eligible
-    for prefetch. Reschedule the tiny visible window so item #3 can start
-    resolving after item #1 is popped from the queue.
+def _schedule_delayed_youtube_playlist_prefetch_window(playlist_url: str, delay_seconds: float) -> None:
+    """Disabled on purpose.
+
+    Do not schedule delayed YouTube playable URL resolves. Those background
+    yt-dlp calls can happen while VLC is already playing a video and can trip
+    YouTube bot/cookie checks.
+    """
+    return
+
+
+def schedule_playlist_prefetch_window(
+    item: Optional[Dict[str, Any]],
+    delay_seconds: Optional[float] = None,
+) -> None:
+    """Prefetch only safe non-YouTube playlist data.
+
+    YouTube playlists are metadata-buffered only. Do not resolve future
+    YouTube playable URLs in the background; that hidden yt-dlp request was
+    what caused bot/cookie checks after the first video was already playing.
+
+    Spotify lyrics/metadata prefetch stays enabled because it does not hit
+    YouTube or yt-dlp.
     """
     if not isinstance(item, dict):
         return
 
     youtube_playlist_url = str(item.get("youtube_playlist_url") or "").strip()
     if youtube_playlist_url:
-        same_playlist_items = [
-            queued_item for queued_item in play_queue
-            if isinstance(queued_item, dict) and _same_youtube_playlist(queued_item, youtube_playlist_url)
-        ]
-        for queued_item in same_playlist_items[:YOUTUBE_PLAYLIST_QUEUE_AHEAD]:
-            schedule_queue_stream_prefetch(queued_item)
+        # Intentionally no-op. Future YouTube playlist videos resolve only when
+        # they become the item being played. Keeping this return here prevents
+        # older UI callers from accidentally scheduling a delayed yt-dlp resolve.
+        log.debug(
+            "YouTube playlist playable prefetch suppressed for %s; future items resolve on playback",
+            youtube_playlist_url,
+        )
 
     spotify_collection_url = str(item.get("spotify_collection_url") or "").strip()
     if spotify_collection_url:
@@ -1370,7 +1663,7 @@ def load_streams_cache() -> None:
 
     if not stream_file.exists():
         log.warning("Streams file not found: %s", STREAMS_FILE)
-        streams_cache = {}
+        streams_cache = {YOUTUBE_PLAYLISTS_CATEGORY: []}
         return
 
     try:
@@ -1378,7 +1671,7 @@ def load_streams_cache() -> None:
             raw = json.load(f)
     except Exception as e:
         log.warning("Could not load streams file '%s': %s", stream_file, e)
-        streams_cache = {}
+        streams_cache = {YOUTUBE_PLAYLISTS_CATEGORY: []}
         return
 
     result: Dict[str, List[Dict[str, Any]]] = {}
@@ -1396,6 +1689,7 @@ def load_streams_cache() -> None:
             if parsed:
                 result[category] = parsed
 
+    result.setdefault(YOUTUBE_PLAYLISTS_CATEGORY, [])
     streams_cache = result
     total_streams = sum(len(v) for v in streams_cache.values())
     log.info("Streams loaded — %d categories, %d total streams", len(streams_cache), total_streams)
@@ -1533,6 +1827,126 @@ def self_check_stream_restore_startup_state() -> bool:
 
 
 _queue_prefetch_tasks: Dict[str, asyncio.Task] = {}
+_youtube_queue_prefetch_lock: Optional[asyncio.Lock] = None
+_youtube_queue_prefetch_last_started_at: float = 0.0
+_youtube_prefetch_cooldown_until: float = 0.0
+_playlist_prefetch_delay_tasks: Dict[str, asyncio.Task] = {}
+
+
+def _is_youtube_auth_error_text(error_text: str) -> bool:
+    value = str(error_text or "").lower()
+    return (
+        "sign in to confirm" in value
+        or "not a bot" in value
+        or "cookies-from-browser" in value
+        or "use --cookies" in value
+        or "authentication" in value
+    )
+
+
+def _youtube_prefetch_cooldown_remaining() -> float:
+    return max(0.0, _youtube_prefetch_cooldown_until - time.monotonic())
+
+
+def _set_youtube_prefetch_cooldown(error_text: str = "") -> None:
+    global _youtube_prefetch_cooldown_until
+
+    try:
+        cooldown = max(0.0, float(YOUTUBE_PREFETCH_AUTH_COOLDOWN_SECONDS or 0.0))
+    except Exception:
+        cooldown = 300.0
+
+    if cooldown <= 0.0:
+        return
+
+    _youtube_prefetch_cooldown_until = max(_youtube_prefetch_cooldown_until, time.monotonic() + cooldown)
+    log.warning(
+        "YouTube background prefetch paused for %.0fs after an auth/bot-check response%s",
+        cooldown,
+        f": {str(error_text)[:220]}" if error_text else "",
+    )
+
+
+def _get_youtube_queue_prefetch_lock() -> asyncio.Lock:
+    global _youtube_queue_prefetch_lock
+
+    if _youtube_queue_prefetch_lock is None:
+        _youtube_queue_prefetch_lock = asyncio.Lock()
+    return _youtube_queue_prefetch_lock
+
+
+def _resolve_youtube_stream_url_with_metadata(
+    original_url: str,
+    source_type: str,
+    stored_metadata: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str, Optional[str], Dict[str, str]]:
+    """Resolve a YouTube URL while preserving playlist metadata as fallback.
+
+    Newer yt_core versions can accept stored metadata from the playlist listing.
+    Older ones only accept (url, source_type), so this wrapper calls the resolver
+    once with metadata only when the resolver signature supports it, then merges
+    the stored title/uploader back into the returned metadata.
+    """
+    stored_metadata = stored_metadata if isinstance(stored_metadata, dict) else {}
+
+    metadata_kwarg = ""
+    if stored_metadata:
+        try:
+            signature = inspect.signature(yt_tools.resolve_stream_url)
+            parameters = signature.parameters
+            accepts_kwargs = any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+            for candidate in ("existing_metadata", "stored_metadata", "playlist_metadata", "metadata"):
+                if accepts_kwargs or candidate in parameters:
+                    metadata_kwarg = candidate
+                    break
+        except (TypeError, ValueError):
+            metadata_kwarg = ""
+
+    if metadata_kwarg:
+        resolved = yt_tools.resolve_stream_url(
+            original_url,
+            source_type,
+            **{metadata_kwarg: dict(stored_metadata)},
+        )
+    else:
+        resolved = yt_tools.resolve_stream_url(original_url, source_type)
+
+    resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = resolved
+    merged_metadata = _merge_youtube_metadata(stream_metadata, stored_metadata)
+    return resolved_url, resolved_source_type, resolved_audio_url, merged_metadata
+
+
+async def _resolve_youtube_queue_prefetch_throttled(
+    original_url: str,
+    source_type: str,
+    stored_metadata: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str, Optional[str], Dict[str, str]]:
+    """Resolve queued YouTube streams one at a time.
+
+    Playlist saving and playlist expansion should stay lightweight. The heavy
+    yt-dlp resolve step is kept sequential so queued playlist prefetches do not
+    run several yt-dlp processes at once while the currently selected video is
+    also starting.
+    """
+    global _youtube_queue_prefetch_last_started_at
+
+    async with _get_youtube_queue_prefetch_lock():
+        spacing = max(0.0, float(YOUTUBE_QUEUE_PREFETCH_SPACING_SECONDS or 0.0))
+        if spacing > 0:
+            elapsed = time.monotonic() - _youtube_queue_prefetch_last_started_at
+            if 0 <= elapsed < spacing:
+                await asyncio.sleep(spacing - elapsed)
+
+        _youtube_queue_prefetch_last_started_at = time.monotonic()
+        return await asyncio.to_thread(
+            _resolve_youtube_stream_url_with_metadata,
+            original_url,
+            source_type,
+            stored_metadata,
+        )
 
 
 def cancel_queue_prefetch_tasks() -> None:
@@ -1545,6 +1959,15 @@ def cancel_queue_prefetch_tasks() -> None:
             pass
         finally:
             _queue_prefetch_tasks.pop(queue_id, None)
+
+    for task_key, task in list(_playlist_prefetch_delay_tasks.items()):
+        try:
+            if task is not None and not task.done():
+                task.cancel()
+        except Exception:
+            pass
+        finally:
+            _playlist_prefetch_delay_tasks.pop(task_key, None)
 
 
 def clear_queue(cancel_prefetch: bool = True) -> None:
@@ -1694,10 +2117,14 @@ async def _prefetch_queued_stream(queue_id: str) -> None:
     save_queue()
 
     try:
-        resolved = await asyncio.to_thread(yt_tools.resolve_stream_url, original_url, source_type)
+        stored_metadata = _youtube_metadata_from_queue_item(item)
+        resolved = await _resolve_youtube_queue_prefetch_throttled(original_url, source_type, stored_metadata)
     except Exception as e:
+        error_text = str(e)
         log.warning("[Queue Prefetch] Failed for %s: %s", original_url, e)
-        _apply_prefetch_error(queue_id, str(e))
+        if _is_youtube_auth_error_text(error_text):
+            _set_youtube_prefetch_cooldown(error_text)
+        _apply_prefetch_error(queue_id, error_text)
         return
     finally:
         _queue_prefetch_tasks.pop(queue_id, None)
@@ -1706,7 +2133,11 @@ async def _prefetch_queued_stream(queue_id: str) -> None:
         log.info("[Queue Prefetch] Ready: %s", original_url)
 
 
-def schedule_queue_stream_prefetch(item: Optional[Dict[str, Any]]) -> None:
+def schedule_queue_stream_prefetch(
+    item: Optional[Dict[str, Any]],
+    *,
+    allow_youtube_background_prefetch: bool = False,
+) -> None:
     if not isinstance(item, dict):
         return
 
@@ -1716,6 +2147,27 @@ def schedule_queue_stream_prefetch(item: Optional[Dict[str, Any]]) -> None:
         return
 
     if source_type == STREAM_SOURCE_YOUTUBE:
+        if _consume_prefetched_stream_data(item) is not None:
+            item["prefetch_status"] = "ready"
+            save_queue()
+            return
+
+        if not (allow_youtube_background_prefetch and YOUTUBE_BACKGROUND_PREFETCH_ENABLED):
+            # No hidden yt-dlp jobs. YouTube resolves inside play_stream() only
+            # when the item is actually being played.
+            if str(item.get("prefetch_status") or "").strip().lower() == "resolving":
+                item["prefetch_status"] = "pending"
+                save_queue()
+            return
+
+        remaining_cooldown = _youtube_prefetch_cooldown_remaining()
+        if remaining_cooldown > 0.0:
+            log.info(
+                "Skipping YouTube background prefetch for %.0fs because YouTube is in auth/bot-check cooldown",
+                remaining_cooldown,
+            )
+            return
+
         playlist_url = str(item.get("youtube_playlist_url") or "").strip()
         if playlist_url:
             same_playlist_items = [
@@ -1731,10 +2183,6 @@ def schedule_queue_stream_prefetch(item: Optional[Dict[str, Any]]) -> None:
                 # player advances and the buffer moves forward.
                 return
 
-        if _consume_prefetched_stream_data(item) is not None:
-            item["prefetch_status"] = "ready"
-            save_queue()
-            return
     elif source_type == STREAM_SOURCE_SPOTIFY:
         collection_url = str(item.get("spotify_collection_url") or "").strip()
         if collection_url:
@@ -1776,9 +2224,17 @@ def schedule_queue_stream_prefetch(item: Optional[Dict[str, Any]]) -> None:
 
 
 def schedule_prefetch_for_existing_queue() -> None:
-    for item in play_queue:
-        if isinstance(item, dict) and item.get("media_kind") == MEDIA_KIND_STREAM:
-            schedule_queue_stream_prefetch(item)
+    """Restore-time prefetch should be lazy, not a queue-wide yt-dlp burst.
+
+    Only the actual next stream in the queue is eligible. Playlist advancement
+    will schedule the next one-item window as playback moves forward.
+    """
+    if not play_queue:
+        return
+
+    first_item = play_queue[0]
+    if isinstance(first_item, dict) and first_item.get("media_kind") == MEDIA_KIND_STREAM:
+        schedule_queue_stream_prefetch(first_item)
 
 
 player_lock = asyncio.Lock()
@@ -2274,6 +2730,7 @@ class TVPlayer:
 
             prefetched = _consume_prefetched_stream_data(item)
             spotify_prefetched = _consume_prefetched_spotify_data(item)
+            youtube_metadata = _youtube_metadata_from_queue_item(item) if source_type == STREAM_SOURCE_YOUTUBE else {}
             queue_id = str(item.get("queue_id") or "").strip()
 
             if source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY} and queue_id:
@@ -2304,6 +2761,7 @@ class TVPlayer:
                     source_type,
                     prefetched,
                     spotify_prefetched,
+                    youtube_metadata,
                 )
 
             schedule_playlist_buffer(item)
@@ -3035,6 +3493,7 @@ class TVPlayer:
         source_type: str = "",
         prefetched: Optional[Tuple[str, str, Optional[str], Dict[str, str]]] = None,
         spotify_prefetched: Optional[Dict[str, Any]] = None,
+        youtube_metadata: Optional[Dict[str, str]] = None,
     ) -> None:
         if self.current_media_kind == MEDIA_KIND_SHOW:
             self._capture_resume_from_current_show()
@@ -3129,10 +3588,17 @@ class TVPlayer:
 
             spotify_tools.close_current_karaoke(invalidate_pending=True)
 
+            stored_youtube_metadata = youtube_metadata if isinstance(youtube_metadata, dict) else {}
+
             if prefetched is not None:
                 resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = prefetched
+                stream_metadata = _merge_youtube_metadata(stream_metadata, stored_youtube_metadata)
             else:
-                resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = yt_tools.resolve_stream_url(stream_url, source_type)
+                resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = _resolve_youtube_stream_url_with_metadata(
+                    stream_url,
+                    source_type,
+                    stored_youtube_metadata,
+                )
 
             self._stop_spotify_browser()
             self._recreate_player(stream_mode=True)

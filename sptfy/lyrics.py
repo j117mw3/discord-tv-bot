@@ -35,15 +35,12 @@ LYRICS_OFFSET_SECONDS = 0.6
 # Global buffer (fallback if audio detection unavailable)
 _global_buffer_seconds = 5.0
 
-# If audio is detected very soon after browser launch, we assume the song started
-# immediately and we don't need catch‑up. Otherwise we calculate the delay.
-AUDIO_ALREADY_PLAYING_DETECT_SECONDS = 1.5
-MAX_REFERENCE_CATCHUP_SECONDS = 45.0
-# Tiny compensation for PyAudio/VB-CABLE threshold detection latency.
+# VB-CABLE audio detection is the Spotify lyric timeline zero point.
+# The old reference catch-up path could jump lyrics forward on the first track
+# or after skips, so detected audio only gets this tiny latency compensation.
 AUDIO_SYNC_BACKDATE_SECONDS = 0.18
-# If the lyrics window starts listening after the browser launch reference,
-# catch up only that pre-listen gap instead of blindly adding the full detect wait.
-PRELISTEN_CATCHUP_GRACE_SECONDS = 0.20
+# Fallback safety only used if audio detection is unavailable/never detects.
+MAX_REFERENCE_CATCHUP_SECONDS = 45.0
 # When a user manually skips a Spotify track, VB-CABLE can still contain a tiny
 # tail from the old song. For skip-to-next starts, require the input to go quiet
 # briefly before accepting the next loud sample as the new song's start.
@@ -126,6 +123,64 @@ def _safe_fire_audio_start_callback(callback: Optional[Callable[[float], None]],
         callback(float(started_at_monotonic))
     except Exception as e:
         log.debug(f"Spotify audio-start callback failed: {e}")
+
+
+def _start_early_audio_detection(
+    generation: int,
+    *,
+    require_fresh_audio: bool = False,
+    on_audio_start: Optional[Callable[[float], None]] = None,
+) -> Dict[str, Any]:
+    """Start Spotify audio detection before the Tk karaoke window is ready.
+
+    The first Spotify track can open Edge and start making sound while Tkinter is
+    still spinning up the full-screen lyrics window. If detection starts only
+    after the window exists, the code sees already-playing audio and incorrectly
+    treats that late moment as 00:00. This early detector starts immediately when
+    start_lyrics_display() is called, so the real VB-CABLE detection timestamp is
+    preserved even if the UI appears a second or two later.
+    """
+    event = threading.Event()
+    cancel_event = threading.Event()
+    state: Dict[str, Any] = {
+        "event": event,
+        "cancel_event": cancel_event,
+        "detected": False,
+        "detected_at_monotonic": 0.0,
+        "callback_fired": False,
+    }
+
+    def run_detector() -> None:
+        detected = False
+        detected_at = 0.0
+        try:
+            if generation <= 0 or not _is_latest_lyrics_generation(generation):
+                return
+
+            detected = bool(
+                _wait_for_audio(
+                    timeout=15.0,
+                    require_fresh_audio=bool(require_fresh_audio),
+                    close_event=cancel_event,
+                    generation=generation,
+                )
+            )
+            if detected and _is_latest_lyrics_generation(generation):
+                detected_at = time.monotonic()
+                state["detected"] = True
+                state["detected_at_monotonic"] = detected_at
+                _safe_fire_audio_start_callback(on_audio_start, detected_at)
+                state["callback_fired"] = True
+        except Exception as e:
+            log.debug(f"Early Spotify audio detector failed: {e}")
+        finally:
+            if not detected:
+                state["detected"] = False
+                state["detected_at_monotonic"] = 0.0
+            event.set()
+
+    threading.Thread(target=run_detector, name="KaraokeAudioWaitEarly", daemon=True).start()
+    return state
 
 
 def _ensure_karaoke_ui_thread() -> None:
@@ -259,6 +314,7 @@ def _karaoke_ui_loop() -> None:
                             lyrics_status=str(request.get("lyrics_status") or "ready"),
                             require_fresh_audio=bool(request.get("require_fresh_audio")),
                             on_audio_start=request.get("on_audio_start"),
+                            early_audio_detection=request.get("early_audio_detection"),
                         )
             except queue.Empty:
                 pass
@@ -749,6 +805,11 @@ def launch_karaoke_window(
 
     _ensure_karaoke_ui_thread()
     generation = _next_lyrics_generation()
+    early_audio_detection = _start_early_audio_detection(
+        generation,
+        require_fresh_audio=bool(require_fresh_audio),
+        on_audio_start=on_audio_start,
+    )
     _karaoke_request_queue.put(
         {
             "type": "show",
@@ -762,6 +823,7 @@ def launch_karaoke_window(
             "lyrics_status": "ready" if normalized else "loading",
             "require_fresh_audio": bool(require_fresh_audio),
             "on_audio_start": on_audio_start,
+            "early_audio_detection": early_audio_detection,
         }
     )
 
@@ -778,6 +840,7 @@ def _launch_karaoke_window_on_ui_thread(
     lyrics_status: str = "ready",
     require_fresh_audio: bool = False,
     on_audio_start: Optional[Callable[[float], None]] = None,
+    early_audio_detection: Optional[Dict[str, Any]] = None,
 ) -> None:
     global _current_karaoke_window, _current_karaoke_close_event, _current_karaoke_audio_monitor, _current_karaoke_generation, _current_karaoke_update_handler
 
@@ -811,6 +874,13 @@ def _launch_karaoke_window_on_ui_thread(
             return
         closing = True
         close_event.set()
+        if isinstance(early_audio_detection, dict):
+            cancel_event = early_audio_detection.get("cancel_event")
+            if hasattr(cancel_event, "set"):
+                try:
+                    cancel_event.set()
+                except Exception:
+                    pass
         try:
             audio_monitor.stop()
         except Exception:
@@ -1312,41 +1382,54 @@ def _launch_karaoke_window_on_ui_thread(
         except Exception:
             reference = 0.0
 
-        listen_started_monotonic = time.monotonic()
-        detected = _wait_for_audio(
-            timeout=15.0,
-            require_fresh_audio=bool(require_fresh_audio),
-            close_event=close_event,
-            generation=generation,
-        )
-        detected_at_monotonic = time.monotonic()
-        detected_delay = detected_at_monotonic - listen_started_monotonic
+        detected = False
+        detected_at_monotonic = 0.0
+        used_early_detector = False
+
+        if isinstance(early_audio_detection, dict):
+            early_event = early_audio_detection.get("event")
+            if hasattr(early_event, "wait"):
+                used_early_detector = True
+                early_event.wait(timeout=15.5)
+                detected = bool(early_audio_detection.get("detected"))
+                try:
+                    detected_at_monotonic = float(early_audio_detection.get("detected_at_monotonic") or 0.0)
+                except Exception:
+                    detected_at_monotonic = 0.0
+
+        if not used_early_detector:
+            detected = bool(
+                _wait_for_audio(
+                    timeout=15.0,
+                    require_fresh_audio=bool(require_fresh_audio),
+                    close_event=close_event,
+                    generation=generation,
+                )
+            )
+            detected_at_monotonic = time.monotonic() if detected else 0.0
 
         if close_event.is_set() or not _is_latest_lyrics_generation(generation):
             return
+
+        if detected and detected_at_monotonic <= 0.0:
+            detected_at_monotonic = time.monotonic()
 
         # This value is ONLY for the Discord panel/auto-stop callback.
         # Keep it as the raw VB-CABLE detection time. Do not subtract lyric catch-up.
         panel_audio_started_at_monotonic = detected_at_monotonic
 
         if detected:
-            catchup_seconds = 0.0
-            if reference > 0.0:
-                prelisten_gap = max(0.0, listen_started_monotonic - reference)
-                if prelisten_gap > PRELISTEN_CATCHUP_GRACE_SECONDS:
-                    catchup_seconds = min(prelisten_gap, MAX_REFERENCE_CATCHUP_SECONDS)
-                elif detected_delay <= AUDIO_ALREADY_PLAYING_DETECT_SECONDS:
-                    catchup_seconds = max(0.0, min(detected_at_monotonic - reference, MAX_REFERENCE_CATCHUP_SECONDS))
-
-            catchup_seconds = min(MAX_REFERENCE_CATCHUP_SECONDS, max(0.0, catchup_seconds + AUDIO_SYNC_BACKDATE_SECONDS))
-            start_time = time.time() - catchup_seconds
-            if catchup_seconds > (AUDIO_SYNC_BACKDATE_SECONDS + 0.05):
-                log.info(
-                    f"Lyrics sync caught up to already-playing audio "
-                    f"(catchup={catchup_seconds:.2f}s, offset={LYRICS_OFFSET_SECONDS}s)"
-                )
-            else:
-                log.info(f"Lyrics sync started on audio detection (offset={LYRICS_OFFSET_SECONDS}s)")
+            # Treat the fresh VB-CABLE detection as 00:00 for the lyric timeline.
+            # Do not calculate a large catch-up from playback_reference_started_at;
+            # the reference can be several seconds early on the first unprefetched
+            # Spotify track, which made lyrics appear and then jump forward.
+            catchup_seconds = max(0.0, float(AUDIO_SYNC_BACKDATE_SECONDS or 0.0))
+            detection_age = max(0.0, time.monotonic() - detected_at_monotonic)
+            start_time = time.time() - detection_age - catchup_seconds
+            log.info(
+                f"Lyrics sync started on audio detection "
+                f"(age={detection_age:.2f}s, backdate={catchup_seconds:.2f}s, offset={LYRICS_OFFSET_SECONDS}s)"
+            )
         else:
             if reference > 0.0:
                 target_monotonic = reference + float(_global_buffer_seconds)
@@ -1370,7 +1453,14 @@ def _launch_karaoke_window_on_ui_thread(
                 start_time = time.time()
                 panel_audio_started_at_monotonic = time.monotonic()
 
-        _safe_fire_audio_start_callback(on_audio_start, panel_audio_started_at_monotonic)
+        callback_already_fired = bool(
+            isinstance(early_audio_detection, dict)
+            and early_audio_detection.get("callback_fired")
+        )
+        if not callback_already_fired:
+            _safe_fire_audio_start_callback(on_audio_start, panel_audio_started_at_monotonic)
+            if isinstance(early_audio_detection, dict):
+                early_audio_detection["callback_fired"] = True
         audio_ready_event.set()
 
     threading.Thread(target=wait_for_audio_and_sync, name="KaraokeAudioWait", daemon=True).start()
@@ -1410,15 +1500,20 @@ def start_lyrics_display(
     Important behavior for Spotify:
     - The window opens immediately, before slow lyric/art network calls finish.
     - Missing lyrics are fetched in the background and pushed into the already-open window.
-    - Audio sync starts from VB-CABLE detection, with a small catch-up if the audio was
-      already playing before the listener thread started.
+    - Audio sync starts from VB-CABLE detection. The browser/reference time is only
+      used as a fallback if audio detection is unavailable.
     """
     generation = _next_lyrics_generation()
     close_current_karaoke(invalidate_pending=False)
+    early_audio_detection = _start_early_audio_detection(
+        generation,
+        require_fresh_audio=bool(require_fresh_audio),
+        on_audio_start=on_audio_start,
+    )
 
     initial_lyrics = normalize_lyrics_lines(prefetched_lyrics)
     initial_art_url = str(prefetched_album_art_url or "").strip() or None
-    initial_status = "ready" if initial_lyrics else "loading"
+    initial_status = "ready" if initial_lyrics else ("none" if lyrics_prefetched else "loading")
 
     _ensure_karaoke_ui_thread()
     _karaoke_request_queue.put(
@@ -1434,6 +1529,7 @@ def start_lyrics_display(
             "lyrics_status": initial_status,
             "require_fresh_audio": bool(require_fresh_audio),
             "on_audio_start": on_audio_start,
+            "early_audio_detection": early_audio_detection,
         }
     )
 
@@ -1443,16 +1539,17 @@ def start_lyrics_display(
 
         if not lyrics:
             if lyrics_prefetched:
-                log.info(f"Prefetched lyrics were empty for {title}; retrying live lyrics fetch")
+                log.info(f"Prefetched lyrics were empty for {title}; skipping duplicate live lyrics fetch")
+                lyrics_status = "none"
             else:
                 log.info(f"Lyrics were not prefetched for {title}; fetching live lyrics")
-            try:
-                lyrics = normalize_lyrics_lines(fetch_synced_lyrics(artist, title))
-                lyrics_status = "ready" if lyrics else "none"
-            except Exception as e:
-                log.warning(f"Live lyrics fetch failed for {title}: {e}")
-                lyrics = []
-                lyrics_status = "error"
+                try:
+                    lyrics = normalize_lyrics_lines(fetch_synced_lyrics(artist, title))
+                    lyrics_status = "ready" if lyrics else "none"
+                except Exception as e:
+                    log.warning(f"Live lyrics fetch failed for {title}: {e}")
+                    lyrics = []
+                    lyrics_status = "error"
 
         if not _is_latest_lyrics_generation(generation):
             return
@@ -1480,6 +1577,6 @@ def start_lyrics_display(
             }
         )
 
-    # Only spawn the worker when something is missing or when the prefetched result was empty.
-    if not initial_lyrics or not initial_art_url:
+    # Spawn the worker only when lyrics or album art still need background work.
+    if (not initial_lyrics and not lyrics_prefetched) or not initial_art_url:
         threading.Thread(target=_worker, name="KaraokeLyricsFetch", daemon=True).start()

@@ -183,6 +183,70 @@ def _queue_stream_for_later(
     return queued_item
 
 
+def _move_queued_items_to_next(items: List[Any]) -> int:
+    """Move newly queued stream item(s) to the front of the future queue.
+
+    The currently playing stream is not stored in core.play_queue, so index 0 is
+    the next thing that will play after the current stream ends. This preserves
+    the order of playlist/album chunks while putting them ahead of older queued
+    items.
+    """
+    queue = getattr(core, "play_queue", None)
+    if not isinstance(queue, list) or not items:
+        return 0
+
+    wanted_ids: list[str] = []
+    wanted_objects: list[Any] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        queue_id = str(item.get("queue_id") or "").strip()
+        if queue_id and queue_id not in wanted_ids:
+            wanted_ids.append(queue_id)
+        else:
+            wanted_objects.append(item)
+
+    if not wanted_ids and not wanted_objects:
+        return 0
+
+    wanted_id_set = set(wanted_ids)
+    moved: list[Any] = []
+    remaining: list[Any] = []
+
+    for queued_item in queue:
+        queued_id = ""
+        if isinstance(queued_item, dict):
+            queued_id = str(queued_item.get("queue_id") or "").strip()
+
+        if queued_id and queued_id in wanted_id_set:
+            moved.append(queued_item)
+            continue
+
+        if any(queued_item is wanted for wanted in wanted_objects):
+            moved.append(queued_item)
+            continue
+
+        remaining.append(queued_item)
+
+    if not moved:
+        return 0
+
+    queue[:] = moved + remaining
+
+    save_queue = getattr(core, "save_queue", None)
+    if callable(save_queue):
+        try:
+            save_queue()
+        except Exception as e:
+            try:
+                core.log.warning("Could not save queue after Play next reorder: %s", e)
+            except Exception:
+                pass
+
+    return len(moved)
+
+
 def _playlist_entry_name(entry: dict[str, str], fallback: str = "YouTube Stream") -> str:
     value = str(entry.get("title") or "").strip()
     if value:
@@ -234,6 +298,55 @@ def _playlist_total_label(total: int) -> str:
     return f"{total} videos"
 
 
+def _playlist_entry_playback_metadata(entry: dict[str, str]) -> dict[str, str]:
+    """Metadata from flat playlist lookup so playback does not need a second yt-dlp metadata call."""
+    if not isinstance(entry, dict):
+        return {}
+
+    metadata: dict[str, str] = {}
+    for source_key, target_key in (
+        ("title", "title"),
+        ("uploader", "uploader"),
+        ("channel", "uploader"),
+        ("playlist_title", "playlist_title"),
+        ("id", "id"),
+        ("video_id", "id"),
+        ("url", "webpage_url"),
+        ("webpage_url", "webpage_url"),
+    ):
+        value = str(entry.get(source_key) or "").strip()
+        if value and target_key not in metadata:
+            metadata[target_key] = value[:500]
+    return metadata
+
+
+def _fallback_youtube_playlist_name(url: str) -> str:
+    safe = str(url or "").strip().rstrip("/")
+    if safe:
+        safe = safe.replace("https://", "").replace("http://", "")
+        safe = safe.split("?")[0].strip("/") or safe
+        safe = safe[:60].strip()
+    return safe or f"Untitled Playlist {time.strftime('%Y%m%d-%H%M%S')}"
+
+
+def _youtube_playlist_name_from_items(playlist_items: list[dict[str, str]], url: str) -> str:
+    for item in playlist_items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("playlist_title") or "").strip()
+        if title and title.lower() not in {"youtube playlist", "playlist"}:
+            return title[:100]
+    return _fallback_youtube_playlist_name(url)[:100]
+
+
+def _youtube_playlist_save_note(saved: Optional[bool]) -> str:
+    if saved is True:
+        return "\nSaved to **YT-Playlists**."
+    if saved is False:
+        return "\nPlaylist already saved in **YT-Playlists**."
+    return ""
+
+
 async def _get_youtube_playlist_items_if_needed(
     url: str,
     source_type: str,
@@ -282,6 +395,7 @@ def _queue_youtube_playlist_items(
     stream_category: str,
     start_index: int,
     playlist_url: str = "",
+    auto_prefetch: bool = False,
 ) -> list[Any]:
     queue_fn = getattr(core, "queue_youtube_playlist_items", None)
     if callable(queue_fn):
@@ -291,6 +405,7 @@ def _queue_youtube_playlist_items(
             stream_category=stream_category,
             start_index=start_index,
             playlist_url=playlist_url,
+            auto_prefetch=auto_prefetch,
         )
 
     queued: list[Any] = []
@@ -305,6 +420,17 @@ def _queue_youtube_playlist_items(
             )
         )
     return queued
+
+
+def _schedule_youtube_playlist_prefetch_window(playlist_url: str) -> None:
+    """Disabled on purpose.
+
+    The first playlist version scheduled a delayed YouTube playable-URL prefetch
+    after the first video started. That hidden yt-dlp call is what caused
+    bot/cookie checks. Future YouTube videos now resolve only when they are
+    actually selected for playback.
+    """
+    return
 
 
 def _spotify_entry_name(entry: dict[str, Any], fallback: str = "Spotify Track") -> str:
@@ -591,6 +717,7 @@ async def _play_stream_async(
     stream_name: str,
     stream_url: str,
     source_type: str = "",
+    youtube_metadata: Optional[dict[str, str]] = None,
 ) -> None:
     async with core.player_lock:
         await asyncio.to_thread(
@@ -599,6 +726,9 @@ async def _play_stream_async(
             stream_name,
             stream_url,
             source_type,
+            None,
+            None,
+            youtube_metadata if isinstance(youtube_metadata, dict) else None,
         )
 
 
@@ -1010,10 +1140,6 @@ def build_embed() -> discord.Embed:
         status = "⏳  Loading"
     mode = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
 
-    shuffle_icon = "" if core.tv.shuffle_mode == core.SHUFFLE_OFF else (
-        "  🔀" if core.tv.shuffle_mode == core.SHUFFLE_EPISODES else "  🎲"
-    )
-
     if paused:
         color = COLOR_PAUSED
     elif core.tv.shuffle_mode != core.SHUFFLE_OFF:
@@ -1029,7 +1155,12 @@ def build_embed() -> discord.Embed:
     else:
         progress = "`--:-- " + "░" * core.PROGRESS_BAR_SIZE + " --:--`"
 
-    title = f"{core.tv.current_show}{shuffle_icon}"
+    source_type = getattr(core.tv, "current_stream_source_type", "") if is_stream else ""
+    if is_stream and source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
+        title = "Spotify Mode"
+    else:
+        title = str(core.tv.current_show or "TV Remote")
+
     e = discord.Embed(
         title=f"{core.PANEL_EMBED_TITLE_PREFIX}  {title}  •  🔊 {vol}%",
         color=color,
@@ -1037,14 +1168,9 @@ def build_embed() -> discord.Embed:
 
     e.add_field(name="Status", value=status, inline=True)
     if is_stream:
-        source_type = getattr(core.tv, "current_stream_source_type", "")
         category_name = "Artist" if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify") else "Category"
-        if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
-            mode_text = "Spotify Track"
-        else:
-            mode_text = "Resolving Stream" if status.startswith("⏳") else "Live Stream"
         e.add_field(name=category_name, value=core.tv.current_stream_category or "Unknown", inline=True)
-        e.add_field(name="Mode", value=mode_text, inline=True)
+        e.add_field(name="Mode", value=mode, inline=True)
         e.add_field(name="Now Playing", value=f"**{ep_name}**", inline=False)
     else:
         e.add_field(name="Episode", value=f"{ep_idx + 1} of {ep_tot}", inline=True)
@@ -1098,6 +1224,41 @@ def build_embed() -> discord.Embed:
             footer += "  ·  Stream loaded from Streams.json"
     e.set_footer(text=footer)
     return e
+
+
+def main_panel_embed_or_none() -> Optional[discord.Embed]:
+    """Return the main panel embed only when the panel is visible.
+
+    Hidden panel mode should keep the button-only panel hidden during normal
+    button interactions. Only the explicit Show Panel toggle should bring the
+    embed back.
+    """
+    return None if core.PANEL_HIDDEN else build_embed()
+
+
+async def _defer_component_interaction_safely(
+    inter: discord.Interaction,
+    action_name: str = "button",
+) -> None:
+    """Acknowledge a component click before doing work that may edit the panel later."""
+    if inter.response.is_done():
+        return
+
+    try:
+        await inter.response.defer()
+    except discord.NotFound as e:
+        # Discord can expire interaction tokens if the event loop was delayed or
+        # Discord had a short 503 outage. Keep the local action going and let
+        # update_panel() refresh the real panel outside the interaction token.
+        try:
+            core.log.warning("%s interaction expired before defer: %s", action_name, e)
+        except Exception:
+            pass
+    except discord.HTTPException as e:
+        try:
+            core.log.warning("%s interaction defer failed: %s", action_name, e)
+        except Exception:
+            pass
 
 
 class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
@@ -1162,12 +1323,14 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
         force_queue: bool = False,
         *,
         force_play: bool = False,
+        play_next: bool = False,
         close_source_on_submit: bool = False,
         source_message: Any = None,
     ) -> None:
         super().__init__()
         self.force_queue = force_queue
         self.force_play = force_play
+        self.play_next = play_next
         self.close_source_on_submit = close_source_on_submit
         self.source_message = source_message
 
@@ -1203,6 +1366,15 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     spotify_is_collection = bool(checker(url))
                 except Exception:
                     spotify_is_collection = False
+
+        youtube_is_playlist = False
+        if source_type == core.STREAM_SOURCE_YOUTUBE:
+            checker = getattr(core, "is_youtube_playlist_url", None)
+            if callable(checker):
+                try:
+                    youtube_is_playlist = bool(checker(url))
+                except Exception:
+                    youtube_is_playlist = False
 
         spotify_collection_items = await _get_spotify_collection_items_if_needed(url, source_type)
         spotify_collection_total = _spotify_collection_total_from_items(spotify_collection_items)
@@ -1262,9 +1434,48 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
 
         playlist_items = await _get_youtube_playlist_items_if_needed(url, source_type)
         playlist_total = _playlist_total_from_items(playlist_items)
+        youtube_playlist_saved: Optional[bool] = None
+        youtube_playlist_save_note = ""
+
+        if youtube_is_playlist and not playlist_items:
+            if reserved:
+                await _release_stream_start_reservation()
+            await _send_ephemeral_stream_notice(
+                inter,
+                discord.Embed(
+                    title="⚠️  Could Not Load YouTube Playlist",
+                    description=(
+                        "That link is a YouTube playlist, but no videos came back from the lightweight playlist lookup. "
+                        "I did not try to resolve the playlist URL as a single video, so yt-dlp will not spam retries."
+                    ),
+                    color=COLOR_ERROR,
+                ),
+            )
+            return
+
+        if youtube_is_playlist:
+            playlist_name = _youtube_playlist_name_from_items(playlist_items, url)
+            saver = getattr(core, "add_youtube_playlist_to_streams", None)
+            if callable(saver):
+                try:
+                    youtube_playlist_saved = await asyncio.to_thread(
+                        saver,
+                        playlist_name,
+                        url,
+                        inter.user.display_name,
+                    )
+                    youtube_playlist_save_note = _youtube_playlist_save_note(youtube_playlist_saved)
+                except Exception as e:
+                    youtube_playlist_save_note = "\nCould not save playlist to **YT-Playlists**."
+                    try:
+                        core.log.warning("Could not save submitted YouTube playlist: %s", e)
+                    except Exception:
+                        pass
+
         play_url = url
         play_name = derived_name
         play_category = core.USER_STREAMS_CATEGORY
+        play_youtube_metadata: dict[str, str] = {}
         queued_playlist_count = 0
         queued_spotify_collection_count = 0
 
@@ -1273,6 +1484,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
             play_url = str(first_playlist_item.get("url") or url).strip() or url
             play_name = _playlist_entry_name(first_playlist_item, derived_name)
             play_category = _playlist_entry_category(first_playlist_item, core.USER_STREAMS_CATEGORY)
+            play_youtube_metadata = _playlist_entry_playback_metadata(first_playlist_item)
         elif spotify_collection_items:
             first_spotify_item = spotify_collection_items[0]
             play_url = str(first_spotify_item.get("url") or first_spotify_item.get("open_url") or url).strip() or url
@@ -1281,6 +1493,8 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
 
         try:
             if not play_now:
+                queued_items: list[Any] = []
+
                 if playlist_items:
                     queued = _queue_youtube_playlist_items(
                         playlist_items,
@@ -1290,6 +1504,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                         playlist_url=url,
                     )
                     queued_playlist_count = len(queued)
+                    queued_items.extend(queued)
                 elif spotify_collection_items:
                     queued = _queue_spotify_collection_items(
                         spotify_collection_items,
@@ -1299,14 +1514,19 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                         collection_url=url,
                     )
                     queued_spotify_collection_count = len(queued)
+                    queued_items.extend(queued)
                 else:
-                    _queue_stream_for_later(
+                    queued_item = _queue_stream_for_later(
                         derived_name,
                         url,
                         inter.user.display_name,
                         core.USER_STREAMS_CATEGORY,
                         source_type,
                     )
+                    if queued_item is not None:
+                        queued_items.append(queued_item)
+
+                moved_next_count = _move_queued_items_to_next(queued_items) if self.play_next else 0
 
                 if update_panel is not None:
                     await update_panel()
@@ -1316,9 +1536,10 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     queue_note = (
                         f"Playlist found: **{_playlist_total_label(playlist_total)}**. "
                         f"Queued **{queued_playlist_count}** video(s) for the rolling buffer. "
-                        f"Only the next 2 playlist videos are prepared in the background."
+                        f"Playlist videos are saved with metadata; yt-dlp resolves a video only when it is about to play."
+                        f"{youtube_playlist_save_note}"
                     )
-                    notice_title = "📑  YouTube Playlist Queued"
+                    notice_title = "⏭  YouTube Playlist Queued Next" if moved_next_count else "📑  YouTube Playlist Queued"
                     notice_name = play_name
                 elif spotify_collection_items:
                     queue_note = (
@@ -1327,19 +1548,26 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                         f"Queued **{queued_spotify_collection_count}** track(s) for the rolling buffer. "
                         f"Only the next 2 Spotify tracks prepare lyrics in the background."
                     )
-                    notice_title = _spotify_collection_title(spotify_collection_type, queued=True)
+                    notice_title = (
+                        f"⏭  Spotify {'Album' if spotify_collection_type == 'album' else 'Playlist'} Queued Next"
+                        if moved_next_count
+                        else _spotify_collection_title(spotify_collection_type, queued=True)
+                    )
                     notice_name = spotify_collection_name
                 elif source_type == core.STREAM_SOURCE_YOUTUBE:
-                    queue_note = "yt-dlp is resolving it in the background now so it should be ready when its turn comes."
-                    notice_title = "📑  Stream Queued"
+                    queue_note = (
+                        "yt-dlp will resolve it only when its turn comes, so no hidden YouTube request runs in the background."
+                        f"{youtube_playlist_save_note}"
+                    )
+                    notice_title = "⏭  Stream Queued Next" if moved_next_count else "📑  Stream Queued"
                     notice_name = derived_name
                 elif source_type == core.STREAM_SOURCE_SPOTIFY:
                     queue_note = "Spotify metadata is saved now. It will open in Edge when its turn comes."
-                    notice_title = "📑  Stream Queued"
+                    notice_title = "⏭  Stream Queued Next" if moved_next_count else "📑  Stream Queued"
                     notice_name = derived_name
                 else:
                     queue_note = "It will play automatically after the current stream ends."
-                    notice_title = "📑  Stream Queued"
+                    notice_title = "⏭  Stream Queued Next" if moved_next_count else "📑  Stream Queued"
                     notice_name = derived_name
 
                 await _send_ephemeral_stream_notice(
@@ -1364,6 +1592,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                         stream_category=core.USER_STREAMS_CATEGORY,
                         start_index=1,
                         playlist_url=url,
+                        auto_prefetch=False,
                     )
                 )
             elif spotify_collection_items:
@@ -1399,7 +1628,10 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                 play_name,
                 play_url,
                 source_type,
+                play_youtube_metadata,
             )
+
+            # Do not schedule hidden YouTube prefetch after playback starts.
 
             played_name = core.tv.current_stream_title or core.tv.current_stream_name or play_name
             played_category = core.tv.current_stream_category or play_category
@@ -1432,6 +1664,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                 playlist_note = (
                     f"\n\nPlaylist found: **{_playlist_total_label(playlist_total)}**. "
                     f"Added **{queued_playlist_count}** upcoming video(s) to the rolling queue."
+                    f"{youtube_playlist_save_note}"
                 )
             elif spotify_collection_items:
                 playlist_note = (
@@ -1440,7 +1673,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     f"Added **{queued_spotify_collection_count}** upcoming track(s) to the rolling queue."
                 )
             else:
-                playlist_note = ""
+                playlist_note = youtube_playlist_save_note if youtube_is_playlist else ""
 
             await _send_ephemeral_stream_notice(
                 inter,
@@ -1471,30 +1704,37 @@ class StreamAddChoiceView(View):
     def __init__(self) -> None:
         super().__init__(timeout=60)
 
-    @discord.ui.button(label="▶ Play Now", style=discord.ButtonStyle.success, row=0)
+    @discord.ui.button(label="Play Now", style=discord.ButtonStyle.success, row=0)
     async def play_now(self, inter: discord.Interaction, btn: Button) -> None:
         await inter.response.send_modal(
-            StreamSubmitModal(force_queue=False, force_play=True, close_source_on_submit=True, source_message=inter.message)
+            StreamSubmitModal(
+                force_queue=False,
+                force_play=True,
+                close_source_on_submit=True,
+                source_message=inter.message,
+            )
         )
 
-    @discord.ui.button(label="📑 Play in Queue", style=discord.ButtonStyle.primary, row=0)
-    async def play_in_queue(self, inter: discord.Interaction, btn: Button) -> None:
+    @discord.ui.button(label="Play next", style=discord.ButtonStyle.primary, row=0)
+    async def play_next(self, inter: discord.Interaction, btn: Button) -> None:
         await inter.response.send_modal(
-            StreamSubmitModal(force_queue=True, close_source_on_submit=True, source_message=inter.message)
+            StreamSubmitModal(
+                force_queue=True,
+                play_next=True,
+                close_source_on_submit=True,
+                source_message=inter.message,
+            )
         )
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=0)
-    async def cancel(self, inter: discord.Interaction, btn: Button) -> None:
-        await inter.response.edit_message(
-            embed=discord.Embed(
-                title="➕  Add Stream Cancelled",
-                description="No stream was added.",
-                color=COLOR_INFO,
-            ),
-            view=View(),
-            attachments=[],
+    @discord.ui.button(label="Add to queue", style=discord.ButtonStyle.secondary, row=0)
+    async def add_to_queue(self, inter: discord.Interaction, btn: Button) -> None:
+        await inter.response.send_modal(
+            StreamSubmitModal(
+                force_queue=True,
+                close_source_on_submit=True,
+                source_message=inter.message,
+            )
         )
-        asyncio.create_task(_delete_original_response_later(inter, 2.0))
 
 
 class SuggestionsView(View):
@@ -1600,8 +1840,7 @@ class QueueView(View):
             )
             return
 
-        item = core.play_queue.pop(0)
-        core.save_queue()
+        item = core.play_queue[0]
 
         try:
             played = await core.tv._play_queue_item(item)
@@ -1621,6 +1860,16 @@ class QueueView(View):
                 view=self._sync_buttons(),
             )
             return
+
+        queue_id = str(item.get("queue_id") or "").strip() if isinstance(item, dict) else ""
+        if queue_id:
+            core.play_queue[:] = [
+                queued for queued in core.play_queue
+                if str(queued.get("queue_id") or "").strip() != queue_id
+            ]
+        elif core.play_queue and core.play_queue[0] == item:
+            core.play_queue.pop(0)
+        core.save_queue()
 
         if item.get("media_kind") == core.MEDIA_KIND_STREAM:
             desc = (
@@ -1657,8 +1906,12 @@ class QueueView(View):
         row=0,
     )
     async def clear_queue(self, inter: discord.Interaction, btn: Button) -> None:
-        core.play_queue.clear()
-        core.save_queue()
+        clear_fn = getattr(core, "clear_queue", None)
+        if callable(clear_fn):
+            clear_fn(cancel_prefetch=True)
+        else:
+            core.play_queue.clear()
+            core.save_queue()
         await inter.response.edit_message(
             embed=core.build_queue_embed(),
             view=self._sync_buttons(),
@@ -2061,7 +2314,7 @@ class MainControlView(View):
                 inter,
                 embed=discord.Embed(
                     title="➕  Add Stream",
-                    description="Do you want this stream to start now or wait in the queue?",
+                    description="Choose where this stream should go: play now, play next, or add it to the end of the queue.",
                     color=COLOR_INFO,
                 ),
                 view=StreamAddChoiceView(),
@@ -2097,7 +2350,7 @@ class MainControlView(View):
                 await update_panel()
 
             await inter.edit_original_response(
-                embed=build_embed(),
+                embed=main_panel_embed_or_none(),
                 view=MainControlView().sync_state(),
                 attachments=[],
             )
@@ -2118,7 +2371,7 @@ class MainControlView(View):
             "prev",
             user=inter.user.display_name,
         )
-        await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
+        await inter.response.edit_message(embed=main_panel_embed_or_none(), view=self.sync_state())
 
     @discord.ui.button(
         label="◀ 15s",
@@ -2136,8 +2389,16 @@ class MainControlView(View):
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
             await inter.response.send_message("Seeking is not available for live streams.", ephemeral=True)
             return
+
+        # Acknowledge the button immediately. Discord interaction tokens can
+        # expire while the panel updater is throttling/retrying during 503s, so
+        # do not use inter.response.edit_message() after the seek work.
+        await _defer_component_interaction_safely(inter, "seek back")
+
         core.tv.seek_relative(-core.SEEK_SECONDS)
-        await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
+
+        if update_panel is not None:
+            await update_panel()
 
     @discord.ui.button(
         label="⏸  Pause",
@@ -2156,7 +2417,7 @@ class MainControlView(View):
         async with core.player_lock:
             core.tv.toggle_pause()
 
-        await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
+        await inter.response.edit_message(embed=main_panel_embed_or_none(), view=self.sync_state())
 
     @discord.ui.button(
         label="15s ▶",
@@ -2174,8 +2435,16 @@ class MainControlView(View):
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
             await inter.response.send_message("Seeking is not available for live streams.", ephemeral=True)
             return
+
+        # Acknowledge the button immediately. Discord interaction tokens can
+        # expire while the panel updater is throttling/retrying during 503s, so
+        # do not use inter.response.edit_message() after the seek work.
+        await _defer_component_interaction_safely(inter, "seek forward")
+
         core.tv.seek_relative(core.SEEK_SECONDS)
-        await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
+
+        if update_panel is not None:
+            await update_panel()
 
     @discord.ui.button(
         label="⏭",
@@ -2198,8 +2467,15 @@ class MainControlView(View):
                 await inter.response.send_message("Skip is already in progress.", ephemeral=True)
                 return
 
+            # Acknowledge the Next click before any playlist buffering, yt-dlp,
+            # VLC stop/start, or panel throttling can take longer than Discord's
+            # short interaction window. The real panel is refreshed through
+            # update_panel(), not through the interaction token.
+            await _defer_component_interaction_safely(inter, "stream next")
+
             STREAM_SKIP_IN_PROGRESS = True
-            await inter.response.edit_message(embed=build_embed(), view=MainControlView().sync_state())
+            if update_panel is not None:
+                await update_panel()
 
             try:
                 played_next = await core.tv.skip_stream_to_next_queued()
@@ -2208,18 +2484,22 @@ class MainControlView(View):
 
             if update_panel is not None:
                 await update_panel()
-            if played_next:
-                await inter.edit_original_response(embed=build_embed(), view=MainControlView().sync_state())
-            else:
-                await inter.edit_original_response(
-                    embed=discord.Embed(
-                        title="⏭  Nothing Queued",
-                        description="There is no queued stream ready to play next.",
-                        color=COLOR_INFO,
-                    ),
-                    view=MainControlView().sync_state(),
-                    attachments=[],
-                )
+
+            if not played_next:
+                try:
+                    await _send_self_deleting_ephemeral(
+                        inter,
+                        embed=discord.Embed(
+                            title="⏭  Nothing Queued",
+                            description="There is no queued stream ready to play next.",
+                            color=COLOR_INFO,
+                        ),
+                    )
+                except Exception as e:
+                    try:
+                        core.log.warning("Could not send no-queue stream skip notice: %s", e)
+                    except Exception:
+                        pass
             return
 
         if core.tv.shuffle_mode == core.SHUFFLE_EPISODES:
@@ -2260,7 +2540,7 @@ class MainControlView(View):
                 user=inter.user.display_name,
             )
 
-        await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
+        await inter.response.edit_message(embed=main_panel_embed_or_none(), view=self.sync_state())
 
 
 def show_browser_embed(
@@ -2429,8 +2709,12 @@ class ShowBrowserView(View):
         )
 
     async def _open_add_stream(self, inter: discord.Interaction) -> None:
+        # Match the normal Play Stream behavior here. If a show is playing,
+        # the first submitted stream/playlist item should start immediately
+        # and only the remaining playlist items should enter the rolling queue.
+        # If a stream is already active, StreamSubmitModal will safely queue it.
         await inter.response.send_modal(
-            StreamSubmitModal(force_queue=True, close_source_on_submit=True, source_message=inter.message)
+            StreamSubmitModal(force_queue=False, close_source_on_submit=True, source_message=inter.message)
         )
 
 
@@ -3078,20 +3362,58 @@ class StreamSelect(Select):
         await inter.response.defer()
 
         source_type = str(stream.get("source_type", "")).lower()
+        stream_url_value = str(stream.get("url") or "").strip()
+        if source_type not in {
+            getattr(core, "STREAM_SOURCE_DIRECT", "direct"),
+            getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"),
+            getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"),
+        }:
+            if spotify_tools.is_spotify_url(stream_url_value):
+                source_type = core.STREAM_SOURCE_SPOTIFY
+            elif yt_tools.is_youtube_url(stream_url_value):
+                source_type = core.STREAM_SOURCE_YOUTUBE
+            else:
+                source_type = core.STREAM_SOURCE_DIRECT
+
         play_now, reserved = await _reserve_stream_start(False)
 
-        playlist_items = await _get_youtube_playlist_items_if_needed(stream["url"], source_type)
+        youtube_is_playlist = False
+        if source_type == core.STREAM_SOURCE_YOUTUBE:
+            checker = getattr(core, "is_youtube_playlist_url", None)
+            if callable(checker):
+                try:
+                    youtube_is_playlist = bool(checker(stream_url_value))
+                except Exception:
+                    youtube_is_playlist = False
+
+        playlist_items = await _get_youtube_playlist_items_if_needed(stream_url_value, source_type)
         playlist_total = _playlist_total_from_items(playlist_items)
+
+        if youtube_is_playlist and not playlist_items:
+            if reserved:
+                await _release_stream_start_reservation()
+            await _edit_original_stream_notice(
+                inter,
+                discord.Embed(
+                    title="⚠️  Could Not Load YouTube Playlist",
+                    description=(
+                        "That saved stream is a YouTube playlist, but no videos came back from the lightweight playlist lookup. "
+                        "I did not try to resolve the playlist URL as a single video."
+                    ),
+                    color=COLOR_ERROR,
+                ),
+            )
+            return
         spotify_is_collection = False
         if source_type == core.STREAM_SOURCE_SPOTIFY:
             checker = getattr(core, "is_spotify_collection_url", None)
             if callable(checker):
                 try:
-                    spotify_is_collection = bool(checker(stream["url"]))
+                    spotify_is_collection = bool(checker(stream_url_value))
                 except Exception:
                     spotify_is_collection = False
 
-        spotify_collection_items = await _get_spotify_collection_items_if_needed(stream["url"], source_type)
+        spotify_collection_items = await _get_spotify_collection_items_if_needed(stream_url_value, source_type)
         spotify_collection_total = _spotify_collection_total_from_items(spotify_collection_items)
         spotify_collection_type = _spotify_collection_type_from_items(spotify_collection_items)
         spotify_collection_name = _spotify_collection_name_from_items(
@@ -3115,20 +3437,22 @@ class StreamSelect(Select):
             )
             return
 
-        play_url = stream["url"]
+        play_url = stream_url_value
         play_name = stream_name
         play_category = self.category
+        play_youtube_metadata: dict[str, str] = {}
         queued_playlist_count = 0
         queued_spotify_collection_count = 0
 
         if playlist_items:
             first_playlist_item = playlist_items[0]
-            play_url = str(first_playlist_item.get("url") or stream["url"]).strip() or stream["url"]
+            play_url = str(first_playlist_item.get("url") or stream_url_value).strip() or stream_url_value
             play_name = _playlist_entry_name(first_playlist_item, stream_name)
             play_category = _playlist_entry_category(first_playlist_item, self.category)
+            play_youtube_metadata = _playlist_entry_playback_metadata(first_playlist_item)
         elif spotify_collection_items:
             first_spotify_item = spotify_collection_items[0]
-            play_url = str(first_spotify_item.get("url") or first_spotify_item.get("open_url") or stream["url"]).strip() or stream["url"]
+            play_url = str(first_spotify_item.get("url") or first_spotify_item.get("open_url") or stream_url_value).strip() or stream_url_value
             play_name = _spotify_entry_name(first_spotify_item, stream_name)
             play_category = _spotify_entry_category(first_spotify_item, self.category)
 
@@ -3140,7 +3464,7 @@ class StreamSelect(Select):
                         added_by=inter.user.display_name,
                         stream_category=self.category,
                         start_index=0,
-                        playlist_url=stream["url"],
+                        playlist_url=stream_url_value,
                     )
                     queued_playlist_count = len(queued)
                 elif spotify_collection_items:
@@ -3149,13 +3473,13 @@ class StreamSelect(Select):
                         added_by=inter.user.display_name,
                         stream_category=self.category,
                         start_index=0,
-                        collection_url=stream["url"],
+                        collection_url=stream_url_value,
                     )
                     queued_spotify_collection_count = len(queued)
                 else:
                     _queue_stream_for_later(
                         stream_name,
-                        stream["url"],
+                        stream_url_value,
                         inter.user.display_name,
                         self.category,
                         source_type,
@@ -3172,7 +3496,7 @@ class StreamSelect(Select):
                     notice_category = play_category
                     notice_text = (
                         f"Playlist found: **{_playlist_total_label(playlist_total)}**. "
-                        f"Queued **{queued_playlist_count}** video(s) for the rolling buffer. More will be added as it plays."
+                        f"Queued **{queued_playlist_count}** video(s) for the rolling buffer. yt-dlp resolves each video only when it is about to play."
                     )
                 elif spotify_collection_items:
                     notice_title = _spotify_collection_title(spotify_collection_type, queued=True)
@@ -3211,7 +3535,8 @@ class StreamSelect(Select):
                         added_by=inter.user.display_name,
                         stream_category=self.category,
                         start_index=1,
-                        playlist_url=stream["url"],
+                        playlist_url=stream_url_value,
+                        auto_prefetch=False,
                     )
                 )
             elif spotify_collection_items:
@@ -3221,7 +3546,7 @@ class StreamSelect(Select):
                         added_by=inter.user.display_name,
                         stream_category=self.category,
                         start_index=1,
-                        collection_url=stream["url"],
+                        collection_url=stream_url_value,
                     )
                 )
 
@@ -3244,7 +3569,10 @@ class StreamSelect(Select):
                 play_name,
                 play_url,
                 source_type,
+                play_youtube_metadata,
             )
+
+            # Do not schedule hidden YouTube prefetch after playback starts.
 
             played_name = core.tv.current_stream_title or core.tv.current_stream_name or play_name
             played_category = core.tv.current_stream_category or play_category

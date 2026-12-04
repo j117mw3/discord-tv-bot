@@ -39,8 +39,49 @@ SPOTIFY_WEB_USER_AGENT = (
 )
 
 
+SPOTIFY_SHORT_LINK_HOSTS = {"spotify.link", "spotify.app.link"}
 
-def _spotify_url_type(value: str) -> str:
+
+def _host_without_www(value: str) -> str:
+    host = str(value or "").strip().lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _resolve_spotify_short_link(value: str) -> str:
+    """Resolve spotify.link/app.link URLs into their open.spotify.com target when possible."""
+    raw = str(value or "").strip()
+    if not raw:
+        return raw
+
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return raw
+
+    host = _host_without_www(parsed.netloc)
+    if host not in SPOTIFY_SHORT_LINK_HOSTS:
+        return raw
+
+    headers = {
+        "User-Agent": SPOTIFY_WEB_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(raw, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=SPOTIFY_WEB_TIMEOUT_SECONDS) as response:
+                resolved = str(response.geturl() or "").strip()
+            if resolved and resolved != raw:
+                return resolved
+        except Exception as e:
+            log.debug("Spotify short-link %s resolve with %s failed: %s", raw, method, e)
+
+    return raw
+
+
+
+def _spotify_url_type(value: str, *, resolve_short_link: bool = True) -> str:
     raw = (value or "").strip()
     if not raw:
         return ""
@@ -55,11 +96,15 @@ def _spotify_url_type(value: str) -> str:
     except Exception:
         return ""
 
-    host = (parsed.netloc or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
+    host = _host_without_www(parsed.netloc)
 
-    if not (host in {"open.spotify.com", "spotify.link"} or host.endswith(".spotify.com")):
+    if host in SPOTIFY_SHORT_LINK_HOSTS and resolve_short_link:
+        resolved = _resolve_spotify_short_link(raw)
+        if resolved and resolved != raw:
+            return _spotify_url_type(resolved, resolve_short_link=False)
+        return "spotify"
+
+    if not (host == "open.spotify.com" or host.endswith(".spotify.com")):
         return ""
 
     parts = [part for part in parsed.path.split("/") if part]
@@ -68,9 +113,7 @@ def _spotify_url_type(value: str) -> str:
         if first in {"track", "playlist", "album"}:
             return first
 
-    # spotify.link short links are still Spotify links, but their concrete type
-    # may not be visible until Spotify redirects them.
-    return "spotify"
+    return ""
 
 
 def is_spotify_url(value: str) -> bool:
@@ -102,6 +145,12 @@ def _extract_spotify_id(value: str, item_type: str) -> str:
             return item_id
 
     parsed = urllib.parse.urlparse(raw)
+    host = _host_without_www(parsed.netloc)
+    if host in SPOTIFY_SHORT_LINK_HOSTS:
+        resolved = _resolve_spotify_short_link(raw)
+        if resolved and resolved != raw:
+            return _extract_spotify_id(resolved, item_type)
+
     parts = [part for part in parsed.path.split("/") if part]
 
     if len(parts) >= 2 and parts[0].lower() == item_type:
@@ -886,6 +935,74 @@ def _get_process_id_from_hwnd(hwnd: int) -> Optional[int]:
         return None
 
 
+def _enum_edge_spotify_windows() -> Dict[int, str]:
+    """Return visible Edge/Spotify-like window handles and titles.
+
+    The old code grabbed the first visible title containing "spotify" or "edge".
+    If an old paused Spotify app window was still present, the next playback
+    could attach cleanup to the wrong window. This snapshot lets us prefer the
+    new window created by the current launch.
+    """
+    windows: Dict[int, str] = {}
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        EnumWindows = user32.EnumWindows
+        GetWindowTextW = user32.GetWindowTextW
+        GetWindowTextLengthW = user32.GetWindowTextLengthW
+        IsWindowVisible = user32.IsWindowVisible
+
+        def enum_callback(hwnd_candidate, lparam):
+            try:
+                if not IsWindowVisible(hwnd_candidate):
+                    return True
+                length = GetWindowTextLengthW(hwnd_candidate)
+                if length == 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                GetWindowTextW(hwnd_candidate, buf, length + 1)
+                title = str(buf.value or "").strip()
+                lowered = title.lower()
+                if "spotify" in lowered or "edge" in lowered:
+                    windows[int(hwnd_candidate)] = title
+            except Exception:
+                pass
+            return True
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        enum_func = WNDENUMPROC(enum_callback)
+        EnumWindows(enum_func, 0)
+    except Exception:
+        pass
+    return windows
+
+
+def _is_window_alive(hwnd: int) -> bool:
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.IsWindow(int(hwnd)))
+    except Exception:
+        return False
+
+
+def _close_window_handle(hwnd: int, wait_seconds: float = 2.0) -> bool:
+    """Ask a specific Edge app window to close before falling back to process kill."""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        WM_CLOSE = 0x0010
+        user32.PostMessageW(int(hwnd), WM_CLOSE, 0, 0)
+        deadline = time.time() + max(0.1, float(wait_seconds or 0.1))
+        while time.time() < deadline:
+            if not _is_window_alive(hwnd):
+                return True
+            time.sleep(0.05)
+        return not _is_window_alive(hwnd)
+    except Exception as e:
+        log.debug("Could not close Edge window handle %s: %s", hwnd, e)
+        return False
+
+
 def _terminate_process(pid: int) -> bool:
     """Terminate a process by PID using ctypes, fallback to taskkill."""
     try:
@@ -918,73 +1035,57 @@ def open_spotify_in_edge_minimized(url: str, auto_close_after_ms: int = 0) -> Di
 
     launcher_proc = None
     actual_pid = None
+    hwnd = None
+    before_windows = _enum_edge_spotify_windows()
+    before_hwnds = set(before_windows.keys())
 
     try:
         launcher_proc = subprocess.Popen(cmd)
         log.debug(f"Launched Edge with PID {launcher_proc.pid}")
 
-        # Find the window
-        hwnd = None
-        for _ in range(10):
+        # Find the newly-created Edge/Spotify app window, not an old paused one.
+        for _ in range(30):
             time.sleep(0.1)
-            try:
-                import ctypes
-                from ctypes import wintypes
+            windows = _enum_edge_spotify_windows()
+            new_candidates = [candidate for candidate in windows if candidate not in before_hwnds]
+            spotify_candidates = [candidate for candidate, title in windows.items() if "spotify" in title.lower()]
 
-                user32 = ctypes.windll.user32
-                EnumWindows = user32.EnumWindows
-                GetWindowTextW = user32.GetWindowTextW
-                GetWindowTextLengthW = user32.GetWindowTextLengthW
-                IsWindowVisible = user32.IsWindowVisible
-
-                def enum_callback(hwnd_candidate, lparam):
-                    nonlocal hwnd
-                    if not IsWindowVisible(hwnd_candidate):
-                        return True
-                    length = GetWindowTextLengthW(hwnd_candidate)
-                    if length == 0:
-                        return True
-                    buf = ctypes.create_unicode_buffer(length + 1)
-                    GetWindowTextW(hwnd_candidate, buf, length + 1)
-                    title = buf.value.lower()
-                    if "spotify" in title or "edge" in title:
-                        hwnd = hwnd_candidate
-                        return False
-                    return True
-
-                WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-                enum_func = WNDENUMPROC(enum_callback)
-                EnumWindows(enum_func, 0)
-            except Exception:
-                pass
-
-            if hwnd is not None:
+            if new_candidates:
+                # Prefer a new Spotify-titled window, otherwise any new Edge app window.
+                new_spotify = [candidate for candidate in new_candidates if "spotify" in windows.get(candidate, "").lower()]
+                hwnd = new_spotify[0] if new_spotify else new_candidates[0]
                 break
+
+            if spotify_candidates and hwnd is None:
+                # Last resort: only use an existing Spotify window if no new one appears.
+                hwnd = spotify_candidates[0]
 
         if hwnd is not None:
             _resize_window_corner(hwnd)
             actual_pid = _get_process_id_from_hwnd(hwnd)
             if actual_pid:
-                log.info(f"Captured Edge window PID: {actual_pid}")
+                log.info(f"Captured Edge Spotify window PID: {actual_pid} (HWND {hwnd})")
             else:
-                log.warning("Could not get PID from window handle")
+                log.warning("Could not get PID from Spotify Edge window handle")
         else:
-            log.warning("Could not find Edge window; audio may still play.")
+            log.warning("Could not find Edge Spotify window; audio may still play but cleanup may be limited.")
 
-        # Optional auto-close (only if requested, but we'll rely on core's asyncio)
+        # Optional auto-close (only if requested, but core normally owns closing)
         if auto_close_after_ms > 0:
             def close_later():
                 time.sleep(auto_close_after_ms / 1000.0)
-                if actual_pid:
-                    _terminate_process(actual_pid)
-                elif launcher_proc and launcher_proc.poll() is None:
-                    launcher_proc.terminate()
+                close_spotify_browser({
+                    "launcher_proc": launcher_proc,
+                    "actual_pid": actual_pid,
+                    "hwnd": hwnd,
+                })
                 log.info(f"Auto-closed Edge browser after {auto_close_after_ms/1000}s")
             threading.Thread(target=close_later, daemon=True).start()
 
         return {
             "launcher_proc": launcher_proc,
-            "actual_pid": actual_pid
+            "actual_pid": actual_pid,
+            "hwnd": hwnd,
         }
     except Exception as e:
         if launcher_proc and launcher_proc.poll() is None:
@@ -998,26 +1099,49 @@ def close_spotify_browser(browser_info: Optional[Dict[str, Any]]) -> None:
 
     launcher_proc = browser_info.get("launcher_proc")
     actual_pid = browser_info.get("actual_pid")
+    hwnd = browser_info.get("hwnd")
 
-    # Try to kill by actual PID first
-    if actual_pid is not None:
-        if _terminate_process(actual_pid):
-            log.info(f"Closed Spotify browser (PID {actual_pid})")
-            return
+    closed_window = False
+    if hwnd:
+        try:
+            closed_window = _close_window_handle(int(hwnd), wait_seconds=2.0)
+            if closed_window:
+                log.info(f"Closed Spotify Edge app window (HWND {hwnd})")
+        except Exception as e:
+            log.debug("Spotify HWND close failed: %s", e)
 
-    # Fallback: kill launcher process and its children
+    # Give Edge a brief moment to tear down audio after the app window closes.
+    if closed_window:
+        time.sleep(0.25)
+
+    # Kill the launcher tree first if it is still alive. This is safer than only
+    # killing actual_pid because Edge can spawn/render through child processes.
     if launcher_proc and launcher_proc.poll() is None:
         try:
-            # Kill the entire process tree
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(launcher_proc.pid)], capture_output=True, check=False)
-            log.info(f"Terminated launcher process tree (PID {launcher_proc.pid})")
+            log.info(f"Terminated Spotify Edge launcher process tree (PID {launcher_proc.pid})")
         except Exception as e:
-            log.warning(f"Failed to kill launcher tree: {e}")
-            launcher_proc.terminate()
+            log.warning(f"Failed to kill Spotify Edge launcher tree: {e}")
             try:
+                launcher_proc.terminate()
                 launcher_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                launcher_proc.kill()
+            except Exception:
+                try:
+                    launcher_proc.kill()
+                except Exception:
+                    pass
+
+    # Final fallback: terminate the window owner process if the HWND still exists
+    # or if there was no HWND. This prevents old paused app windows from surviving
+    # into the next queued song.
+    if actual_pid is not None:
+        should_kill_pid = True
+        if hwnd and closed_window and not _is_window_alive(int(hwnd)):
+            # WM_CLOSE worked; avoid killing a shared Edge process unnecessarily.
+            should_kill_pid = False
+        if should_kill_pid:
+            if _terminate_process(int(actual_pid)):
+                log.info(f"Closed Spotify browser process (PID {actual_pid})")
 
 
 def prepare_spotify_track(url: str) -> Dict[str, Any]:

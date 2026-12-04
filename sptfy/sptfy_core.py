@@ -273,8 +273,8 @@ def close_current_karaoke(invalidate_pending: bool = True) -> None:
     lyrics.close_current_karaoke(invalidate_pending=invalidate_pending)
 
 
-def fetch_synced_lyrics(artist: str, title: str) -> List[Dict[str, Any]]:
-    return lyrics.fetch_synced_lyrics(artist, title)
+def fetch_synced_lyrics(artist: str, title: str, duration_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+    return lyrics.fetch_synced_lyrics(artist, title, duration_ms)
 
 
 def fetch_album_art_from_track_url(track_url: str) -> Optional[str]:
@@ -414,12 +414,13 @@ def prepare_spotify_prefetch_data(
         "artists": artists,
         "duration_ms": duration_ms,
         "open_url": str(spotify_data.get("open_url") or original_url).strip() or original_url,
+        "metadata_ready": bool(spotify_data),
     }
 
     prefetched_lyrics: List[Dict[str, Any]] = []
     if karaoke_enabled:
         try:
-            prefetched_lyrics = normalize_lyrics_lines(fetch_synced_lyrics(artists, lyrics_title))
+            prefetched_lyrics = normalize_lyrics_lines(fetch_synced_lyrics(artists, lyrics_title, duration_ms))
         except Exception as e:
             log.warning("[Spotify Prefetch] Lyrics failed for %s — %s: %s", artists, lyrics_title, e)
             prefetched_lyrics = []
@@ -492,7 +493,17 @@ def prepare_spotify_playback(
 ) -> Dict[str, Any]:
     spotify_prefetched = spotify_prefetched if isinstance(spotify_prefetched, dict) else {}
 
-    spotify_data = prepare_spotify_track(stream_url)
+    prefetched_metadata = spotify_prefetched.get("metadata")
+    if (
+        isinstance(prefetched_metadata, dict)
+        and bool(prefetched_metadata.get("metadata_ready"))
+        and str(prefetched_metadata.get("open_url") or "").strip()
+    ):
+        spotify_data = dict(prefetched_metadata)
+        log.info("Using prefetched Spotify metadata for playback: %s", stream_url)
+    else:
+        spotify_data = prepare_spotify_track(stream_url)
+
     if not isinstance(spotify_data, dict):
         raise RuntimeError("sptfy_core.py did not return Spotify track data")
 
@@ -514,7 +525,10 @@ def prepare_spotify_playback(
     if not spotify_open_url:
         raise RuntimeError("sptfy_core.py did not return a Spotify open_url")
 
-    started_at = playback_reference_started_at if playback_reference_started_at is not None else time.monotonic()
+    # Use a fresh reference from right before lyrics/Edge startup. The caller may
+    # have entered prepare_spotify_playback() before metadata/lyrics prep finished,
+    # and using that earlier timestamp made fallback/catch-up math start too early.
+    started_at = time.monotonic()
 
     if karaoke_enabled:
         start_lyrics_display(
