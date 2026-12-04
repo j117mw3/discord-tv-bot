@@ -1,4 +1,3 @@
-# core.py
 from __future__ import annotations
 import asyncio
 import json
@@ -7,12 +6,11 @@ import os
 import random
 import re
 import time
+import ctypes
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 import discord
 import vlc
-
-# ─────────────────────────── CALLBACK HOOKS ────────────────────────────────
 
 on_update_panel: Optional[Callable[[], Awaitable[None]]] = None
 on_repost_panel: Optional[Callable[[discord.abc.Messageable], Awaitable[None]]] = None
@@ -22,18 +20,14 @@ async def _update_panel_safe() -> None:
     if on_update_panel is not None:
         await on_update_panel()
 
-
 async def _repost_panel_safe(channel) -> None:
     if on_repost_panel is not None:
         await on_repost_panel(channel)
-
 
 async def _get_tv_channel_safe():
     if on_get_tv_channel is None:
         raise RuntimeError("on_get_tv_channel callback has not been wired by bot.py")
     return await on_get_tv_channel()
-
-# ─────────────────────────── LOGGING ───────────────────────────────────────
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,8 +35,6 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 log = logging.getLogger("tv_bot")
-
-# ─────────────────────────── CONFIG ────────────────────────────────────────
 
 TV_SHOWS_PATH = r"C:\Shows"
 BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
@@ -59,8 +51,8 @@ QUEUE_FILE = "tv_queue.json"
 WATCHDOG_INTERVAL = 5
 FULLSCREEN_DELAY = 2.5
 PANEL_REFRESH_DELAY = 0.5
-PROGRESS_BAR_SIZE = 14
-SEEK_SECONDS = 10
+PROGRESS_BAR_SIZE = 18
+SEEK_SECONDS = 15
 POSITION_MIN_RESTORE_MS = 5_000
 POSITION_END_MARGIN_MS = 10_000
 POSITION_SAVE_INTERVAL = 10.0
@@ -76,13 +68,11 @@ VALID_SHUFFLE_MODES = {SHUFFLE_OFF, SHUFFLE_EPISODES, SHUFFLE_SHOWS}
 PANEL_HIDDEN = False
 MEDIA_KIND_SHOW = "show"
 MEDIA_KIND_STREAM = "stream"
-
 ARTWORK_NAMES = [
     "poster.jpg", "poster.png", "folder.jpg", "folder.png",
     "banner.jpg", "banner.png", "fanart.jpg", "fanart.png",
     "show.jpg", "show.png",
 ]
-
 IGNORED_EXTENSIONS = {
     ".srt", ".sub", ".ass", ".ssa", ".vtt", ".idx", ".sup",
     ".pgs", ".usf", ".smi", ".mpl", ".dks",
@@ -90,7 +80,6 @@ IGNORED_EXTENSIONS = {
     ".tbn", ".webp", ".bmp", ".ico",
     ".db", ".ini", ".sfv", ".md5", ".nzb", ".tmp",
 }
-
 TRIGGER_LABELS: Dict[str, str] = {
     "selected": "picked",
     "skipped": "skipped to",
@@ -101,15 +90,11 @@ TRIGGER_LABELS: Dict[str, str] = {
     "restore": "restored",
 }
 
-# ─────────────────────────── NATURAL SORT ──────────────────────────────────
-
 def _natural_key(name: str) -> List[object]:
     return [
         int(c) if c.isdigit() else c.lower()
         for c in re.split(r"(\d+)", name)
     ]
-
-# ─────────────────────────── ARTWORK LOOKUP ────────────────────────────────
 
 def find_show_art(show_name: str) -> Optional[Path]:
     folder = Path(TV_SHOWS_PATH) / show_name
@@ -118,8 +103,6 @@ def find_show_art(show_name: str) -> Optional[Path]:
         if candidate.exists():
             return candidate
     return None
-
-# ─────────────────────────── PERSISTENCE — STATE ───────────────────────────
 
 def save_state(player: "TVPlayer") -> None:
     pos_ms = max(0, player.get_time_ms())
@@ -191,8 +174,6 @@ def load_state() -> dict:
 
     return state
 
-# ─────────────────────────── PERSISTENCE — SUGGESTIONS ─────────────────────
-
 def load_suggestions() -> List[Dict]:
     try:
         with open(SUGGESTIONS_FILE, encoding="utf-8") as f:
@@ -230,8 +211,6 @@ def build_suggestions_embed() -> discord.Embed:
     ).set_footer(
         text="React ✅ / ❌ on suggestion posts in chat to vote  ·  Click below to add yours"
     )
-
-# ─────────────────────────── PERSISTENCE — HISTORY ─────────────────────────
 
 def load_history() -> List[Dict]:
     try:
@@ -300,8 +279,6 @@ def build_history_embed() -> discord.Embed:
         text=f"Showing last {HISTORY_DISPLAY} entries (most recent first)"
     )
 
-# ─────────────────────────── PERSISTENCE — TV QUEUE ────────────────────────
-
 play_queue: List[Dict] = []
 
 def load_queue() -> None:
@@ -364,8 +341,6 @@ def build_queue_embed() -> discord.Embed:
         color=0x5865F2,
     ).set_footer(text="Queue auto-loads when the current episode ends")
 
-# ─────────────────────────── EPISODE COLLECTION ────────────────────────────
-
 def collect_episodes(show_folder: Path) -> List[Path]:
     result: List[Path] = []
     warned_exts: set = set()
@@ -409,8 +384,6 @@ def collect_episodes(show_folder: Path) -> List[Path]:
         result.extend(sub_videos)
 
     return result
-
-# ─────────────────────────── SHOWS CACHE ───────────────────────────────────
 
 shows_cache: Dict[str, List[Path]] = {}
 streams_cache: Dict[str, List[Dict[str, str]]] = {}
@@ -507,8 +480,6 @@ def get_show_episode_index(show_name: str, episode_path: Path) -> int:
     except ValueError:
         return -1
 
-# ─────────────────────────── SEASON DETECTION ──────────────────────────────
-
 SeasonEntry = Tuple[str, List[Path]]
 
 def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
@@ -532,8 +503,6 @@ def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
 
     return seasons, root_episodes
 
-# ─────────────────────────── TIME / PROGRESS HELPERS ───────────────────────
-
 def format_ms(ms: int) -> str:
     if ms is None or ms < 0:
         return "--:--"
@@ -552,8 +521,6 @@ def progress_bar(current: int, total: int, size: int = PROGRESS_BAR_SIZE) -> str
     filled = max(0, min(size, round((current / total) * size)))
     return "█" * filled + "░" * (size - filled)
 
-# ─────────────────────────── VLC PLAYER ────────────────────────────────────
-
 player_lock = asyncio.Lock()
 
 class TVPlayer:
@@ -561,7 +528,6 @@ class TVPlayer:
         self.instance: Optional[vlc.Instance] = None
         self.player = None
         self.list_player = None
-
         self.current_show: Optional[str] = None
         self.current_media_kind: str = MEDIA_KIND_SHOW
         self.current_stream_category: Optional[str] = None
@@ -575,16 +541,18 @@ class TVPlayer:
         self._fullscreen_task: Optional[asyncio.Task] = None
         self._last_nav_time: float = 0.0
         self._last_saved_position_ms: int = -1
-
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._vlc_advanced: bool = False
         self._last_pos_save_time: float = 0.0
         self._last_playing_evt_time: float = 0.0
-
+        self._started_playback: bool = False
+        self._restore_task: Optional[asyncio.Task] = None
         self._recreate_player(stream_mode=False)
 
     def _build_instance(self, stream_mode: bool = False) -> vlc.Instance:
         options = [
+            "--quiet",
+            "--verbose=-1",
             "--file-caching=3000",
             "--network-caching=5000",
             "--disc-caching=3000",
@@ -598,7 +566,6 @@ class TVPlayer:
 
         if stream_mode:
             options.extend([
-                "--vout=direct3d11",
                 "--network-caching=8000",
                 "--live-caching=8000",
                 "--clock-jitter=0",
@@ -685,6 +652,7 @@ class TVPlayer:
         self._dispatch(_update_panel_safe())
 
     def _on_vlc_playing(self, event) -> None:
+        self._started_playback = True
         now = time.monotonic()
         if now - self._last_playing_evt_time >= 2.0:
             self._last_playing_evt_time = now
@@ -704,9 +672,46 @@ class TVPlayer:
         old_idx = self.current_index
         self.current_index = actual_idx
         ep_name = self.get_current_ep_name() or ""
+        shows = get_shows()
+
+        if self.shuffle_mode == SHUFFLE_EPISODES:
+            if self.current_show and self.current_show in shows:
+                episodes = shows[self.current_show]
+                ep_index = self.pick_random_episode_in_current_show()
+                log.info(
+                    "[VLC Event] Shuffle Episodes: %s ep %d -> ep %d",
+                    self.current_show,
+                    old_idx + 1,
+                    ep_index + 1,
+                )
+                async with player_lock:
+                    self.load_show(self.current_show, episodes, start_index=ep_index)
+                log_history(self.current_show, episodes[ep_index].stem, ep_index, "auto:shuffle", user="Auto")
+                channel = await _get_tv_channel_safe()
+                await _repost_panel_safe(channel)
+                return
+
+        elif self.shuffle_mode == SHUFFLE_SHOWS:
+            show_name = self.pick_shuffle_show()
+            if show_name:
+                episodes = shows[show_name]
+                ep_index = random.randint(0, len(episodes) - 1)
+                log.info(
+                    "[VLC Event] Random Show: %s ep %d -> %s ep %d",
+                    self.current_show,
+                    old_idx + 1,
+                    show_name,
+                    ep_index + 1,
+                )
+                async with player_lock:
+                    self.load_show(show_name, episodes, start_index=ep_index)
+                log_history(show_name, episodes[ep_index].stem, ep_index, "auto:shuffle", user="Auto")
+                channel = await _get_tv_channel_safe()
+                await _repost_panel_safe(channel)
+                return
 
         log.info(
-            "[VLC Event] Auto-advanced: ep %d → ep %d (%s)",
+            "[VLC Event] Auto-advanced: ep %d -> ep %d (%s)",
             old_idx + 1,
             actual_idx + 1,
             ep_name,
@@ -715,7 +720,6 @@ class TVPlayer:
         save_state(self)
 
         if play_queue and self.shuffle_mode == SHUFFLE_OFF:
-            shows = get_shows()
             next_item = play_queue.pop(0)
             save_queue()
 
@@ -809,34 +813,16 @@ class TVPlayer:
         await _repost_panel_safe(channel)
 
     async def _handle_error(self) -> None:
-        if self.last_error is not None:
-            return
-
         ep_name = self.get_current_ep_name() or "unknown file"
         self.last_error = f"VLC error on: {ep_name}"
-        log.error("[VLC Event] Error — %s", ep_name)
 
-        channel = await _get_tv_channel_safe()
-        try:
-            await channel.send(
-                embed=discord.Embed(
-                    title="⚠️  Playback Error",
-                    description=(
-                        f"VLC hit an error on:\n**{ep_name}**\n\n"
-                        "Attempting to skip to the next episode…"
-                    ),
-                    color=0xE74C3C,
-                ),
-                silent=True,
-            )
-        except Exception as exc:
-            log.warning("Could not post error message: %s", exc)
-
-        if self.current_media_kind != MEDIA_KIND_STREAM and self.episodes and self.current_index < len(self.episodes) - 1:
-            await asyncio.sleep(1.0)
-            async with player_lock:
-                self.next_episode()
-            self.last_error = None
+        log.warning(
+            "[VLC Event] Playback error on %s (show=%s, index=%d, started=%s)",
+            ep_name,
+            self.current_show,
+            self.current_index,
+            self._started_playback,
+        )
 
         await _update_panel_safe()
 
@@ -848,18 +834,98 @@ class TVPlayer:
         if self.get_time_ms() > 0:
             save_state(self)
 
+    def _get_player_hwnd(self) -> Optional[int]:
+        if self.player is None:
+            return None
+
+        try:
+            hwnd = self.player.get_hwnd()
+            if hwnd:
+                return int(hwnd)
+        except Exception:
+            pass
+
+        return None
+
+    def _bring_vlc_to_front(self) -> bool:
+        hwnd = self._get_player_hwnd()
+        if not hwnd:
+            return False
+
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+
+            SW_RESTORE = 9
+            HWND_TOPMOST = -1
+            HWND_NOTOPMOST = -2
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_SHOWWINDOW = 0x0040
+
+            fg_hwnd = user32.GetForegroundWindow()
+            current_thread_id = kernel32.GetCurrentThreadId()
+            fg_thread_id = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+            target_thread_id = user32.GetWindowThreadProcessId(hwnd, None)
+
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+
+            attached_fg = False
+            attached_target = False
+
+            if fg_thread_id and fg_thread_id != current_thread_id:
+                attached_fg = bool(user32.AttachThreadInput(current_thread_id, fg_thread_id, True))
+            if target_thread_id and target_thread_id != current_thread_id:
+                attached_target = bool(user32.AttachThreadInput(current_thread_id, target_thread_id, True))
+
+            user32.BringWindowToTop(hwnd)
+            ok = bool(user32.SetForegroundWindow(hwnd))
+            user32.SetFocus(hwnd)
+            user32.SetActiveWindow(hwnd)
+
+            if attached_fg:
+                user32.AttachThreadInput(current_thread_id, fg_thread_id, False)
+            if attached_target:
+                user32.AttachThreadInput(current_thread_id, target_thread_id, False)
+
+            return ok or bool(user32.GetForegroundWindow() == hwnd)
+        except Exception as e:
+            log.warning("Could not bring VLC to front: %s", e)
+            return False
+
     def _set_fullscreen(self) -> None:
         if self._fullscreen_task and not self._fullscreen_task.done():
             self._fullscreen_task.cancel()
 
         async def _do() -> None:
             await asyncio.sleep(FULLSCREEN_DELAY)
+            if not self._started_playback:
+                return
             try:
                 self.player.set_fullscreen(True)
+                await asyncio.sleep(0.15)
+                self._bring_vlc_to_front()
             except Exception as e:
                 log.warning("Could not set VLC fullscreen: %s", e)
 
         self._fullscreen_task = asyncio.create_task(_do())
+
+    def force_fullscreen(self) -> bool:
+        if self.player is None:
+            return False
+
+        try:
+            self.player.set_fullscreen(True)
+            brought_front = self._bring_vlc_to_front()
+            self._set_fullscreen()
+            log.info("Applied fullscreen fix%s", " and brought VLC to front" if brought_front else "")
+            return True
+        except Exception as e:
+            self.last_error = f"Fullscreen fix failed: {e}"
+            log.warning("Fullscreen fix failed: %s", e)
+            return False
 
     def _stamp_nav(self) -> None:
         self._last_nav_time = time.monotonic()
@@ -876,9 +942,11 @@ class TVPlayer:
         self.current_stream_name = None
         self.current_stream_url = None
         self.last_error = None
+        self._started_playback = False
         self.current_index = max(0, min(index, len(self.episodes) - 1))
         self._stamp_nav()
         self.list_player.play_item_at_index(self.current_index)
+        self._set_fullscreen()
         save_state(self)
 
     def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> None:
@@ -895,8 +963,14 @@ class TVPlayer:
         self.current_stream_url = None
         self.last_error = None
         self._vlc_advanced = False
+        self._started_playback = False
 
         try:
+            try:
+                self.list_player.stop()
+            except Exception:
+                pass
+
             media_list = self.instance.media_list_new()
             for ep in episodes:
                 media = self.instance.media_new(str(ep))
@@ -929,6 +1003,7 @@ class TVPlayer:
     def play_stream(self, category: str, stream_name: str, stream_url: str) -> None:
         self.last_error = None
         self._vlc_advanced = False
+        self._started_playback = False
 
         try:
             self._recreate_player(stream_mode=True)
@@ -955,6 +1030,7 @@ class TVPlayer:
             self.current_index = 0
             self._stamp_nav()
             self.player.play()
+            self._set_fullscreen()
 
             log.info("Playing stream: %s / %s", category, stream_name)
             save_state(self)
@@ -968,9 +1044,14 @@ class TVPlayer:
         if position_ms < POSITION_MIN_RESTORE_MS:
             return
 
+        if self._restore_task and not self._restore_task.done():
+            self._restore_task.cancel()
+
         async def _do() -> None:
-            for _ in range(10):
+            for _ in range(16):
                 await asyncio.sleep(0.5)
+                if not self._started_playback:
+                    continue
                 dur = self.player.get_length()
                 if dur > 0:
                     if position_ms < dur - POSITION_END_MARGIN_MS:
@@ -981,7 +1062,7 @@ class TVPlayer:
                     return
             log.warning("Could not restore position — no duration reported")
 
-        asyncio.create_task(_do())
+        self._restore_task = asyncio.create_task(_do())
 
     def next_episode(self) -> None:
         if self.current_media_kind == MEDIA_KIND_STREAM:

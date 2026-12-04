@@ -1,25 +1,17 @@
 from __future__ import annotations
-
 import asyncio
 import random
 import time
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
-
+from typing import Any, Callable, List, Optional, Tuple
 import discord
 from discord.ui import Button, Select, View
-
 import core
-
-
-# ─────────────────────────── CALLBACK HOOKS ────────────────────────────────
-# Wired by bot.py to avoid circular imports.
 
 get_tv_channel: Optional[Callable] = None
 repost_panel: Optional[Callable] = None
 update_panel: Optional[Callable] = None
 is_current_panel_message: Optional[Callable[[int], bool]] = None
-
 
 async def ensure_live_panel(inter: discord.Interaction) -> bool:
     if is_current_panel_message is None:
@@ -44,21 +36,232 @@ async def ensure_live_panel(inter: discord.Interaction) -> bool:
 
     return False
 
-
-# ─────────────────────────── EMBED BUILDER ─────────────────────────────────
-
 MODE_LABELS = {
     core.SHUFFLE_OFF: "Normal",
     core.SHUFFLE_EPISODES: "Shuffle Episodes",
     core.SHUFFLE_SHOWS: "Random",
 }
-
 COLOR_BROWSE = 0x5865F2
 COLOR_QUEUE = 0x57F287
 COLOR_PAUSED = 0xF0A500
 COLOR_ERROR = 0xE74C3C
 COLOR_INFO = 0x2B2D31
 
+def _load_history_entries() -> List[dict[str, Any]]:
+    loaders = [
+        getattr(core, "load_history", None),
+        getattr(core, "get_history", None),
+        getattr(core, "read_history", None),
+    ]
+
+    for loader in loaders:
+        if callable(loader):
+            try:
+                data = loader()
+                if isinstance(data, list):
+                    return [entry for entry in data if isinstance(entry, dict)]
+            except Exception:
+                continue
+
+    for attr_name in ("HISTORY", "watch_history", "history_cache"):
+        data = getattr(core, attr_name, None)
+        if isinstance(data, list):
+            return [entry for entry in data if isinstance(entry, dict)]
+
+    return []
+
+def _history_entry_show_name(entry: dict[str, Any]) -> str:
+    return str(
+        entry.get("show_name")
+        or entry.get("show")
+        or entry.get("series")
+        or entry.get("title")
+        or "Unknown Show"
+    )
+
+def _history_entry_episode_name(entry: dict[str, Any]) -> str:
+    return str(
+        entry.get("episode_name")
+        or entry.get("episode")
+        or entry.get("name")
+        or entry.get("label")
+        or "Unknown Episode"
+    )
+
+def _history_entry_episode_index(entry: dict[str, Any]) -> int:
+    raw = entry.get("episode_index")
+    if raw is None:
+        raw = entry.get("index")
+    if raw is None:
+        raw = entry.get("ep_index")
+
+    try:
+        return max(0, int(raw))
+    except Exception:
+        return 0
+
+def _history_entry_action(entry: dict[str, Any]) -> str:
+    return str(entry.get("action") or "played")
+
+def _truncate_filename(name: str, limit: int = 38) -> str:
+    if not name:
+        return "Unknown"
+
+    name = str(name).strip()
+
+    if len(name) <= limit:
+        return name
+
+    return name[:limit].rstrip()
+
+def _history_page_entries(page: int) -> tuple[List[dict[str, Any]], int]:
+    history = list(reversed(_load_history_entries()))
+    per_page = max(1, getattr(core, "HISTORY_ITEMS_PER_PAGE", 5))
+    total_pages = max(1, (len(history) + per_page - 1) // per_page)
+    safe_page = max(0, min(page, total_pages - 1))
+    start = safe_page * per_page
+    end = start + per_page
+    return history[start:end], total_pages
+
+def history_browser_embed(page: int = 0) -> discord.Embed:
+    entries, total_pages = _history_page_entries(page)
+
+    if not entries:
+        return discord.Embed(
+            title="📜  Watch History",
+            description="No watch history yet.",
+            color=COLOR_INFO,
+        )
+
+    lines: List[str] = []
+    for idx, entry in enumerate(entries, start=1):
+        show_name = _history_entry_show_name(entry)
+        ep_name = _history_entry_episode_name(entry)
+        ep_index = _history_entry_episode_index(entry)
+        action = _history_entry_action(entry)
+        lines.append(
+            f"`{idx}.` **{show_name}** — Ep {ep_index + 1}: {ep_name[:70]}\n"
+            f"      *{action}*"
+        )
+
+    embed = discord.Embed(
+        title=f"📜  Watch History  ·  Page {page + 1} of {total_pages}",
+        description="\n\n".join(lines),
+        color=COLOR_BROWSE,
+    )
+    embed.set_footer(text="Click the matching numbered button below to play that entry")
+    return embed
+
+async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any]) -> None:
+    show_name = _history_entry_show_name(entry)
+    ep_name = _history_entry_episode_name(entry)
+    ep_index = _history_entry_episode_index(entry)
+
+    shows = core.get_shows()
+    if show_name not in shows:
+        await inter.response.send_message(
+            f"**{show_name}** is no longer in the library.",
+            ephemeral=True,
+        )
+        return
+
+    full_show_episodes = shows[show_name]
+    if not full_show_episodes:
+        await inter.response.send_message(
+            f"**{show_name}** has no episodes available.",
+            ephemeral=True,
+        )
+        return
+
+    ep_index = max(0, min(ep_index, len(full_show_episodes) - 1))
+
+    await inter.response.defer()
+
+    async with core.player_lock:
+        core.tv.load_show(show_name, full_show_episodes, start_index=ep_index)
+
+    core.log_history(
+        show_name,
+        full_show_episodes[ep_index].stem if ep_index < len(full_show_episodes) else ep_name,
+        ep_index,
+        "history:selected",
+        user=inter.user.display_name,
+    )
+
+    await inter.edit_original_response(
+        embed=discord.Embed(
+            title="▶  Playing from History",
+            description=f"**{show_name}**\nEp {ep_index + 1}: {full_show_episodes[ep_index].stem}",
+            color=COLOR_QUEUE,
+        ),
+        view=None,
+        attachments=[],
+    )
+
+    if get_tv_channel is not None and repost_panel is not None:
+        channel = await get_tv_channel()
+        await repost_panel(channel)
+
+def _try_set_fullscreen_on_player(player: Any) -> bool:
+    if player is None:
+        return False
+
+    try:
+        if hasattr(player, "set_fullscreen") and callable(player.set_fullscreen):
+            player.set_fullscreen(True)
+            return True
+    except Exception:
+        pass
+
+    try:
+        if hasattr(player, "set_fullscreen_mode") and callable(player.set_fullscreen_mode):
+            player.set_fullscreen_mode(True)
+            return True
+    except Exception:
+        pass
+
+    try:
+        if hasattr(player, "toggle_fullscreen") and callable(player.toggle_fullscreen):
+            player.toggle_fullscreen()
+            try:
+                if hasattr(player, "set_fullscreen") and callable(player.set_fullscreen):
+                    player.set_fullscreen(True)
+            except Exception:
+                pass
+            return True
+    except Exception:
+        pass
+
+    return False
+
+def _run_fullscreen_fix() -> tuple[bool, str]:
+    tv = getattr(core, "tv", None)
+    if tv is None:
+        return False, "TV player is not available."
+
+    for method_name in ("force_fullscreen", "fullscreen_fix", "ensure_fullscreen"):
+        method = getattr(tv, method_name, None)
+        if callable(method):
+            try:
+                result = method()
+                if result is False:
+                    continue
+                return True, "Forced VLC back into fullscreen."
+            except Exception as e:
+                return False, f"{method_name} failed: {e}"
+
+    direct_players = [
+        getattr(tv, "player", None),
+        getattr(tv, "_player", None),
+        getattr(tv, "media_player", None),
+        getattr(tv, "_media_player", None),
+    ]
+
+    for player in direct_players:
+        if _try_set_fullscreen_on_player(player):
+            return True, "Forced VLC back into fullscreen."
+
+    return False, "Could not find a fullscreen-capable VLC player handle."
 
 def build_embed() -> discord.Embed:
     if not core.tv.current_show:
@@ -73,7 +276,11 @@ def build_embed() -> discord.Embed:
     is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
     ep_idx = core.tv.get_current_ep_index()
     ep_tot = len(core.tv.episodes)
-    ep_name = core.tv.get_current_ep_name() or "Unknown"
+    raw_name = core.tv.get_current_ep_name() or "Unknown"
+    if is_stream:
+        ep_name = raw_name
+    else:
+        ep_name = _truncate_filename(raw_name, 38)
     vol = core.tv.get_volume()
     cur_ms = core.tv.get_time_ms()
     len_ms = core.tv.get_length_ms()
@@ -143,9 +350,6 @@ def build_embed() -> discord.Embed:
     e.set_footer(text=footer)
     return e
 
-
-# ─────────────────────────── SUGGESTION MODAL ──────────────────────────────
-
 class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
     show_input = discord.ui.TextInput(
         label="Show Name",
@@ -194,9 +398,6 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
             ephemeral=True,
         )
 
-
-# ─────────────────────────── SIMPLE VIEWS ──────────────────────────────────
-
 class SuggestionsView(View):
     def __init__(self) -> None:
         super().__init__(timeout=120)
@@ -205,11 +406,53 @@ class SuggestionsView(View):
     async def add_suggestion(self, inter: discord.Interaction, btn: Button) -> None:
         await inter.response.send_modal(SuggestionModal())
 
-
 class HistoryView(View):
-    def __init__(self) -> None:
+    def __init__(self, page: int = 0) -> None:
         super().__init__(timeout=120)
+        self.page = page
+        self._build()
 
+    def _build(self) -> None:
+        self.clear_items()
+        entries, total_pages = _history_page_entries(self.page)
+
+        for idx, entry in enumerate(entries, start=1):
+            show_name = _history_entry_show_name(entry)
+            label = f"{idx}"
+            button = Button(
+                label=label,
+                style=discord.ButtonStyle.primary,
+                row=0 if idx <= 5 else 1,
+            )
+            button.callback = self._make_history_play_cb(entry)
+            button.disabled = show_name not in core.get_shows()
+            button.emoji = "▶" if not button.disabled else "⚠️"
+            self.add_item(button)
+
+        nav_row = 2
+        if self.page > 0:
+            prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
+            prev_btn.callback = self._make_page_cb(self.page - 1)
+            self.add_item(prev_btn)
+
+        if self.page < total_pages - 1:
+            next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=nav_row)
+            next_btn.callback = self._make_page_cb(self.page + 1)
+            self.add_item(next_btn)
+
+    def _make_history_play_cb(self, entry: dict[str, Any]):
+        async def cb(inter: discord.Interaction) -> None:
+            await _play_history_entry(inter, entry)
+        return cb
+
+    def _make_page_cb(self, new_page: int):
+        async def cb(inter: discord.Interaction) -> None:
+            await inter.response.edit_message(
+                embed=history_browser_embed(new_page),
+                view=HistoryView(new_page),
+                attachments=[],
+            )
+        return cb
 
 class QueueView(View):
     def __init__(self) -> None:
@@ -315,9 +558,6 @@ class QueueView(View):
             view=self._sync_buttons(),
         )
 
-
-# ─────────────────────────── SHOWS MENU ────────────────────────────────────
-
 class ShowsMenu(Select):
     def __init__(self) -> None:
         mode_label = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
@@ -331,10 +571,10 @@ class ShowsMenu(Select):
                 emoji="📺",
             ),
             discord.SelectOption(
-                label="Suggestions",
-                value="suggestions",
-                description="Open show suggestions",
-                emoji="💡",
+                label="TV Queue",
+                value="queue",
+                description="Open the current TV queue",
+                emoji="📑",
             ),
             discord.SelectOption(
                 label="Open Stream",
@@ -367,22 +607,22 @@ class ShowsMenu(Select):
                 emoji="📜",
             ),
             discord.SelectOption(
-                label="TV Queue",
-                value="queue",
-                description="Show queued episodes",
-                emoji="📑",
-            ),
-            discord.SelectOption(
-                label=f"Volume Down ({vol}%)",
-                value="voldown",
-                description="Lower VLC volume by 10%",
-                emoji="🔉",
+                label="Fullscreen Fix",
+                value="fullscreen_fix",
+                description="Force VLC back into fullscreen",
+                emoji="🖥️",
             ),
             discord.SelectOption(
                 label=f"Volume Up ({vol}%)",
                 value="volup",
                 description="Raise VLC volume by 10%",
                 emoji="🔊",
+            ),
+            discord.SelectOption(
+                label=f"Volume Down ({vol}%)",
+                value="voldown",
+                description="Lower VLC volume by 10%",
+                emoji="🔉",
             ),
         ]
 
@@ -413,6 +653,14 @@ class ShowsMenu(Select):
             )
             return
 
+        if choice == "queue":
+            await inter.response.send_message(
+                embed=core.build_queue_embed(),
+                view=QueueView(),
+                ephemeral=True,
+            )
+            return
+
         if choice == "streams":
             categories = core.get_stream_categories()
             if not categories:
@@ -421,14 +669,6 @@ class ShowsMenu(Select):
             await inter.response.send_message(
                 embed=stream_category_browser_embed(0),
                 view=StreamCategoryBrowserView(0),
-                ephemeral=True,
-            )
-            return
-
-        if choice == "suggestions":
-            await inter.response.send_message(
-                embed=core.build_suggestions_embed(),
-                view=SuggestionsView(),
                 ephemeral=True,
             )
             return
@@ -444,13 +684,15 @@ class ShowsMenu(Select):
             core.log.info("Shuffle → %s", core.tv.shuffle_mode)
             core.save_state(core.tv)
 
+            await inter.response.defer(ephemeral=True)
+
             if update_panel is not None:
                 await update_panel()
 
-            await inter.response.send_message(
+            await inter.followup.send(
                 embed=discord.Embed(
                     title="🔀  Shuffle Mode Updated",
-                    description=f"Now set to **{MODE_LABELS.get(core.tv.shuffle_mode, 'Normal')}****.**".replace("****", "**"),
+                    description=f"Now set to **{MODE_LABELS.get(core.tv.shuffle_mode, 'Normal')}**.",
                     color=COLOR_QUEUE,
                 ),
                 ephemeral=True,
@@ -466,18 +708,6 @@ class ShowsMenu(Select):
             if update_panel is not None:
                 await update_panel()
 
-            await inter.followup.send(
-                embed=discord.Embed(
-                    title="🫥  Panel Visibility Updated",
-                    description=(
-                        "The panel embed is now hidden. The control buttons stay visible."
-                        if core.PANEL_HIDDEN else
-                        "The panel embed is visible again."
-                    ),
-                    color=COLOR_QUEUE,
-                ),
-                ephemeral=True,
-            )
             return
 
         if choice == "refresh":
@@ -500,32 +730,29 @@ class ShowsMenu(Select):
 
         if choice == "history":
             await inter.response.send_message(
-                embed=core.build_history_embed(),
-                view=HistoryView(),
+                embed=history_browser_embed(0),
+                view=HistoryView(0),
                 ephemeral=True,
             )
             return
 
-        if choice == "queue":
-            await inter.response.send_message(
-                embed=core.build_queue_embed(),
-                view=QueueView(),
-                ephemeral=True,
-            )
-            return
+        if choice == "fullscreen_fix":
+            await inter.response.defer(ephemeral=True)
 
-        if choice == "voldown":
+            ok = False
+            details = ""
+
             async with core.player_lock:
-                core.tv.set_volume(core.tv.get_volume() - 10)
+                ok, details = _run_fullscreen_fix()
 
             if update_panel is not None:
                 await update_panel()
 
-            await inter.response.send_message(
+            await inter.followup.send(
                 embed=discord.Embed(
-                    title="🔉  Volume Updated",
-                    description=f"Volume is now **{core.tv.get_volume()}%**.",
-                    color=COLOR_QUEUE,
+                    title="🖥️  Fullscreen Fix",
+                    description=details if details else ("Fullscreen restored." if ok else "Fullscreen fix could not be applied."),
+                    color=COLOR_QUEUE if ok else COLOR_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -547,15 +774,25 @@ class ShowsMenu(Select):
                 ephemeral=True,
             )
             return
+        
+        if choice == "voldown":
+            async with core.player_lock:
+                core.tv.set_volume(core.tv.get_volume() - 10)
 
+            if update_panel is not None:
+                await update_panel()
 
-# ─────────────────────────── MAIN CONTROL VIEW ─────────────────────────────
+            await inter.response.send_message(
+                embed=discord.Embed(
+                    title="🔉  Volume Updated",
+                    description=f"Volume is now **{core.tv.get_volume()}%**.",
+                    color=COLOR_QUEUE,
+                ),
+                ephemeral=True,
+            )
+            return
 
 class MainControlView(View):
-    """
-    Row 0: ⏮ | ◀10s | ⏸/▶ Pause | 10s▶ | ⏭ 
-    Row 1: Shows dropdown
-    """
     def __init__(self) -> None:
         super().__init__(timeout=None)
         self.add_item(ShowsMenu())
@@ -583,10 +820,10 @@ class MainControlView(View):
                         emoji="📺",
                     ),
                     discord.SelectOption(
-                        label="Suggestions",
-                        value="suggestions",
-                        description="Open show suggestions",
-                        emoji="💡",
+                        label="TV Queue",
+                        value="queue",
+                        description="Open the current TV queue",
+                        emoji="📑",
                     ),
                     discord.SelectOption(
                         label="Open Stream",
@@ -619,22 +856,22 @@ class MainControlView(View):
                         emoji="📜",
                     ),
                     discord.SelectOption(
-                        label="TV Queue",
-                        value="queue",
-                        description="Show queued episodes",
-                        emoji="📑",
-                    ),
-                    discord.SelectOption(
-                        label=f"Volume Down ({vol}%)",
-                        value="voldown",
-                        description="Lower VLC volume by 10%",
-                        emoji="🔉",
+                        label="Fullscreen Fix",
+                        value="fullscreen_fix",
+                        description="Force VLC back into fullscreen",
+                        emoji="🖥️",
                     ),
                     discord.SelectOption(
                         label=f"Volume Up ({vol}%)",
                         value="volup",
                         description="Raise VLC volume by 10%",
                         emoji="🔊",
+                    ),
+                    discord.SelectOption(
+                        label=f"Volume Down ({vol}%)",
+                        value="voldown",
+                        description="Lower VLC volume by 10%",
+                        emoji="🔉",
                     ),
                 ]
 
@@ -674,7 +911,7 @@ class MainControlView(View):
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
     @discord.ui.button(
-        label="◀ 10s",
+        label="◀ 15s",
         style=discord.ButtonStyle.secondary,
         custom_id="tv_seekback",
         row=0,
@@ -712,7 +949,7 @@ class MainControlView(View):
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
     @discord.ui.button(
-        label="10s ▶",
+        label="15s ▶",
         style=discord.ButtonStyle.secondary,
         custom_id="tv_seekfwd",
         row=0,
@@ -788,9 +1025,6 @@ class MainControlView(View):
 
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
-
-# ─────────────────────────── SHOW BROWSER ──────────────────────────────────
-
 def show_browser_embed(
     shows: dict[str, List[Path]],
     page: int,
@@ -824,7 +1058,6 @@ def show_browser_embed(
         footer += "  ·  ▶ = current show"
     e.set_footer(text=footer)
     return e
-
 
 class ShowSelect(Select):
     def __init__(self, shows: dict[str, List[Path]], page: int, queue_mode: bool = False) -> None:
@@ -904,7 +1137,6 @@ class ShowSelect(Select):
         else:
             await inter.response.edit_message(embed=embed, view=view, attachments=[])
 
-
 class ShowBrowserView(View):
     def __init__(self, shows: dict[str, List[Path]], page: int = 0, queue_mode: bool = False) -> None:
         super().__init__(timeout=120)
@@ -919,6 +1151,12 @@ class ShowBrowserView(View):
         total_pg = max(1, (len(names) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
 
         nav_row = 1
+
+        if not queue_mode:
+            suggestions_btn = Button(label="💡 Suggestions", style=discord.ButtonStyle.secondary, row=nav_row)
+            suggestions_btn.callback = self._open_suggestions
+            self.add_item(suggestions_btn)
+
         if page > 0:
             prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
             prev_btn.callback = self._make_page_cb(page - 1)
@@ -939,8 +1177,12 @@ class ShowBrowserView(View):
             )
         return cb
 
-
-# ─────────────────────────── SEASON BROWSER ────────────────────────────────
+    async def _open_suggestions(self, inter: discord.Interaction) -> None:
+        await inter.response.edit_message(
+            embed=core.build_suggestions_embed(),
+            view=SuggestionsView(),
+            attachments=[],
+        )
 
 def season_browser_embed(
     show_name: str,
@@ -965,7 +1207,6 @@ def season_browser_embed(
         description="\n".join(lines) if lines else "No seasons found.",
         color=COLOR_QUEUE if queue_mode else COLOR_BROWSE,
     ).set_footer(text="Select a season below to view its episodes")
-
 
 class SeasonSelect(Select):
     def __init__(
@@ -1040,7 +1281,6 @@ class SeasonSelect(Select):
         else:
             await inter.response.edit_message(embed=embed, view=view, attachments=[])
 
-
 class SeasonBrowserView(View):
     def __init__(
         self,
@@ -1079,11 +1319,7 @@ class SeasonBrowserView(View):
             attachments=[],
         )
 
-
-# ─────────────────────────── EPISODE BROWSER ───────────────────────────────
-
 _SeasonContext = Optional[Tuple[List[core.SeasonEntry], List[Path]]]
-
 
 def _parse_episode_display_name(ep_name: str) -> tuple[str, str]:
     name = ep_name.strip()
@@ -1120,7 +1356,6 @@ def _parse_episode_display_name(ep_name: str) -> tuple[str, str]:
         remaining = name
 
     return pretty_prefix, remaining
-
 
 def episode_browser_embed(
     show_name: str,
@@ -1168,7 +1403,6 @@ def episode_browser_embed(
         footer += "  ·  ▶ = now playing"
     e.set_footer(text=footer)
     return e
-
 
 class EpisodeSelect(Select):
     def __init__(
@@ -1278,7 +1512,6 @@ class EpisodeSelect(Select):
             channel = await get_tv_channel()
             await repost_panel(channel)
 
-
 class EpisodeBrowserView(View):
     def __init__(
         self,
@@ -1312,6 +1545,15 @@ class EpisodeBrowserView(View):
         end = min(start + core.EPISODES_PER_PAGE, len(episodes))
         nav_row = 1
 
+        if season_context is not None:
+            back_btn = Button(label="🔙 Seasons", style=discord.ButtonStyle.secondary, row=nav_row)
+            back_btn.callback = self._back_to_seasons
+            self.add_item(back_btn)
+        else:
+            back_btn = Button(label="🔙 Shows", style=discord.ButtonStyle.secondary, row=nav_row)
+            back_btn.callback = self._back_to_shows
+            self.add_item(back_btn)
+
         if page > 0:
             prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
             prev_btn.callback = self._make_page_cb(page - 1)
@@ -1321,15 +1563,6 @@ class EpisodeBrowserView(View):
             next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=nav_row)
             next_btn.callback = self._make_page_cb(page + 1)
             self.add_item(next_btn)
-
-        if season_context is not None:
-            back_btn = Button(label="🔙 Seasons", style=discord.ButtonStyle.secondary, row=nav_row)
-            back_btn.callback = self._back_to_seasons
-            self.add_item(back_btn)
-        else:
-            back_btn = Button(label="🔙 Shows", style=discord.ButtonStyle.secondary, row=nav_row)
-            back_btn.callback = self._back_to_shows
-            self.add_item(back_btn)
 
     def _make_page_cb(self, new_page: int):
         show_name = self.show_name
@@ -1394,8 +1627,6 @@ class EpisodeBrowserView(View):
             attachments=[],
         )
 
-# ─────────────────────────── STREAM BROWSER ───────────────────────────────
-
 def stream_category_browser_embed(page: int) -> discord.Embed:
     categories = core.get_stream_categories()
     total_pg = max(1, (len(categories) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
@@ -1414,7 +1645,6 @@ def stream_category_browser_embed(page: int) -> discord.Embed:
     )
     e.set_footer(text="Select a category below to browse streams")
     return e
-
 
 def stream_browser_embed(category: str, page: int) -> discord.Embed:
     streams = core.get_streams(category)
@@ -1435,7 +1665,6 @@ def stream_browser_embed(category: str, page: int) -> discord.Embed:
     )
     e.set_footer(text="Select a stream below to start playback")
     return e
-
 
 class StreamCategorySelect(Select):
     def __init__(self, page: int) -> None:
@@ -1473,7 +1702,6 @@ class StreamCategorySelect(Select):
             attachments=[],
         )
 
-
 class StreamCategoryBrowserView(View):
     def __init__(self, page: int) -> None:
         super().__init__(timeout=120)
@@ -1504,7 +1732,6 @@ class StreamCategoryBrowserView(View):
                 attachments=[],
             )
         return cb
-
 
 class StreamSelect(Select):
     def __init__(self, category: str, page: int) -> None:
@@ -1557,7 +1784,6 @@ class StreamSelect(Select):
             view=None,
             attachments=[],
         )
-
 
 class StreamBrowserView(View):
     def __init__(self, category: str, page: int, return_page: int = 0) -> None:

@@ -1,50 +1,24 @@
 from __future__ import annotations
-
 import asyncio
 from typing import Optional
-
 import discord
-
 import core
 import ui
-
-
-# ─────────────────────────── BOT SETUP ─────────────────────────────────────
 
 intents = discord.Intents.default()
 intents.messages = True
 bot = discord.Client(intents=intents)
-
 panel_message: Optional[discord.Message] = None
 _panel_view: Optional[ui.MainControlView] = None
 _watchdog_task: Optional[asyncio.Task] = None
 _ready_called = False
 repost_lock: Optional[asyncio.Lock] = None
 
-
-# ─────────────────────────── CORE ↔ UI ↔ BOT WIRING ────────────────────────
-# core.py should expose these callback slots as module globals:
-#
-# on_update_panel = None
-# on_repost_panel = None
-# on_get_tv_channel = None
-#
-# ui.py should expose these callback slots as module globals:
-#
-# get_tv_channel = None
-# repost_panel = None
-# update_panel = None
-# is_current_panel_message = None
-#
-# This avoids circular imports.
-
 async def get_tv_channel():
     return bot.get_channel(core.TV_CHANNEL_ID) or await bot.fetch_channel(core.TV_CHANNEL_ID)
 
-
 def is_current_panel_message(message_id: int) -> bool:
     return panel_message is not None and panel_message.id == message_id
-
 
 def is_panel_control_message(message: discord.Message) -> bool:
     if message.author.id != bot.user.id:
@@ -65,7 +39,6 @@ def is_panel_control_message(message: discord.Message) -> bool:
 
     return False
 
-
 async def delete_panel_message(message: Optional[discord.Message]) -> None:
     if not message:
         return
@@ -75,7 +48,6 @@ async def delete_panel_message(message: Optional[discord.Message]) -> None:
         pass
     except discord.HTTPException as e:
         core.log.warning("Could not delete panel message %s: %s", getattr(message, "id", "unknown"), e)
-
 
 async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, limit: int = 50) -> int:
     deleted = 0
@@ -99,7 +71,6 @@ async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, lim
         core.log.info("Cleaned up %d old panel message(s)", deleted)
 
     return deleted
-
 
 async def repost_panel(channel) -> None:
     """
@@ -131,7 +102,6 @@ async def repost_panel(channel) -> None:
             _panel_view = ui.MainControlView()
 
         await cleanup_old_panels(channel, keep_message_id=panel_message.id, limit=25)
-
 
 async def update_panel() -> None:
     """
@@ -172,21 +142,15 @@ async def update_panel() -> None:
     except discord.HTTPException as e:
         core.log.warning("update_panel HTTP error: %s", e)
 
-
 def wire_modules() -> None:
-    # core callbacks
     core.on_update_panel = update_panel
     core.on_repost_panel = repost_panel
     core.on_get_tv_channel = get_tv_channel
 
-    # ui callbacks
     ui.get_tv_channel = get_tv_channel
     ui.repost_panel = repost_panel
     ui.update_panel = update_panel
     ui.is_current_panel_message = is_current_panel_message
-
-
-# ─────────────────────────── WATCHDOG ──────────────────────────────────────
 
 async def playback_watchdog() -> None:
     """
@@ -198,11 +162,6 @@ async def playback_watchdog() -> None:
             await update_panel()
         except Exception as e:
             core.log.error("[Watchdog] Unhandled exception: %s", e, exc_info=True)
-
-
-# ─────────────────────────── STARTUP CLEANUP ───────────────────────────────
-
-# ─────────────────────────── EVENTS ────────────────────────────────────────
 
 @bot.event
 async def on_ready() -> None:
@@ -218,20 +177,16 @@ async def on_ready() -> None:
 
     wire_modules()
 
-    # Let VLC callback dispatches schedule coroutines on the live loop.
     core.tv._loop = asyncio.get_running_loop()
 
-    # Restore persisted data / caches.
     core.load_shows_cache()
     core.load_streams_cache()
     core.load_queue()
 
     channel = await get_tv_channel()
 
-    # Clean up old control panels and post a fresh one.
     await cleanup_old_panels(channel)
 
-    # Restore last watched show / episode / position if possible.
     state = core.load_state()
     shows = core.get_shows()
 
@@ -283,7 +238,6 @@ async def on_ready() -> None:
             user="Auto",
         )
     else:
-        # Still restore volume/shuffle defaults even if no media resumes.
         core.tv.shuffle_mode = saved_shuffle_mode
         core.tv.set_volume(saved_volume)
 
@@ -292,16 +246,11 @@ async def on_ready() -> None:
     if _watchdog_task is None or _watchdog_task.done():
         _watchdog_task = asyncio.create_task(playback_watchdog())
 
-
 @bot.event
 async def on_message(message: discord.Message) -> None:
-    # Only ignore our own messages to prevent infinite loops
     if message.author.id == bot.user.id:
         return
 
-    # Keep the control panel pinned to the bottom if anything is posted in the TV channel.
-    # This must still happen even when the panel embed is hidden, because the button row
-    # is still the live control panel and should remain the most recent message.
     if message.channel.id == core.TV_CHANNEL_ID:
         core.log.info("Message in TV channel from %s, reposting panel", message.author.name)
         try:
@@ -310,14 +259,9 @@ async def on_message(message: discord.Message) -> None:
         except Exception as e:
             core.log.error("Could not repost panel after chat message: %s", e, exc_info=True)
 
-
-# Optional: if you want to log raw interaction failures more clearly.
 @bot.event
 async def on_error(event: str, *args, **kwargs) -> None:
     core.log.exception("Unhandled Discord event error in %s", event)
-
-
-# ─────────────────────────── ENTRYPOINT ────────────────────────────────────
 
 def main() -> None:
     wire_modules()
@@ -333,7 +277,6 @@ def main() -> None:
         raise RuntimeError("TV_CHANNEL_ID must be set in the environment")
 
     bot.run(core.BOT_TOKEN)
-
 
 if __name__ == "__main__":
     main()
