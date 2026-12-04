@@ -1158,6 +1158,18 @@ def build_embed() -> discord.Embed:
     status = "⏸  Paused" if paused else "▶  Playing"
     if is_stream and (core.tv.current_stream_title == core.STREAM_LOADING_TITLE or core.tv.current_stream_name == core.STREAM_LOADING_TITLE):
         status = "⏳  Loading"
+    stremio_state = core.tv.submitted_stremio_state()
+    if stremio_state is not None and status != "⏳  Loading":
+        status = {
+            core.vlc.State.NothingSpecial: "⏹  Idle",
+            core.vlc.State.Opening: "⏳  Opening",
+            core.vlc.State.Buffering: "⏳  Buffering",
+            core.vlc.State.Playing: "▶  Playing",
+            core.vlc.State.Paused: "⏸  Paused",
+            core.vlc.State.Stopped: "⏹  Stopped",
+            core.vlc.State.Ended: "⏹  Ended",
+            core.vlc.State.Error: "⚠  Playback error",
+        }.get(stremio_state, str(stremio_state))
     mode = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
 
     if paused:
@@ -1446,6 +1458,77 @@ class SuggestionsView(View):
     @discord.ui.button(label="➕  Suggest a Show", style=discord.ButtonStyle.primary, row=0)
     async def add_suggestion(self, inter: discord.Interaction, btn: Button) -> None:
         await inter.response.send_modal(SuggestionModal())
+
+
+async def _start_submitted_stream(
+    category: str,
+    name: str,
+    url: str,
+    source_type: str,
+    added_by: str,
+    *,
+    reserved: bool,
+    youtube_metadata: Optional[dict[str, str]] = None,
+) -> tuple[str, str]:
+    try:
+        async with core.player_lock:
+            core.tv.begin_stream_loading(category, name, url, source_type)
+    finally:
+        if reserved:
+            await _release_stream_start_reservation()
+
+    if update_panel is not None:
+        await update_panel()
+    await _play_stream_async(category, name, url, source_type, youtube_metadata)
+
+    played_name = core.tv.current_stream_title or core.tv.current_stream_name or name
+    played_category = core.tv.current_stream_category or category
+    played_source_type = core.tv.current_stream_source_type or source_type
+    played_url = core.tv.current_stream_original_url or url
+
+    core.log_history(
+        f"Stream · {played_category}",
+        played_name,
+        0,
+        "stream:selected",
+        user=added_by,
+        stream_url=played_url,
+        stream_original_url=played_url,
+        stream_source_type=played_source_type,
+        stream_category=played_category,
+        stream_title=core.tv.current_stream_title or played_name,
+        stream_uploader=core.tv.current_stream_uploader or played_category,
+    )
+
+    if repost_panel is not None and get_tv_channel is not None:
+        channel = await get_tv_channel()
+        await repost_panel(channel)
+    elif update_panel is not None:
+        await update_panel()
+
+    return played_name, played_source_type
+
+
+async def submit_browser_video(url: str, added_by: str, *, source_type: str = core.STREAM_SOURCE_YOUTUBE) -> str:
+    category = core.USER_STREAMS_CATEGORY
+    name = "YouTube Stream" if source_type == core.STREAM_SOURCE_YOUTUBE else (core.urlparse(url).hostname or "Shared Video")
+    play_now, reserved = await _reserve_stream_start()
+    if not play_now:
+        _queue_stream_for_later(name, url, added_by, category, source_type)
+        if update_panel is not None:
+            await update_panel()
+        return "queued"
+
+    try:
+        await _start_submitted_stream(category, name, url, source_type, added_by, reserved=reserved)
+    except Exception:
+        if core.tv.current_stream_original_url == url and core.tv.last_error:
+            if not core.play_queue or not await core.tv._play_next_queue_item(resume_previous=True):
+                await core.tv.stop_stream_and_resume_local(clear_queue_items=False)
+            if update_panel is not None:
+                await update_panel()
+        raise
+    return "starting"
 
 
 class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
@@ -1747,54 +1830,17 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
             if self.force_play and getattr(core.tv, "current_media_kind", None) == getattr(core, "MEDIA_KIND_STREAM", "stream"):
                 await core.tv.prepare_for_immediate_stream_replacement()
 
-            async with core.player_lock:
-                core.tv.begin_stream_loading(
-                    play_category,
-                    play_name,
-                    play_url,
-                    source_type,
-                )
-
-            await _release_stream_start_reservation()
+            start_reserved = reserved
             reserved = False
-
-            if update_panel is not None:
-                await update_panel()
-
-            await _play_stream_async(
+            played_name, played_source_type = await _start_submitted_stream(
                 play_category,
                 play_name,
                 play_url,
                 source_type,
-                play_youtube_metadata,
+                inter.user.display_name,
+                reserved=start_reserved,
+                youtube_metadata=play_youtube_metadata,
             )
-
-            # Do not schedule hidden YouTube prefetch after playback starts.
-
-            played_name = core.tv.current_stream_title or core.tv.current_stream_name or play_name
-            played_category = core.tv.current_stream_category or play_category
-            played_source_type = core.tv.current_stream_source_type or source_type
-            played_url = core.tv.current_stream_original_url or play_url
-
-            core.log_history(
-                f"Stream · {played_category}",
-                played_name,
-                0,
-                "stream:selected",
-                user=inter.user.display_name,
-                stream_url=played_url,
-                stream_original_url=played_url,
-                stream_source_type=played_source_type,
-                stream_category=played_category,
-                stream_title=core.tv.current_stream_title or played_name,
-                stream_uploader=core.tv.current_stream_uploader or played_category,
-            )
-
-            if repost_panel is not None and get_tv_channel is not None:
-                channel = await get_tv_channel()
-                await repost_panel(channel)
-            elif update_panel is not None:
-                await update_panel()
 
             pretty_source = _stream_source_label(played_source_type)
 
@@ -2746,10 +2792,15 @@ class MainControlView(View):
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
 
-        async with core.player_lock:
-            core.tv.toggle_pause()
+        if not await _defer_component_interaction_safely(inter, "play/pause"):
+            return
 
-        await inter.response.edit_message(embed=main_panel_embed_or_none(), view=self.sync_state())
+        core.log.info("Play/pause requested")
+        async with core.player_lock:
+            await asyncio.to_thread(core.tv.toggle_pause)
+        core.log.info("Play/pause completed")
+
+        await inter.edit_original_response(embed=main_panel_embed_or_none(), view=self.sync_state())
 
     @discord.ui.button(
         label="⏱",
@@ -2803,16 +2854,18 @@ class MainControlView(View):
             # VLC stop/start, or panel throttling can take longer than Discord's
             # short interaction window. The real panel is refreshed through
             # update_panel(), not through the interaction token.
-            await _defer_component_interaction_safely(inter, "stream next")
+            if not await _defer_component_interaction_safely(inter, "stream next"):
+                return
+            if STREAM_SKIP_IN_PROGRESS:
+                return
 
             STREAM_SKIP_IN_PROGRESS = True
-            if update_panel is not None:
-                await update_panel()
-
+            core.log.info("Stream next requested")
             try:
                 played_next = await core.tv.skip_stream_to_next_queued()
             finally:
                 STREAM_SKIP_IN_PROGRESS = False
+                core.log.info("Stream next finished")
 
             if update_panel is not None:
                 await update_panel()

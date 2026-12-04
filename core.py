@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
 import discord
 import vlc
 
+import gf2_media
 import platform_runtime
 import online_catalog
 import audio_tracks
@@ -475,7 +476,7 @@ def load_state() -> dict:
 
     source_type = raw.get("stream_source_type", STREAM_SOURCE_DIRECT)
     state["stream_source_type"] = (
-        source_type if source_type in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}
+        source_type if source_type in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY} | gf2_media.SOURCES
         else STREAM_SOURCE_DIRECT
     )
 
@@ -697,7 +698,7 @@ def add_stream_to_queue(
     insert_at: Optional[int] = None,
 ) -> Dict[str, Any]:
     normalized_source_type = str(stream_source_type or "").strip().lower()
-    if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}:
+    if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY} | gf2_media.SOURCES:
         if spotify_tools.is_spotify_url(stream_url):
             normalized_source_type = STREAM_SOURCE_SPOTIFY
         elif yt_tools.is_youtube_url(stream_url):
@@ -2173,7 +2174,7 @@ def _normalize_stream_item(item: dict) -> Optional[Dict[str, Any]]:
         return None
 
     source_type = str(item.get("source_type", "")).strip().lower()
-    if source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}:
+    if source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY} | gf2_media.SOURCES:
         if spotify_tools.is_spotify_url(url):
             source_type = STREAM_SOURCE_SPOTIFY
         elif yt_tools.is_youtube_url(url):
@@ -3367,6 +3368,7 @@ class TVPlayer:
         self._audio_check_task = None
         self._audio_check_complete = False
         self._playback_token: int = 0
+        self._stremio_completion_token: Optional[int] = None
         self._last_error_handled_token: int = -1
         self._local_error_attempts: Dict[str, Tuple[int, float]] = {}
         self._local_failed_until: Dict[str, float] = {}
@@ -3889,6 +3891,16 @@ class TVPlayer:
                 return
 
             try:
+                playback_token = self._playback_token
+                seek_generation = self._backward_seek_generation
+                if (
+                    self._stremio_completion_token != playback_token
+                    and self.submitted_stremio_state() == vlc.State.Ended
+                ):
+                    self._dispatch(
+                        self._handle_end_reached(playback_token, seek_generation, signal="Ended poll"),
+                        "Submitted Stremio completion",
+                    )
                 await _update_panel_safe()
             except Exception as e:
                 log.debug("Panel progress update failed: %s", e)
@@ -4834,12 +4846,12 @@ class TVPlayer:
         try:
             async with player_lock:
                 if self.player is not None:
-                    self.player.stop()
+                    await asyncio.to_thread(self.player.stop)
         except Exception:
-            pass
+            log.exception("VLC stop failed during stream skip")
 
         if was_spotify_stream:
-            self._ensure_vlc(stream_mode=False)
+            await asyncio.to_thread(self._ensure_vlc, stream_mode=False)
 
         self._stream_started_at = 0.0
         self._ignore_stream_end_until = 0.0
@@ -4977,7 +4989,23 @@ class TVPlayer:
 
         return False
 
-    async def _handle_end_reached(self, playback_token=None, seek_generation=None) -> None:
+    def submitted_stremio_state(self):
+        if (
+            self.current_media_kind != MEDIA_KIND_STREAM
+            or self.current_stream_source_type not in {STREAM_SOURCE_DIRECT, gf2_media.DIRECT}
+            or self.current_stream_category != USER_STREAMS_CATEGORY
+        ):
+            return None
+        try:
+            if urlparse(self.current_stream_original_url or "").hostname != "stremio.xevio.org":
+                return None
+        except ValueError:
+            return None
+
+        with self._vlc_lock:
+            return self.player.get_state() if self.player is not None else vlc.State.Stopped
+
+    async def _handle_end_reached(self, playback_token=None, seek_generation=None, *, signal="EndReached") -> None:
         token = self._playback_token if playback_token is None else playback_token
         generation = self._backward_seek_generation if seek_generation is None else seek_generation
         await asyncio.sleep(VLC_END_GRACE_SECONDS)
@@ -4995,6 +5023,39 @@ class TVPlayer:
                 return
             if self._should_ignore_stream_end():
                 await _update_panel_safe()
+                return
+
+            stremio_state = self.submitted_stremio_state()
+            if stremio_state is not None:
+                if self._stremio_completion_token == token or stremio_state == vlc.State.Paused:
+                    return
+                if signal == "Ended poll" and stremio_state != vlc.State.Ended:
+                    return
+                if token != self._playback_token or generation != self._backward_seek_generation:
+                    return
+                self._stremio_completion_token = token
+                log.info(
+                    "[Submitted Stremio] Completion signal=%s state=%s position_ms=%d duration_ms=%d",
+                    signal, stremio_state, self.get_time_ms(), self.get_length_ms(),
+                )
+                if await self._play_next_queue_item():
+                    outcome = "queue"
+                elif token != self._playback_token or generation != self._backward_seek_generation:
+                    outcome = "playback changed"
+                elif await self._resume_previous_local_video():
+                    outcome = "saved playback"
+                elif token != self._playback_token or generation != self._backward_seek_generation:
+                    outcome = "playback changed"
+                else:
+                    stopped = await self.stop_everything(clear_queue_items=False)
+                    outcome = "idle" if stopped else "stop failed"
+                log.info("[Submitted Stremio] Completion outcome=%s", outcome)
+                if outcome in ("queue", "saved playback"):
+                    channel = await _get_tv_channel_safe()
+                    await _repost_panel_safe(channel)
+                return
+
+            if signal == "Ended poll":
                 return
 
             if self.current_online_episode:
@@ -5358,6 +5419,10 @@ class TVPlayer:
 
     def _stop_youtube_remux_bridge(self) -> None:
         """Release a completed/replaced stream's retained video data and producer."""
+        download = getattr(self, "_gf2_download", None)
+        if download is not None:
+            download.cleanup()
+            self._gf2_download = None
         self._backward_seek_generation += 1
         self._backward_seek_pending = False
         server = self._youtube_remux_server
@@ -5817,7 +5882,7 @@ class TVPlayer:
         display_category = str(category or USER_STREAMS_CATEGORY).strip() or USER_STREAMS_CATEGORY
         display_name = str(stream_name or STREAM_LOADING_TITLE).strip() or STREAM_LOADING_TITLE
         normalized_source_type = str(source_type or "").strip().lower()
-        if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}:
+        if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY} | gf2_media.SOURCES:
             if spotify_tools.is_spotify_url(stream_url):
                 normalized_source_type = STREAM_SOURCE_SPOTIFY
             elif yt_tools.is_youtube_url(stream_url):
@@ -5869,9 +5934,10 @@ class TVPlayer:
         self._started_playback = False
         self._cancel_stream_start_watchdog()
 
+        gf2_download = None
         try:
             normalized_source_type = str(source_type or "").strip().lower()
-            if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}:
+            if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY} | gf2_media.SOURCES:
                 if spotify_tools.is_spotify_url(stream_url):
                     normalized_source_type = STREAM_SOURCE_SPOTIFY
                 elif yt_tools.is_youtube_url(stream_url):
@@ -5964,7 +6030,10 @@ class TVPlayer:
 
             stored_youtube_metadata = youtube_metadata if isinstance(youtube_metadata, dict) else {}
 
-            if prefetched is not None:
+            if normalized_source_type in gf2_media.SOURCES:
+                resolved_url, gf2_download = gf2_media.prepare(stream_url, normalized_source_type)
+                resolved_source_type, resolved_audio_url, stream_metadata = normalized_source_type, None, {}
+            elif prefetched is not None:
                 resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = prefetched
                 stream_metadata = _merge_youtube_metadata(stream_metadata, stored_youtube_metadata)
             else:
@@ -5976,6 +6045,10 @@ class TVPlayer:
 
             self._stop_spotify_browser()
             self._recreate_player(stream_mode=True)
+            previous_download = getattr(self, "_gf2_download", None)
+            if previous_download is not None:
+                previous_download.cleanup()
+                self._gf2_download = None
 
             if self.instance is None or self.player is None:
                 raise RuntimeError("VLC is not available")
@@ -6068,6 +6141,7 @@ class TVPlayer:
                 _apply_youtube_http_headers_to_vlc_media(media, stream_metadata)
 
             self.player.set_media(media)
+            self._gf2_download = gf2_download
             self.current_media_kind = MEDIA_KIND_STREAM
             youtube_title = str(stream_metadata.get("title") or "").strip()
             youtube_uploader = str(stream_metadata.get("uploader") or "").strip()
@@ -6081,7 +6155,7 @@ class TVPlayer:
             self.current_stream_name = display_title
             self.current_stream_title = display_title
             self.current_stream_uploader = youtube_uploader or category
-            self.current_stream_url = playback_url
+            self.current_stream_url = stream_url if gf2_download is not None else playback_url
             self.current_stream_original_url = stream_url
             self.current_stream_source_type = resolved_source_type
             self._stream_started_at = time.monotonic()
@@ -6104,6 +6178,9 @@ class TVPlayer:
             self._restart_panel_progress_updates()
             save_state(self)
         except Exception as e:
+            if gf2_download is not None:
+                gf2_download.cleanup()
+                self._gf2_download = None
             self.last_error = str(e)
             restore_like_startup = _startup_restore_matches_saved_stream(category, stream_name, stream_url, source_type)
             if restore_like_startup and not self.current_online_episode:

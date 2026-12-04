@@ -1,8 +1,12 @@
-# 9.0.8 - Show bookmarks and resume
+# 9.0.9 - Stremio playback and Goonflix GF2
 
 ### Added
 
-- Saves show episode bookmarks and restores the prior episode position.
+- Adds Stremio playback integration and GF2 playback request handling.
+
+### Changed
+
+- Improves stream request validation and playback recovery.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.
@@ -13,3 +17,5 @@
 ## Optional integrations
 
 - Set `THEINTRODB_API_KEY` to enable TheIntroDB integration.
+- Set `GOONFLIX_WEBHOOK_IDS` to configure the server-side Goonflix request allowlist.
+- Configure the browser extension webhook in its popup. The extension stores it in that browser.

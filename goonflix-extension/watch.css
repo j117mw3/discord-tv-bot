@@ -1,0 +1,46 @@
+.goonflix-control {
+  display: inline-flex;
+  align-items: center;
+  position: relative;
+  margin-inline: 4px;
+}
+.goonflix-control button {
+  border: 0;
+  border-radius: 18px;
+  background: var(--yt-spec-badge-chip-background, #272727);
+  color: var(--yt-spec-text-primary, white);
+  padding: 0 12px;
+  height: 36px;
+  font: 600 14px Roboto, Arial, sans-serif;
+  cursor: pointer;
+}
+.goonflix-control button:hover {
+  background: var(--yt-spec-touch-response, #555);
+}
+.goonflix-control.goonflix-shorts {
+  position: fixed;
+  inset-block-end: 24px;
+  inset-inline-end: 24px;
+  z-index: 2147483647;
+  margin: 0;
+}
+.goonflix-shorts button {
+  background: #272727;
+  color: white;
+  box-shadow: 0 1px 6px #0008;
+}
+.goonflix-shorts .goonflix-status:not(:empty) {
+  top: 0;
+  inset-inline-end: calc(100% + 8px);
+}
+.goonflix-status:not(:empty) {
+  position: absolute;
+  top: 40px;
+  z-index: 10;
+  padding: 8px;
+  border-radius: 8px;
+  white-space: nowrap;
+  background: var(--yt-spec-menu-background, #272727);
+  color: var(--yt-spec-text-primary, white);
+  font: 14px Roboto, Arial, sans-serif;
+}

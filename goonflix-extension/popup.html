@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Send to Goonflix</title>
+<link rel="stylesheet" href="panel.css">
+<main>
+  <label for="webhook">Goonflix Discord webhook</label>
+  <input id="webhook" type="url" autocomplete="off" spellcheck="false">
+  <button id="save-webhook" type="button">Save webhook</button>
+  <p>The webhook is stored in this browser.</p>
+  <hr>
+  <button id="send" type="button">Send to Goonflix</button>
+  <p id="status" role="status"></p>
+</main>
+<script src="video.js"></script>
+<script src="popup.js"></script>
+</html>

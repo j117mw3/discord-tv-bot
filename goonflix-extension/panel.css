@@ -1,0 +1,11 @@
+:root {
+  color-scheme: light dark;
+  font: 14px system-ui, sans-serif;
+}
+main { min-width: 250px; padding: 8px; }
+label { display: block; margin-bottom: 6px; }
+input, button { font: inherit; padding: 5px 8px; }
+#status { min-height: 1em; }
+input { box-sizing: border-box; width: 100%; margin: 0 0 8px; }
+button { width: 100%; margin: 0 0 8px; }
+hr { margin: 8px 0; }

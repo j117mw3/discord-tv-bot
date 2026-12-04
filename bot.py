@@ -8,9 +8,12 @@ import discord
 
 import core
 import ui
+from browser_requests import BrowserRequests, canonical_youtube_share, gf2_http_url
 
 intents = discord.Intents.default()
 intents.messages = True
+intents.message_content = True
+browser_requests = BrowserRequests.from_environment()
 
 
 class TVBotClient(discord.Client):
@@ -649,6 +652,10 @@ async def on_ready() -> None:
             _library_watchdog_task = _create_background_task(library_watchdog(), "library-watchdog")
 
         _create_background_task(online_catalog_watchdog(), "online-catalog-watchdog")
+        if browser_requests.webhook_ids and channel is not None:
+            permissions = channel.permissions_for(channel.guild.me)
+            if not permissions.manage_messages:
+                core.log.warning("GF requests require Manage Messages in the TV channel.")
         _ready_called = True
     except Exception:
         core.log.exception("TV bot startup failed; a later Discord ready event may retry initialization")
@@ -666,6 +673,40 @@ async def _debounced_panel_repost(channel) -> None:
         core.log.error("Could not repost panel after chat message: %s", e, exc_info=True)
 
 
+async def _handle_browser_request(message: discord.Message, request_id: str, url: str | None, *, gf2: bool = False) -> None:
+    age = (discord.utils.utcnow() - message.created_at).total_seconds()
+    accepted = browser_requests.accept(message.webhook_id, request_id, age, gf2=gf2)
+    try:
+        await _with_discord_retries("delete GF request", message.delete)
+    except discord.NotFound:
+        return
+    except discord.HTTPException:
+        core.log.exception("Could not delete GF request %s. Check Manage Messages.", message.id)
+        return
+
+    if not accepted or not _ready_called or _shutdown_started:
+        return
+
+    if url is None:
+        core.tv.last_error = "GF2 requires one HTTP or HTTPS video URL."
+        await update_panel()
+        return
+
+    try:
+        youtube_url = canonical_youtube_share(url) if gf2 else url
+        if youtube_url:
+            result = await ui.submit_browser_video(youtube_url, "GF browser")
+        else:
+            source_type = core.gf2_media.source_type(url)
+            result = await ui.submit_browser_video(url, "GF share", source_type=source_type)
+        core.log.info("GF request %s: %s", request_id, result)
+    except Exception:
+        core.log.exception("Could not play GF request %s", request_id)
+        if gf2 and not core.tv.last_error:
+            core.tv.last_error = "Could not play the shared video."
+            await update_panel()
+
+
 @bot.event
 async def on_message(message: discord.Message) -> None:
     global _panel_repost_debounce_task
@@ -674,6 +715,17 @@ async def on_message(message: discord.Message) -> None:
         return
 
     if message.channel.id == core.TV_CHANNEL_ID:
+        request = browser_requests.match(message.webhook_id, message.author.name)
+        if request is not None:
+            await _handle_browser_request(message, *request)
+            return
+
+        if intents.message_content:
+            request_id = browser_requests.match_gf2_id(message.webhook_id, message.author.name)
+            if request_id is not None:
+                await _handle_browser_request(message, request_id, gf2_http_url(message.content), gf2=True)
+                return
+
         core.log.info("Message in TV channel from %s, scheduling panel repost", message.author.name)
 
         if _panel_repost_debounce_task is not None and not _panel_repost_debounce_task.done():
