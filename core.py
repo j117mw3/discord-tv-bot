@@ -22,6 +22,7 @@ import discord
 import vlc
 
 import gf2_media
+import gf3_show
 import rumble_media
 import tv_settings
 from tv_audio import StreamGain
@@ -380,6 +381,8 @@ def save_state(player: "TVPlayer") -> None:
         player.last_local_episode = (episode[0], str(episode[1]))
     pos_ms = max(0, player.get_time_ms())
     state = {
+        "gf3_show": ({"gf3_token": player.gf3_session.token, "stream_name": player.gf3_session.title}
+                     if player.gf3_session else None),
         "online_episode": player.current_online_episode,
         "resume_online_episode": player.resume_online_episode,
         "online_continuation_paused": player.online_continuation_paused,
@@ -448,6 +451,9 @@ def load_state() -> dict:
             and all(isinstance(value, str) and value for value in last_local_episode)):
         state["last_local_episode"] = tuple(last_local_episode)
 
+    show = raw.get("gf3_show")
+    if isinstance(show, dict) and gf3_show.identity(show.get("gf3_token"), show.get("stream_name")):
+        state["gf3_show"] = {"gf3_token": show["gf3_token"], "stream_name": show["stream_name"]}
     context = raw.get("online_episode")
     if isinstance(context, dict) and context.get("show_id") == online_catalog.SHOW_ID and online_catalog.catalog.get(context.get("episode_id", "")):
         state["online_episode"] = dict(context)
@@ -657,6 +663,9 @@ def build_history_embed() -> discord.Embed:
 
 
 play_queue: List[Dict] = []
+
+
+GF3_ENABLED = os.getenv("GOONFLIX_GF3_ENABLED", "").strip() == "1"
 
 
 def load_queue() -> None:
@@ -3390,6 +3399,9 @@ class TVPlayer:
         self.current_index: int = 0
         self.shuffle_mode: str = SHUFFLE_OFF
         self.shuffle_last: Optional[str] = None
+        self.gf3_session = None
+        self.gf3_notice = ""
+        self._gf3_tasks = set()
         self.last_error: Optional[str] = None
         self._fullscreen_task: Optional[asyncio.Task] = None
         self._last_nav_time: float = 0.0
@@ -4259,6 +4271,7 @@ class TVPlayer:
 
     async def stop_everything(self, *, clear_queue_items: bool = True) -> bool:
         """Hard stop: stop playback, close Spotify/karaoke, clear queue, and go idle."""
+        self.gf3_session = None
         self._cancel_rumble_request()
         if clear_queue_items:
             clear_queue(cancel_prefetch=True)
@@ -4917,7 +4930,128 @@ class TVPlayer:
 
         await _update_panel_safe()
 
+    def _gf3_background(self, coro):
+        task = asyncio.create_task(coro)
+        self._gf3_tasks.add(task)
+        task.add_done_callback(self._gf3_tasks.discard)
+
+    def _save_gf3_progress(self, session, *, final=False):
+        if not session.ready or session.playback != self._playback_token or self.player is None:
+            return
+        position = self.player.get_time()
+        if position < 0:
+            return
+        payload = session.progress(position)
+
+        async def send():
+            try:
+                await gf3_show.request(session.token, "progress", progress=payload)
+            except gf3_show.ShowError as exc:
+                if final or session is self.gf3_session:
+                    self.gf3_notice = f"{session.title}: save failed ({exc}). Last confirmed: {session.confirmed}."
+                    await _update_panel_safe()
+                return
+            if payload["sequence"] > session.confirmed_sequence:
+                session.confirmed_sequence = payload["sequence"]
+                session.confirmed = f'S{payload["season"]}E{payload["episode"]} at {format_ms(position)}'
+
+        self._gf3_background(send())
+
+    async def _monitor_gf3(self, session, token, player):
+        def current():
+            return self.gf3_session is session and session.playback == token == self._playback_token
+
+        target = session.episode["position_ms"]
+        if target:
+            seek_sent = False
+            for _ in range(gf3_show.RESTORE_ATTEMPTS):
+                if not current():
+                    return
+                if player.is_seekable() and player.get_state() == vlc.State.Playing:
+                    if not seek_sent:
+                        player.set_time(target)
+                        seek_sent = True
+                    elif abs(player.get_time() - target) < 1500:
+                        break
+                await asyncio.sleep(0.25)
+            else:
+                if current():
+                    self.gf3_notice = f"{session.title}: VLC could not restore {format_ms(target)}. Saved bookmark retained."
+                    await self.finish_gf3(session)
+                return
+        if not current():
+            return
+        session.ready = True
+        while current():
+            await asyncio.sleep(30)
+            if current() and player.get_state() == vlc.State.Playing:
+                self._save_gf3_progress(session)
+
+    async def finish_gf3(self, session, *, save=False):
+        async with player_lock:
+            if self.gf3_session is not session:
+                return
+            if save:
+                self._save_gf3_progress(session, final=True)
+            self.gf3_session = None
+            self._playback_token += 1
+            self._cancel_stream_start_watchdog()
+            if self.player is not None:
+                self.player.stop()
+        if not await self._play_next_queue_item(resume_previous=True):
+            await self.stop_everything(clear_queue_items=False)
+        await _update_panel_safe()
+
+    async def _resolve_gf3(self, session, after=None):
+        action = "next" if after else "current"
+        try:
+            episode = await gf3_show.request(session.token, action, after=after)
+            async with player_lock:
+                if self.gf3_session is not session:
+                    return
+                if episode is not None:
+                    name = f'{session.title} S{episode["season"]:02}E{episode["episode"]:02}'
+                    session.episode = episode
+                    session.ready = False
+                    token = await asyncio.to_thread(self.play_stream, USER_STREAMS_CATEGORY, name,
+                                                    episode["url"], gf2_media.DIRECT)
+                    if token is None:
+                        raise gf3_show.ShowError("VLC could not start the episode")
+                    session.playback = token
+                    session.ready = episode["position_ms"] == 0
+                    self._gf3_background(self._monitor_gf3(session, token, self.player))
+            if episode is None:
+                await self.finish_gf3(session)
+            else:
+                await _update_panel_safe()
+        except Exception as exc:
+            if self.gf3_session is session:
+                detail = str(exc) if isinstance(exc, gf3_show.ShowError) else type(exc).__name__
+                self.gf3_notice = f"{session.title}: {action} {after or ''} failed ({detail})."
+                await self.finish_gf3(session)
+
     async def _play_queue_item(self, item: Dict[str, Any]) -> bool:
+        if "gf3_token" in item:
+            if not GF3_ENABLED:
+                self.gf3_notice = "Goonflix show playback is disabled."
+                return False
+            identity = gf3_show.identity(item.get("gf3_token"), item.get("stream_name"))
+            if not identity:
+                self.gf3_notice = "Invalid saved Goonflix show."
+                return False
+            session = gf3_show.Session(*identity)
+            async with player_lock:
+                self.begin_stream_loading(USER_STREAMS_CATEGORY, session.title, "", gf2_media.DIRECT)
+                if self.list_player and self.list_player.is_playing():
+                    self.list_player.stop()
+                if self.player:
+                    self.player.stop()
+                self.gf3_session = session
+                self.current_stream_name = self.current_stream_title = session.title
+                self.gf3_notice = ""
+                save_state(self)
+            await self._resolve_gf3(session)
+            return True
         if item.get("online_episode"):
             return await self.play_online_episode(item["online_episode"], user=str(item.get("added_by") or "Auto"), trigger="auto:queue")
         kind = str(item.get("media_kind") or MEDIA_KIND_SHOW)
@@ -5054,6 +5188,7 @@ class TVPlayer:
 
     async def prepare_for_immediate_stream_replacement(self) -> None:
         """Stop the active stream cleanly without pulling from the queue or resuming a show."""
+        self.gf3_session = None
         self._cancel_rumble_request()
         if self.current_media_kind != MEDIA_KIND_STREAM:
             return
@@ -5094,6 +5229,9 @@ class TVPlayer:
             return False
         if not play_queue:
             return False
+        if self.gf3_session:
+            await self.finish_gf3(self.gf3_session, save=True)
+            return True
 
         was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
 
@@ -5144,6 +5282,7 @@ class TVPlayer:
 
     def _cleanup_current_stream_before_stop(self) -> None:
         """Clean stream-only resources before either resuming local media or going idle."""
+        self.gf3_session = None
         self._cancel_rumble_request()
         was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
 
@@ -5284,6 +5423,8 @@ class TVPlayer:
                 await _update_panel_safe()
                 return
 
+            if self.gf3_session and self.gf3_session.playback != token:
+                return
             stremio_state = self.submitted_stremio_state()
             if stremio_state is not None:
                 if self._stremio_completion_token == token or stremio_state == vlc.State.Paused:
@@ -5293,6 +5434,17 @@ class TVPlayer:
                 if token != self._playback_token or generation != self._backward_seek_generation:
                     return
                 self._stremio_completion_token = token
+                session = self.gf3_session
+                if session is not None:
+                    if session.playback == token and session.ready:
+                        ep = session.episode
+                        session.ready = False
+                        session.playback = None
+                        await self._resolve_gf3(session, f'{ep["season"]}:{ep["episode"]}')
+                    elif session.playback == token:
+                        self.gf3_notice = f"{session.title}: ended before resume could be verified. Saved bookmark retained."
+                        await self.finish_gf3(session)
+                    return
                 log.info(
                     "[Submitted Stremio] Completion signal=%s state=%s position_ms=%d duration_ms=%d",
                     signal, stremio_state, self.get_time_ms(), self.get_length_ms(),
@@ -5394,6 +5546,11 @@ class TVPlayer:
             log.debug("[VLC Event] Ignoring duplicate playback error for token %d", playback_token)
             return
         self._last_error_handled_token = playback_token
+        if self.gf3_session:
+            if self.gf3_session.playback == playback_token:
+                self.gf3_notice = f"{self.gf3_session.title}: VLC playback failed."
+                await self.finish_gf3(self.gf3_session)
+            return
 
         ep_name = self.get_current_ep_name() or "unknown file"
         try:
@@ -5598,6 +5755,7 @@ class TVPlayer:
         save_state(self)
 
     def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> bool:
+        self.gf3_session = None
         self._cancel_audio_selection()
         self.current_online_episode = None
         self.resume_online_episode = None
@@ -6103,6 +6261,12 @@ class TVPlayer:
 
         log.warning("[Stream] Startup watchdog: stream did not start within %.1fs: %s", STREAM_STARTUP_WATCHDOG_SECONDS, original_url)
 
+        if self.gf3_session is not None:
+            self._stream_start_watchdog_task = None
+            self.gf3_notice = f"{self.gf3_session.title}: VLC timed out starting the episode."
+            await self.finish_gf3(self.gf3_session)
+            return
+
         if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
             # This coroutine is the watchdog currently stored in the slot. Clear
             # the slot before play_stream() starts the replacement attempt so it
@@ -6146,6 +6310,7 @@ class TVPlayer:
         online_episode: Optional[Dict[str, str]] = None,
     ) -> None:
         self._cancel_audio_selection()
+        self.gf3_session = None
         self._switch_online_context(online_episode)
         self._playback_token += 1
         self._cancel_stream_start_watchdog()

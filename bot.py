@@ -300,6 +300,7 @@ def _build_panel_state_signature() -> tuple:
         tuple(core.tv.youtube_feature_status()),
         _panel_progress_bucket(),
         core.tv.last_error,
+        core.tv.gf3_notice,
         core.tv.rumble_loading,
         _queue_state_signature(),
     )
@@ -486,6 +487,12 @@ async def _restore_stream_state(state: dict) -> None:
     core.tv.resume_episode_index = state.get("resume_episode_index", 0)
     core.tv.resume_position_ms = state.get("resume_position_ms", 0)
     core.tv.resume_shuffle_mode = state.get("resume_shuffle_mode", core.SHUFFLE_OFF)
+    if state.get("gf3_show"):
+        if core.GF3_ENABLED:
+            await core.tv._play_queue_item(state["gf3_show"])
+        else:
+            await core.tv.stop_everything(clear_queue_items=False)
+        return
     context = state.get("online_episode")
     if context:
         if state.get("online_continuation_paused"):
@@ -685,9 +692,9 @@ async def _debounced_panel_repost(channel) -> None:
         core.log.error("Could not repost panel after chat message: %s", e, exc_info=True)
 
 
-async def _handle_browser_request(message: discord.Message, request_id: str, url: str | None, *, gf2: bool = False) -> None:
+async def _handle_browser_request(message: discord.Message, request_id: str, url: str | None, *, gf2: bool = False, gf3: bool = False) -> None:
     age = (discord.utils.utcnow() - message.created_at).total_seconds()
-    accepted = browser_requests.accept(message.webhook_id, request_id, age, gf2=gf2)
+    accepted = browser_requests.accept(message.webhook_id, request_id, age, gf2=gf2 or gf3)
     try:
         await _with_discord_retries("delete GF request", message.delete)
     except discord.NotFound:
@@ -697,6 +704,15 @@ async def _handle_browser_request(message: discord.Message, request_id: str, url
         return
 
     if not accepted or not _ready_called or _shutdown_started:
+        return
+
+    if gf3:
+        show = core.gf3_show.submission(message.content)
+        if show is None:
+            core.tv.last_error = "GF3 requires a show token and title."
+        else:
+            await ui.submit_gf3_show(*show)
+        await update_panel()
         return
 
     if url is None:
@@ -733,6 +749,11 @@ async def on_message(message: discord.Message) -> None:
             return
 
         if intents.message_content:
+            if core.GF3_ENABLED:
+                request_id = browser_requests.match_gf3_id(message.webhook_id, message.author.name)
+                if request_id is not None:
+                    await _handle_browser_request(message, request_id, None, gf3=True)
+                    return
             request_id = browser_requests.match_gf2_id(message.webhook_id, message.author.name)
             if request_id is not None:
                 await _handle_browser_request(message, request_id, gf2_http_url(message.content), gf2=True)

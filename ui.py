@@ -1150,6 +1150,13 @@ def _run_fullscreen_fix() -> tuple[bool, str]:
 
 
 def build_embed() -> discord.Embed:
+    embed = _build_playback_embed()
+    if core.tv.gf3_notice:
+        embed.add_field(name="Goonflix show", value=core.tv.gf3_notice[:400], inline=False)
+    return embed
+
+
+def _build_playback_embed() -> discord.Embed:
     if not core.tv.current_show:
         e = discord.Embed(
             title=f"{core.PANEL_EMBED_TITLE_PREFIX}  TV Remote",
@@ -1550,6 +1557,18 @@ async def _start_submitted_stream(
         await update_panel()
 
     return played_name, played_source_type
+
+
+async def submit_gf3_show(token: str, title: str) -> None:
+    play_now, reserved = await _reserve_stream_start()
+    try:
+        core.add_stream_to_queue(title, "", "GF share", "Goonflix show", core.STREAM_SOURCE_DIRECT,
+                                 extra_fields={"gf3_token": token}, auto_prefetch=False)
+        if play_now:
+            await core.tv._play_next_queue_item()
+    finally:
+        if reserved:
+            await _release_stream_start_reservation()
 
 
 async def submit_browser_video(url: str, added_by: str, *, source_type: str = core.STREAM_SOURCE_YOUTUBE) -> str:
@@ -2021,6 +2040,9 @@ class QueueView(View):
             return
 
         item = core.play_queue[0]
+        if item.get("gf3_token"):
+            core.play_queue.pop(0)
+            core.save_queue()
 
         try:
             played = await core.tv._play_queue_item(item)
@@ -2792,12 +2814,15 @@ class MainControlView(View):
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
             global STREAM_SKIP_IN_PROGRESS, STREAM_START_IN_PROGRESS
 
+            stopping_show = core.tv.gf3_session
             await inter.response.defer()
             STREAM_SKIP_IN_PROGRESS = False
             STREAM_START_IN_PROGRESS = False
 
             source_type = str(getattr(core.tv, "current_stream_source_type", "") or "").strip().lower()
-            if source_type in {getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"), getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube")}:
+            if stopping_show is not None:
+                await core.tv.finish_gf3(stopping_show, save=True)
+            elif source_type in {getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"), getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube")}:
                 await core.tv.stop_stream_and_resume_local(clear_queue_items=True)
             else:
                 await core.tv.stop_everything(clear_queue_items=True)

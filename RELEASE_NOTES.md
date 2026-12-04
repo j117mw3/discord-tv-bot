@@ -1,8 +1,12 @@
-# 9.0.16 - YouTube comment frequency
+# 9.1.0 - Goonflix GF3 whole-show playback
+
+### Added
+
+- Adds whole-show playback with server-side episode bookmarks and timestamp resume.
 
 ### Changed
 
-- Adds control over the frequency of YouTube comments shown during playback.
+- Keeps GF3 disabled until the receiving server accepts the GF3 request contract.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.

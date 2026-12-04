@@ -91,6 +91,11 @@ class BrowserRequests:
         match = _GF2_REQUEST.fullmatch(username)
         return match.group(1) if match else None
 
+    def match_gf3_id(self, webhook_id: int | None, username: str) -> str | None:
+        if webhook_id in self.webhook_ids and re.fullmatch(r"GF3_[0-9a-f]{32}", username):
+            return username[4:]
+        return None
+
     def accept(self, webhook_id: int, request_id: str, age: float, *, gf2: bool = False) -> bool:
         if not -10 <= age <= _MAX_AGE:
             return False
