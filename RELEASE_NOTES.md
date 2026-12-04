@@ -1,26 +1,24 @@
-# Discord TV Bot 8.0.0
+# Discord TV Bot 8.1.0
 
-## Windows and Linux runtime support
+## Multiple libraries and network storage
 
-Version 8 introduces a platform abstraction so the bot can run on Linux as well as Windows. It keeps the Windows Edge workflow and adds Firefox-based Spotify playback, Linux audio-device discovery, and Linux VLC focus handling.
+This release replaces the single show root with a configurable library list suitable for local disks, SMB/NAS mounts, and remote-backed media.
 
 ### Highlights
 
-- Run on Linux with `run_bot.sh`, Firefox, PipeWire/PulseAudio monitor inputs, and VLC.
-- Use a dedicated Firefox profile for Spotify login and controlled cleanup.
-- Detect platform-specific default show paths and browser labels.
-- Bring VLC forward with Windows APIs or Linux `wmctrl`/`xdotool` fallbacks.
-- Improve cross-platform karaoke window, audio-device, and process handling.
-- Include a Linux setup guide and a real pip `requirements.txt`.
+- Copy `libraries.example.json` to `libraries.json`, then configure multiple named libraries or use environment variables.
+- Enable or disable individual libraries without changing code.
+- Mark network libraries with `require_mount` so an unavailable mount is not treated as an empty library.
+- Map scanned media to a `playback_url_base` when files should play through HTTP instead of the mounted path.
+- Refresh library availability in the background and keep show identity stable across roots.
+- Improve UI labels and counts for multi-library browsing.
 
-### Breaking/upgrade notes
+### Upgrade notes
 
-- This is a major release because launcher, browser, audio, and window-management behavior now depends on the host OS.
-- Windows defaults to `C:\\Shows`; Linux defaults to `~/Videos`. Override with `TV_SHOWS_PATH`.
-- Linux Spotify users must sign in once through the dedicated Firefox profile.
-- No Discord token or YouTube cookie file is bundled. Set `TV_BOT_TOKEN` and `TV_CHANNEL_ID` yourself and keep any `yt/cookies.txt` private.
+- Existing `TV_SHOWS_PATH` configurations continue to work as a fallback.
+- Review `libraries.json` before launch and remove example paths that do not belong to your system.
+- State files are compatible with 8.0.0, but shows moved between roots may be rediscovered under their configured library.
 
 ### Install and run
 
-- Windows: install Python 3.11 and VLC, run `python -m pip install -r requirements.txt`, set `TV_BOT_TOKEN` and `TV_CHANNEL_ID`, then run `run_bot.bat`.
-- Linux: follow `LINUX_SETUP.txt`, export `TV_BOT_TOKEN` and `TV_CHANNEL_ID`, then run `chmod +x run_bot.sh && ./run_bot.sh`.
+Install with `python -m pip install -r requirements.txt`, copy and configure `libraries.example.json`, set `TV_BOT_TOKEN` and `TV_CHANNEL_ID`, then run the Windows or Linux launcher.

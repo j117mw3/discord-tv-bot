@@ -10,7 +10,7 @@ import time
 import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeAlias
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import discord
 import vlc
@@ -51,7 +51,28 @@ logging.basicConfig(
 )
 log = logging.getLogger("tv_bot")
 
-TV_SHOWS_PATH = platform_runtime.get_default_shows_path()
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on", "enabled"}:
+        return True
+    if text in {"0", "false", "no", "off", "disabled"}:
+        return False
+    return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except Exception:
+        return default
+
+
+TV_LIBRARY_ROOTS = platform_runtime.get_tv_library_roots()
+TV_SHOWS_PATH = TV_LIBRARY_ROOTS[0]["path"] if TV_LIBRARY_ROOTS else platform_runtime.get_default_shows_path()
 SPOTIFY_BROWSER_LABEL = platform_runtime.SPOTIFY_BROWSER_LABEL
 BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
 GUILD_ID = int(os.getenv("TV_GUILD_ID", "0") or "0")
@@ -66,6 +87,8 @@ SUGGESTIONS_FILE = "suggestions.json"
 HISTORY_FILE = "watch_history.json"
 QUEUE_FILE = "tv_queue.json"
 WATCHDOG_INTERVAL = 5
+LIBRARY_AUTO_REFRESH_ENABLED = _env_flag("TV_LIBRARY_AUTO_REFRESH", True)
+LIBRARY_AUTO_REFRESH_SECONDS = max(10.0, _env_float("TV_LIBRARY_AUTO_REFRESH_SECONDS", 300.0))
 FULLSCREEN_DELAY = 2.5
 PANEL_REFRESH_DELAY = 0.5
 PROGRESS_BAR_SIZE = 18
@@ -73,6 +96,12 @@ SEEK_SECONDS = 15
 POSITION_MIN_RESTORE_MS = 5_000
 POSITION_END_MARGIN_MS = 10_000
 POSITION_SAVE_INTERVAL = 10.0
+# Keep the bot's intended VLC volume as the source of truth.
+# Some libVLC/PulseAudio setups can briefly report or apply a lower volume during
+# media changes; the guard below re-applies the intended value instead of saving
+# the transient dip as the new volume.
+VLC_DEFAULT_VOLUME = 70
+VOLUME_REAPPLY_INTERVAL = 2.0
 PANEL_PROGRESS_UPDATE_INTERVAL = 5.0
 HISTORY_MAX_DISK = 200
 HISTORY_DISPLAY = 10
@@ -122,11 +151,27 @@ ARTWORK_NAMES = [
     "show.jpg", "show.png",
 ]
 IGNORED_EXTENSIONS = {
+    # subtitles / metadata / artwork
     ".srt", ".sub", ".ass", ".ssa", ".vtt", ".idx", ".sup",
     ".pgs", ".usf", ".smi", ".mpl", ".dks",
     ".nfo", ".xml", ".txt", ".jpg", ".jpeg", ".png", ".gif",
-    ".tbn", ".webp", ".bmp", ".ico",
-    ".db", ".ini", ".sfv", ".md5", ".nzb", ".tmp",
+    ".tbn", ".webp", ".bmp", ".ico", ".svg",
+    # OS/app junk and downloader leftovers
+    ".db", ".ini", ".sfv", ".md5", ".nzb", ".tmp", ".dat",
+    ".part", ".!ut", ".torrent", ".url", ".lnk", ".webloc",
+    # archives/doc files that should never become episodes
+    ".zip", ".rar", ".7z", ".pdf", ".html", ".htm", ".json",
+}
+IGNORED_FILE_PREFIXES = ("._", "~$", ".~")
+IGNORED_DIRECTORY_NAMES = {
+    "__macosx", ".appledouble", ".ds_store", "@eadir", "@recycle",
+    "#recycle", "$recycle.bin", "recycle", "recycler", "recycle.bin",
+    "system volume information", ".trash", ".trashes", ".spotlight-v100",
+    ".temporaryitems", "lost+found",
+}
+GENERIC_CONTAINER_FOLDER_NAMES = {
+    "new folder", "shows", "show", "tv", "tv shows", "tv series",
+    "series", "videos", "video", "media", "anime", "cartoons",
 }
 TRIGGER_LABELS: Dict[str, str] = {
     "selected": "picked",
@@ -148,12 +193,21 @@ def _natural_key(name: str) -> List[object]:
     ]
 
 
+def get_show_folders(show_name: str) -> List[Path]:
+    folders = show_folders_cache.get(show_name, [])
+    if folders:
+        return list(folders)
+
+    fallback = Path(TV_SHOWS_PATH) / show_name
+    return [fallback] if fallback.exists() else []
+
+
 def find_show_art(show_name: str) -> Optional[Path]:
-    folder = Path(TV_SHOWS_PATH) / show_name
-    for name in ARTWORK_NAMES:
-        candidate = folder / name
-        if candidate.exists():
-            return candidate
+    for folder in get_show_folders(show_name):
+        for name in ARTWORK_NAMES:
+            candidate = folder / name
+            if candidate.exists():
+                return candidate
     return None
 
 
@@ -593,52 +647,379 @@ def build_queue_embed() -> discord.Embed:
     ).set_footer(text="Queue auto-loads when the current show or stream ends")
 
 
+def _episode_relative_sort_key(episode_path: Path, show_folders: List[Path]) -> List[object]:
+    """Sort merged episodes by their in-show path, not by library root path.
+
+    When the same show is split across a local folder and a mounted/network
+    folder, absolute paths would sort in root blocks. Using the path relative to
+    the matching show folder keeps episodes integrated alphabetically/naturally.
+    """
+    for show_folder in show_folders:
+        try:
+            relative = episode_path.relative_to(show_folder)
+            return _natural_key(str(relative))
+        except ValueError:
+            continue
+        except Exception:
+            break
+
+    return _natural_key(episode_path.name)
+
+
+def _sort_show_library_maps(
+    shows: Dict[str, List[Path]],
+    folders_by_show: Dict[str, List[Path]],
+    libraries_by_show: Dict[str, List[str]],
+) -> Tuple[Dict[str, List[Path]], Dict[str, List[Path]], Dict[str, List[str]]]:
+    """Return show maps in one natural alphabetical order across all roots."""
+    ordered_names = sorted(shows.keys(), key=_natural_key)
+
+    sorted_shows: Dict[str, List[Path]] = {}
+    sorted_folders: Dict[str, List[Path]] = {}
+    sorted_libraries: Dict[str, List[str]] = {}
+
+    for show_name in ordered_names:
+        folders = list(folders_by_show.get(show_name, []))
+        episodes = list(shows.get(show_name, []))
+        episodes.sort(key=lambda ep: _episode_relative_sort_key(ep, folders))
+
+        sorted_shows[show_name] = episodes
+        sorted_folders[show_name] = folders
+        sorted_libraries[show_name] = list(libraries_by_show.get(show_name, []))
+
+    return sorted_shows, sorted_folders, sorted_libraries
+
+
+def _clean_folder_name_for_matching(name: str) -> str:
+    text = str(name or "").strip().lower()
+    text = re.sub(r"[_\-.]+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def _clean_show_display_name(raw_name: str) -> str:
+    """Return a friendly show title from messy release/NAS folder names.
+
+    The display cleanup is intentionally conservative with standalone year
+    remakes such as "Avatar the Last Airbender (2024)". It removes the release
+    clutter that normally follows a title — season folders, COMPLETE tags,
+    bitrate/quality tags, codec tags, and release groups — while keeping the
+    actual series title readable in Discord.
+    """
+    original = str(raw_name or "").strip()
+    if not original:
+        return "Unknown Show"
+
+    text = original.replace("_", " ").replace(".", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+
+    release_hint = bool(re.search(
+        r"\b(season|s\s*\d{1,3}\b|complete|web[- ]?rip|webrip|web[- ]?dl|bluray|brrip|dvdrip|hdtv|nf|x26[45]|h\s*26[45]|hevc|aac|galaxytv|tgx|maxillion)\b",
+        text,
+        flags=re.I,
+    ))
+
+    # Remove bracketed release groups/quality notes, but keep a plain year when
+    # it is likely part of the actual title/remake name.
+    def _strip_bracket(match: re.Match[str]) -> str:
+        inner = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if re.fullmatch(r"(?:19|20)\d{2}", inner) and not release_hint:
+            return match.group(0)
+        if re.fullmatch(r"(?:19|20)\d{2}", inner) and release_hint:
+            return " "
+        if re.search(r"\b(\d{3,4}p|complete|web[- ]?rip|webrip|web[- ]?dl|bluray|brrip|dvdrip|hdtv|x26[45]|h\s*26[45]|hevc|aac|nf|tgx|galaxytv|maxillion)\b", inner, flags=re.I):
+            return " "
+        # Torrent release groups are usually square/braced tags. Remove those;
+        # keep parentheses unless they clearly looked like release clutter above.
+        if match.group(2) is not None or match.group(3) is not None:
+            return " "
+        return match.group(0)
+
+    text = re.sub(r"\(([^)]*)\)|\[([^\]]*)\]|\{([^}]*)\}", _strip_bracket, text)
+    text = re.sub(r"\s+", " ", text).strip(" -–—_")
+
+    # Title followed by Season/S01/S02/etc. These are usually release folders
+    # that should merge into the base show.
+    text = re.sub(r"\s*[-–—]?\s*Season\s+\d{1,3}\b.*$", "", text, flags=re.I).strip()
+    text = re.sub(r"\s*[-–—]?\s*S\s*\d{1,3}\b.*$", "", text, flags=re.I).strip()
+
+    # Drop common trailing quality/codec/source/release tags.
+    cleanup_patterns = [
+        r"\b(?:2160p|1440p|1080p|720p|480p|360p)\b.*$",
+        # Some NAS folders use bare quality numbers, e.g.
+        # "It's Always Sunny in Philadelphia 480" instead of "480p".
+        r"\b(?:2160|1440|1080|720|480|360)\b.*$",
+        r"\b(?:complete|web[- ]?rip|webrip|web[- ]?dl|bluray|brrip|dvdrip|hdtv|hdrip)\b.*$",
+        r"\b(?:x26[45]|h\s*26[45]|hevc|aac|nf|amzn|proper|repack)\b.*$",
+    ]
+    for pattern in cleanup_patterns:
+        text = re.sub(r"\s*[-–—]?\s*" + pattern, "", text, flags=re.I).strip()
+
+    text = re.sub(r"\s+", " ", text).strip(" -–—_")
+    return text or original or "Unknown Show"
+
+
+SHOW_CANONICAL_ALIASES: Dict[str, str] = {
+    # Known title aliases that are real duplicates in messy TV/NAS libraries.
+    # Keep this exact and conservative so remakes/spinoffs stay separate unless
+    # they are explicitly listed here.
+    "spongebob": "spongebob squarepants",
+    "sponge bob": "spongebob squarepants",
+    "teen titans 2002": "teen titans",
+    "love death robots": "love death and robots",
+}
+
+SHOW_PREFERRED_DISPLAY_NAMES: Dict[str, str] = {
+    "its always sunny in philadelphia": "It's Always Sunny in Philadelphia",
+    "love death and robots": "Love Death And Robots",
+    "spongebob squarepants": "SpongeBob SquarePants",
+    "teen titans": "Teen Titans",
+}
+
+
+def _raw_show_canonical_key(show_name: str) -> str:
+    display = _clean_show_display_name(show_name).lower()
+    display = display.replace("&", " and ")
+    display = display.replace("+", " and ")
+    display = re.sub(r"[’']", "", display)
+    display = re.sub(r"[^a-z0-9]+", " ", display)
+    display = re.sub(r"\s+", " ", display).strip()
+    return display
+
+
+def _show_canonical_key(show_name: str) -> str:
+    """Canonical key used only for merging messy duplicate show folders."""
+    key = _raw_show_canonical_key(show_name)
+    return SHOW_CANONICAL_ALIASES.get(key, key)
+
+
+def _preferred_show_display_name(cleaned_show_name: str, canonical_key: str) -> str:
+    """Return the display name to use after alias merging."""
+    preferred = SHOW_PREFERRED_DISPLAY_NAMES.get(canonical_key)
+    if preferred:
+        return preferred
+    return cleaned_show_name
+
+
+def _is_ignored_filesystem_entry(path: Path) -> bool:
+    name = str(getattr(path, "name", "") or "")
+    lowered = name.lower()
+    if not name:
+        return True
+    if name in {".", ".."}:
+        return True
+    if any(name.startswith(prefix) for prefix in IGNORED_FILE_PREFIXES):
+        return True
+    if lowered in {".ds_store", "thumbs.db", "desktop.ini"}:
+        return True
+    return False
+
+
+def _is_ignored_directory(path: Path) -> bool:
+    if _is_ignored_filesystem_entry(path):
+        return True
+    return str(path.name or "").strip().lower() in IGNORED_DIRECTORY_NAMES
+
+
+def _is_generic_container_folder(path: Path) -> bool:
+    """Return True for folder names that usually wrap real show folders.
+
+    A NAS export often has an extra "New folder"/"Shows"/"TV" level. Treating
+    that wrapper as the show name makes the bot scan a huge subtree and creates
+    fake shows such as "New folder". These folders are flattened only when they
+    do not contain video files directly.
+    """
+    cleaned = _clean_folder_name_for_matching(path.name)
+    if cleaned in GENERIC_CONTAINER_FOLDER_NAMES:
+        return True
+    return bool(re.fullmatch(r"new folder(?: \d+| \(\d+\))?", cleaned))
+
+
+def _folder_has_direct_video_files(folder: Path) -> bool:
+    try:
+        for item in folder.iterdir():
+            try:
+                if item.is_file() and item.suffix.lower() in VIDEO_EXTENSIONS:
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def _iter_show_candidate_folders(base: Path) -> List[Path]:
+    """Return top-level folders that should be treated as shows.
+
+    This keeps normal show folders like "Breaking Bad/Season 01/..." intact, but
+    flattens obvious wrapper folders like "New folder" so the real children are
+    scanned as individual shows.
+    """
+    candidates: List[Path] = []
+    stack: List[Path] = []
+
+    try:
+        children = sorted(base.iterdir(), key=lambda p: _natural_key(p.name))
+    except OSError:
+        raise
+
+    for child in children:
+        try:
+            if child.is_dir() and not _is_ignored_directory(child):
+                stack.append(child)
+        except OSError:
+            log.warning("Skipping inaccessible folder while scanning library '%s': %s", base, child)
+
+    while stack:
+        folder = stack.pop(0)
+        if _is_generic_container_folder(folder) and not _folder_has_direct_video_files(folder):
+            try:
+                nested = sorted(folder.iterdir(), key=lambda p: _natural_key(p.name))
+            except OSError as e:
+                log.warning("Skipping inaccessible container folder '%s': %s", folder, e)
+                continue
+
+            expanded = 0
+            for child in nested:
+                try:
+                    if child.is_dir() and not _is_ignored_directory(child):
+                        stack.append(child)
+                        expanded += 1
+                except OSError:
+                    log.warning("Skipping inaccessible folder while expanding '%s': %s", folder, child)
+            if expanded:
+                log.info("Flattening generic library container '%s' into %d show folder(s)", folder.name, expanded)
+            continue
+
+        candidates.append(folder)
+
+    return sorted(candidates, key=lambda p: _natural_key(str(p.relative_to(base))) if _is_relative_to(p, base) else _natural_key(p.name))
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except Exception:
+        return False
+
+
+def _episode_dedupe_key(episode_path: Path, show_folder: Path) -> str:
+    """Return a stable key used to avoid duplicate episodes across libraries.
+
+    Exact matching is not enough when two libraries store the same episode with
+    slightly different names. Prefer a strict SxxEyy/SxxEyyEzz marker when one is
+    present; otherwise fall back to the normalized in-show relative path.
+    """
+    try:
+        relative_text = str(episode_path.relative_to(show_folder))
+    except Exception:
+        relative_text = episode_path.name
+
+    value = relative_text.lower()
+    multi_match = re.search(r"\bs\s*0*(\d{1,3})\s*e\s*0*(\d{1,4})(?:\s*e\s*0*(\d{1,4}))?\b", value, flags=re.I)
+    if multi_match:
+        season = int(multi_match.group(1))
+        episode = int(multi_match.group(2))
+        extra = multi_match.group(3)
+        if extra:
+            return f"s{season:03d}e{episode:04d}e{int(extra):04d}"
+        return f"s{season:03d}e{episode:04d}"
+
+    value = re.sub(r"[\\/]+", "/", value)
+    value = re.sub(r"[_\-.]+", " ", value)
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
 def collect_episodes(show_folder: Path) -> List[Path]:
+    """Collect playable episode files from one show folder.
+
+    The scanner intentionally ignores subtitles, artwork, AppleDouble files,
+    uTorrent leftovers, and other NAS clutter. It also avoids pathlib.rglob()
+    because rglob/stat chains can block badly on SMB shares when a directory is
+    slow or inaccessible.
+    """
     result: List[Path] = []
-    warned_exts: set = set()
+    warned_exts: set[str] = set()
 
     def _check(f: Path) -> None:
+        if _is_ignored_filesystem_entry(f):
+            return
         ext = f.suffix.lower()
-        if ext not in VIDEO_EXTENSIONS and ext not in IGNORED_EXTENSIONS:
-            if ext not in warned_exts:
-                warned_exts.add(ext)
-                log.warning(
-                    "Skipping unexpected file type '%s' in '%s' (e.g. '%s')",
-                    ext,
-                    show_folder.name,
-                    f.name,
-                )
+        if not ext or ext in IGNORED_EXTENSIONS:
+            return
+        if ext not in VIDEO_EXTENSIONS and ext not in warned_exts:
+            warned_exts.add(ext)
+            log.debug(
+                "Skipping unexpected file type '%s' in '%s' (e.g. '%s')",
+                ext,
+                show_folder.name,
+                f.name,
+            )
 
-    root_videos = []
-    for item in show_folder.iterdir():
-        if item.is_file():
-            if item.suffix.lower() in VIDEO_EXTENSIONS:
-                root_videos.append(item)
+    root_videos: List[Path] = []
+    sub_videos: List[Path] = []
+
+    try:
+        top_items = list(show_folder.iterdir())
+    except OSError as e:
+        log.warning("Could not open show folder '%s': %s", show_folder, e)
+        return []
+
+    for item in top_items:
+        try:
+            if _is_ignored_filesystem_entry(item):
+                continue
+            if item.is_file():
+                if item.suffix.lower() in VIDEO_EXTENSIONS:
+                    root_videos.append(item)
+                else:
+                    _check(item)
+        except OSError as e:
+            log.debug("Skipping inaccessible file '%s': %s", item, e)
+
+    for root, dirnames, filenames in os.walk(show_folder, topdown=True, followlinks=False):
+        root_path = Path(root)
+        if root_path == show_folder:
+            # Root files were handled above so they stay ahead of season folders.
+            pass
+
+        kept_dirs: List[str] = []
+        for dirname in sorted(dirnames, key=_natural_key):
+            dpath = root_path / dirname
+            if _is_ignored_directory(dpath):
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        if root_path == show_folder:
+            continue
+
+        for filename in sorted(filenames, key=_natural_key):
+            item = root_path / filename
+            if _is_ignored_filesystem_entry(item):
+                continue
+            ext = item.suffix.lower()
+            if ext in VIDEO_EXTENSIONS:
+                sub_videos.append(item)
             else:
                 _check(item)
 
-    result.extend(sorted(root_videos, key=lambda p: _natural_key(p.name)))
-
-    subfolders = sorted(
-        (d for d in show_folder.iterdir() if d.is_dir()),
-        key=lambda d: _natural_key(d.name),
-    )
-
-    for sub in subfolders:
-        sub_videos = []
-        for item in sub.rglob("*"):
-            if item.is_file():
-                if item.suffix.lower() in VIDEO_EXTENSIONS:
-                    sub_videos.append(item)
-                else:
-                    _check(item)
-        sub_videos.sort(key=lambda p: _natural_key(str(p.relative_to(sub))))
-        result.extend(sub_videos)
-
+    root_videos.sort(key=lambda p: _natural_key(p.name))
+    sub_videos.sort(key=lambda p: _natural_key(str(p.relative_to(show_folder))) if _is_relative_to(p, show_folder) else _natural_key(p.name))
+    result.extend(root_videos)
+    result.extend(sub_videos)
     return result
 
 
 shows_cache: Dict[str, List[Path]] = {}
+show_folders_cache: Dict[str, List[Path]] = {}
+show_library_cache: Dict[str, List[str]] = {}
+active_library_roots_cache: List[Dict[str, Any]] = []
+missing_library_roots_cache: List[Dict[str, Any]] = []
+_library_availability_signature: Tuple[Tuple[str, str, str, str], ...] = ()
+_library_last_auto_refresh_at = 0.0
 streams_cache: Dict[str, List[Dict[str, Any]]] = {}
 
 
@@ -1711,29 +2092,390 @@ def get_stream_by_name(category: str, stream_name: str) -> Optional[Dict[str, An
     return None
 
 
-def load_shows_cache() -> None:
-    global shows_cache
-    base = Path(TV_SHOWS_PATH)
+def _library_root_name(library: Dict[str, str], index: int = 1) -> str:
+    name = str(library.get("name") or "").strip()
+    if name:
+        return name
+    path = str(library.get("path") or "").strip()
+    try:
+        return Path(path).name or f"Library {index}"
+    except Exception:
+        return f"Library {index}"
 
-    if not base.exists():
-        log.error("TV Shows path not found: %s", TV_SHOWS_PATH)
-        shows_cache = {}
-        return
+
+def _path_is_relative_to(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except Exception:
+        return False
+
+
+def _library_requires_mount(library: Dict[str, Any]) -> bool:
+    checker = getattr(platform_runtime, "library_requires_mount", None)
+    if callable(checker):
+        try:
+            return bool(checker(library))
+        except Exception:
+            return False
+    return bool(library.get("require_mount") or library.get("network") or library.get("network_drive"))
+
+
+
+
+def _library_playback_url_base(library: Dict[str, Any]) -> str:
+    getter = getattr(platform_runtime, "library_playback_url_base", None)
+    if callable(getter):
+        try:
+            return str(getter(library) or "").strip()
+        except Exception:
+            return ""
+    return str(library.get("playback_url_base") or "").strip() if isinstance(library, dict) else ""
+
+
+def _url_join_path(base_url: str, relative_path: Path) -> str:
+    base = str(base_url or "").strip()
+    if not base:
+        return ""
+    if not base.endswith("/"):
+        base += "/"
+
+    # Quote each path component so spaces, #, ?, &, etc. do not break the URL.
+    # Keep only normal URL-safe path characters unescaped.
+    parts = []
+    for part in relative_path.parts:
+        if part in {"", "."}:
+            continue
+        parts.append(quote(str(part), safe="-._~!$&'()*+,;=:@"))
+
+    return base + "/".join(parts)
+
+
+def get_episode_playback_mrl(episode_path: Path) -> str:
+    """Return the VLC media location for an episode.
+
+    Normal local/network libraries return the filesystem path. Libraries with
+    playback_url_base return a public/CDN URL built from the episode path
+    relative to that library root. This keeps cloud-mounted files in normal show
+    mode while letting playback use a domain/cache URL.
+    """
+    try:
+        episode = Path(episode_path).expanduser()
+    except Exception:
+        return str(episode_path)
+
+    matches: List[Tuple[int, str, Path, str]] = []
+    for library in TV_LIBRARY_ROOTS:
+        if not isinstance(library, dict):
+            continue
+
+        playback_url_base = _library_playback_url_base(library)
+        if not playback_url_base:
+            continue
+
+        raw_path = str(library.get("path") or "").strip()
+        if not raw_path:
+            continue
+
+        try:
+            base = Path(raw_path).expanduser()
+            relative = episode.relative_to(base)
+        except Exception:
+            continue
+
+        matches.append((len(str(base)), playback_url_base, relative, str(base)))
+
+    if not matches:
+        return str(episode_path)
+
+    # If libraries are nested, use the most specific matching root.
+    matches.sort(key=lambda item: item[0], reverse=True)
+    _length, playback_url_base, relative, base_text = matches[0]
+    url = _url_join_path(playback_url_base, relative)
+    if url:
+        log.debug("Using URL playback for %s via %s", episode_path, base_text)
+        return url
+
+    return str(episode_path)
+
+def _library_probe_status(library: Dict[str, Any]) -> Tuple[Path, str]:
+    """Return (expanded_path, status) for a configured TV library root.
+
+    status is intentionally small/stable so it can be compared over time.
+    Network shares marked require_mount=True are considered unavailable when
+    their Linux mount point is no longer mounted.
+    """
+    raw_path = str(library.get("path") or "").strip() if isinstance(library, dict) else ""
+    base = Path(raw_path).expanduser() if raw_path else Path("")
+
+    if not raw_path:
+        return base, "missing_path"
+
+    try:
+        exists = base.exists()
+    except OSError as e:
+        return base, f"inaccessible:{getattr(e, 'errno', 'oserror')}"
+    except Exception:
+        return base, "inaccessible"
+
+    if not exists:
+        return base, "missing"
+
+    try:
+        if not base.is_dir():
+            return base, "not_folder"
+    except OSError as e:
+        return base, f"inaccessible:{getattr(e, 'errno', 'oserror')}"
+    except Exception:
+        return base, "inaccessible"
+
+    if _library_requires_mount(library):
+        try:
+            if not base.is_mount():
+                return base, "not_mounted"
+        except OSError as e:
+            return base, f"mount_check_failed:{getattr(e, 'errno', 'oserror')}"
+        except Exception:
+            return base, "mount_check_failed"
+
+    # Probe one directory read. This catches stale/offline SMB mounts that still
+    # have a folder at /mnt/whatever but throw Host is down / I/O errors.
+    try:
+        with os.scandir(base) as it:
+            next(it, None)
+    except OSError as e:
+        return base, f"inaccessible:{getattr(e, 'errno', 'oserror')}"
+    except Exception:
+        return base, "inaccessible"
+
+    return base, "available"
+
+
+def get_library_availability_signature(
+    libraries: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Tuple[str, str, str, str], ...]:
+    roots = libraries if isinstance(libraries, list) else platform_runtime.get_tv_library_roots()
+    signature: List[Tuple[str, str, str, str]] = []
+
+    for index, library in enumerate(roots, start=1):
+        if not isinstance(library, dict):
+            continue
+        name = _library_root_name(library, index)
+        base, status = _library_probe_status(library)
+        mount_mode = "mount" if _library_requires_mount(library) else "normal"
+        playback_mode = "url" if _library_playback_url_base(library) else "path"
+        signature.append((name, str(base), f"{mount_mode}:{playback_mode}", status))
+
+    return tuple(signature)
+
+
+def refresh_libraries_if_changed(reason: str = "auto") -> bool:
+    """Rescan shows when configured library roots appear/disappear.
+
+    This lets network drives be removed from the Discord menus automatically
+    when a Windows PC/NAS is turned off, and added back when the mount returns.
+    Manual file changes inside an online library can still use Refresh Library.
+    """
+    global _library_availability_signature, _library_last_auto_refresh_at
+
+    if not LIBRARY_AUTO_REFRESH_ENABLED:
+        return False
+
+    now = time.monotonic()
+    if str(reason or "auto") == "auto":
+        if now - _library_last_auto_refresh_at < LIBRARY_AUTO_REFRESH_SECONDS:
+            return False
+        _library_last_auto_refresh_at = now
+
+    libraries = platform_runtime.get_tv_library_roots()
+    signature = get_library_availability_signature(libraries)
+
+    if not _library_availability_signature:
+        _library_availability_signature = signature
+        return False
+
+    if signature == _library_availability_signature:
+        return False
+
+    log.info("TV library availability changed — refreshing library cache")
+    log.info("Old library signature: %s", _library_availability_signature)
+    log.info("New library signature: %s", signature)
+    load_shows_cache()
+    return True
+
+
+def load_shows_cache() -> None:
+    global shows_cache, show_folders_cache, show_library_cache
+    global active_library_roots_cache, missing_library_roots_cache
+    global TV_LIBRARY_ROOTS, TV_SHOWS_PATH, _library_availability_signature
+
+    TV_LIBRARY_ROOTS = platform_runtime.get_tv_library_roots()
+    if TV_LIBRARY_ROOTS:
+        TV_SHOWS_PATH = str(TV_LIBRARY_ROOTS[0].get("path") or TV_SHOWS_PATH)
 
     result: Dict[str, List[Path]] = {}
-    for folder in sorted(base.iterdir(), key=lambda p: _natural_key(p.name)):
-        if folder.is_dir():
-            episodes = collect_episodes(folder)
-            if episodes:
-                result[folder.name] = episodes
+    folders_by_show: Dict[str, List[Path]] = {}
+    libraries_by_show: Dict[str, List[str]] = {}
+    episode_keys_by_show: Dict[str, set[str]] = {}
+    canonical_show_names: Dict[str, str] = {}
+    active_roots: List[Dict[str, Any]] = []
+    missing_roots: List[Dict[str, Any]] = []
 
-    shows_cache = result
+    for index, library in enumerate(TV_LIBRARY_ROOTS, start=1):
+        if not isinstance(library, dict):
+            continue
+
+        library_name = _library_root_name(library, index)
+        library_path = str(library.get("path") or "").strip()
+        if not library_path:
+            continue
+
+        base, status = _library_probe_status(library)
+        require_mount = _library_requires_mount(library)
+        playback_url_base = _library_playback_url_base(library)
+
+        if status != "available":
+            if status == "not_mounted":
+                log.warning(
+                    "TV library mount is not active: %s (%s). Marking it missing until the network drive is mounted again.",
+                    library_name,
+                    base,
+                )
+            elif status == "missing":
+                log.warning("TV library path not found: %s (%s)", library_name, base)
+            elif status == "not_folder":
+                log.warning("TV library path is not a folder: %s (%s)", library_name, base)
+            else:
+                log.warning("TV library path is not available: %s (%s) [%s]", library_name, base, status)
+
+            missing_item: Dict[str, Any] = {"name": library_name, "path": str(base), "status": status}
+            if require_mount:
+                missing_item["require_mount"] = True
+            if playback_url_base:
+                missing_item["playback_url_base"] = playback_url_base
+            missing_roots.append(missing_item)
+            continue
+
+        try:
+            show_folders = _iter_show_candidate_folders(base)
+        except OSError as e:
+            status = f"inaccessible:{getattr(e, 'errno', 'oserror')}"
+            log.warning("Could not scan TV library '%s' at '%s': %s", library_name, base, e)
+            missing_item = {"name": library_name, "path": str(base), "status": status}
+            if require_mount:
+                missing_item["require_mount"] = True
+            if playback_url_base:
+                missing_item["playback_url_base"] = playback_url_base
+            missing_roots.append(missing_item)
+            continue
+
+        active_item: Dict[str, Any] = {"name": library_name, "path": str(base)}
+        if require_mount:
+            active_item["require_mount"] = True
+        if playback_url_base:
+            active_item["playback_url_base"] = playback_url_base
+        active_roots.append(active_item)
+
+        for folder in show_folders:
+            try:
+                episodes = collect_episodes(folder)
+            except OSError as e:
+                log.warning("Could not scan show folder '%s': %s", folder, e)
+                continue
+
+            if not episodes:
+                continue
+
+            raw_show_name = folder.name
+            cleaned_show_name = _clean_show_display_name(raw_show_name)
+            canonical_key = _show_canonical_key(cleaned_show_name)
+            if not canonical_key:
+                continue
+
+            preferred_show_name = _preferred_show_display_name(cleaned_show_name, canonical_key)
+            show_name = canonical_show_names.setdefault(canonical_key, preferred_show_name)
+            existing_keys = episode_keys_by_show.setdefault(canonical_key, set())
+            deduped_episodes: List[Path] = []
+            skipped_duplicates = 0
+
+            for episode in episodes:
+                key = _episode_dedupe_key(episode, folder)
+                if key in existing_keys:
+                    skipped_duplicates += 1
+                    continue
+                existing_keys.add(key)
+                deduped_episodes.append(episode)
+
+            if skipped_duplicates:
+                log.info(
+                    "Skipped %d duplicate episode(s) for '%s' from library '%s'",
+                    skipped_duplicates,
+                    show_name,
+                    library_name,
+                )
+
+            if not deduped_episodes:
+                continue
+
+            if show_name in result:
+                log.info("Merging show folder '%s' into '%s' from library '%s'", raw_show_name, show_name, library_name)
+            elif raw_show_name != show_name:
+                log.info("Cleaned show folder '%s' to '%s' from library '%s'", raw_show_name, show_name, library_name)
+
+            result.setdefault(show_name, []).extend(deduped_episodes)
+            folders_by_show.setdefault(show_name, []).append(folder)
+            libraries_by_show.setdefault(show_name, [])
+            if library_name not in libraries_by_show[show_name]:
+                libraries_by_show[show_name].append(library_name)
+
+    sorted_result, sorted_folders_by_show, sorted_libraries_by_show = _sort_show_library_maps(
+        result,
+        folders_by_show,
+        libraries_by_show,
+    )
+
+    shows_cache = sorted_result
+    show_folders_cache = sorted_folders_by_show
+    show_library_cache = sorted_libraries_by_show
+    active_library_roots_cache = active_roots
+    missing_library_roots_cache = missing_roots
+    _library_availability_signature = get_library_availability_signature(TV_LIBRARY_ROOTS)
+
     total_eps = sum(len(v) for v in shows_cache.values())
-    log.info("Library loaded — %d shows, %d total episodes", len(shows_cache), total_eps)
+    log.info(
+        "Library loaded — %d shows, %d total episodes from %d active library root(s)",
+        len(shows_cache),
+        total_eps,
+        len(active_library_roots_cache),
+    )
+
+    if active_library_roots_cache:
+        log.info("Active TV libraries — %s", platform_runtime.format_library_roots_for_log(active_library_roots_cache))
+    if missing_library_roots_cache:
+        log.warning(
+            "Missing TV libraries — %s",
+            platform_runtime.format_library_roots_for_log(missing_library_roots_cache),
+        )
 
 
 def get_shows() -> Dict[str, List[Path]]:
     return shows_cache
+
+
+def library_path_summary() -> str:
+    roots = active_library_roots_cache or [
+        {"name": str(item.get("name") or "Library"), "path": str(item.get("path") or "")}
+        for item in TV_LIBRARY_ROOTS
+        if isinstance(item, dict) and str(item.get("path") or "").strip()
+    ]
+
+    if not roots:
+        return TV_SHOWS_PATH
+
+    if len(roots) == 1:
+        return str(roots[0].get("path") or TV_SHOWS_PATH)
+
+    return f"{len(roots)} TV libraries"
 
 
 def library_stats() -> str:
@@ -1741,7 +2483,11 @@ def library_stats() -> str:
     n_eps = sum(len(v) for v in shows_cache.values())
     n_stream_categories = len(streams_cache)
     n_streams = sum(len(v) for v in streams_cache.values())
-    return f"{n_shows} shows · {n_eps} episodes · {n_stream_categories} stream categories · {n_streams} streams"
+    n_libraries = len(active_library_roots_cache)
+    library_label = "1 library" if n_libraries == 1 else f"{n_libraries} libraries"
+    if missing_library_roots_cache:
+        library_label += f" · {len(missing_library_roots_cache)} missing"
+    return f"{n_shows} shows · {n_eps} episodes · {library_label} · {n_stream_categories} stream categories · {n_streams} streams"
 
 
 def get_show_episode_index(show_name: str, episode_path: Path) -> int:
@@ -1756,24 +2502,58 @@ SeasonEntry = Tuple[str, List[Path]]
 
 
 def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
-    episodes = shows_cache.get(show_name, [])
-    show_folder = Path(TV_SHOWS_PATH) / show_name
-    root_episodes = [ep for ep in episodes if ep.parent == show_folder]
+    """Return cached season groups for a show without touching the filesystem.
 
-    try:
-        subfolders = sorted(
-            (d for d in show_folder.iterdir() if d.is_dir()),
-            key=lambda d: _natural_key(d.name),
-        )
-    except OSError:
+    Older builds listed each show folder with ``iterdir()`` when a user clicked a
+    show. On a friend's slow SMB/NAS share, that could hang the Discord component
+    callback after the interaction was deferred, leaving the Show Browser sitting
+    there forever. The library scan already cached every episode path, so the
+    browser can infer seasons from those cached paths without doing any fresh NAS
+    directory reads.
+    """
+    episodes = list(shows_cache.get(show_name, []))
+    show_folders = list(show_folders_cache.get(show_name, []))
+
+    if not show_folders:
         return [], episodes
 
-    seasons: List[SeasonEntry] = []
-    for sub in subfolders:
-        sub_eps = [ep for ep in episodes if sub in ep.parents]
-        if sub_eps:
-            seasons.append((sub.name, sub_eps))
+    root_episodes: List[Path] = []
+    season_order: List[str] = []
+    season_map: Dict[str, List[Path]] = {}
 
+    for ep in episodes:
+        matched = False
+        for show_folder in show_folders:
+            try:
+                relative = ep.relative_to(show_folder)
+            except Exception:
+                continue
+
+            matched = True
+            parts = relative.parts
+
+            if len(parts) <= 1:
+                root_episodes.append(ep)
+                break
+
+            season_name = str(parts[0] or "").strip()
+            if not season_name:
+                root_episodes.append(ep)
+                break
+
+            if season_name not in season_map:
+                season_order.append(season_name)
+                season_map[season_name] = []
+            season_map[season_name].append(ep)
+            break
+
+        if not matched:
+            # If a path no longer matches a cached show folder, keep it visible
+            # instead of doing filesystem fallback checks that can block on NAS.
+            root_episodes.append(ep)
+
+    season_order.sort(key=_natural_key)
+    seasons: List[SeasonEntry] = [(name, season_map[name]) for name in season_order if season_map.get(name)]
     return seasons, root_episodes
 
 
@@ -2270,6 +3050,8 @@ class TVPlayer:
         self._last_saved_position_ms: int = -1
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._vlc_advanced: bool = False
+        self._target_volume: int = VLC_DEFAULT_VOLUME
+        self._last_volume_reapply_time: float = 0.0
         self._last_pos_save_time: float = 0.0
         self._last_playing_evt_time: float = 0.0
         self._last_panel_progress_update_time: float = 0.0
@@ -2487,6 +3269,9 @@ class TVPlayer:
             "--avcodec-hw=none",
             "--no-video-title-show",
             "--no-snapshot-preview",
+            "--no-volume-save",
+            "--audio-replay-gain-mode=none",
+            "--audio-filter=mono",
         ]
 
         # Linux Mint/mini-PC fix:
@@ -2542,14 +3327,7 @@ class TVPlayer:
 
     def _recreate_player(self, stream_mode: bool = False) -> None:
         with self._vlc_lock:
-            volume = 70
-            try:
-                if self.player is not None:
-                    current_volume = self.player.audio_get_volume()
-                    if current_volume >= 0:
-                        volume = current_volume
-            except Exception:
-                pass
+            volume = max(0, min(100, int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))))
 
             old_list_player = self.list_player
             old_player = self.player
@@ -2635,6 +3413,45 @@ class TVPlayer:
         if self._loop and self._loop.is_running():
             asyncio.run_coroutine_threadsafe(coro, self._loop)
 
+    def _apply_target_volume(self, reason: str = "", force: bool = False) -> bool:
+        """Re-apply the bot-controlled VLC volume if libVLC drifts from it."""
+        if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
+            return False
+
+        with self._vlc_lock:
+            if self.player is None:
+                return False
+
+            target = max(0, min(100, int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))))
+            try:
+                current = self.player.audio_get_volume()
+            except Exception:
+                current = -1
+
+            if not force and current == target:
+                return False
+
+            try:
+                self.player.audio_set_volume(target)
+                if current >= 0 and current != target:
+                    log.info(
+                        "VLC volume drift corrected%s: %s%% -> %s%%",
+                        f" during {reason}" if reason else "",
+                        current,
+                        target,
+                    )
+                return True
+            except Exception as e:
+                log.debug("Could not re-apply VLC volume%s: %s", f" during {reason}" if reason else "", e)
+                return False
+
+    def _volume_guard_tick(self, reason: str = "time update") -> None:
+        now = time.monotonic()
+        if now - self._last_volume_reapply_time < VOLUME_REAPPLY_INTERVAL:
+            return
+        self._last_volume_reapply_time = now
+        self._apply_target_volume(reason)
+
     def _on_vlc_next_item(self, event) -> None:
         self._vlc_advanced = True
         self._dispatch(self._handle_auto_advance())
@@ -2649,6 +3466,7 @@ class TVPlayer:
         self._dispatch(_update_panel_safe())
 
     def _on_vlc_time_changed(self, event) -> None:
+        self._volume_guard_tick("playback")
         now = time.monotonic()
         if now - self._last_panel_progress_update_time >= PANEL_PROGRESS_UPDATE_INTERVAL:
             self._last_panel_progress_update_time = now
@@ -2661,6 +3479,7 @@ class TVPlayer:
 
     def _on_vlc_playing(self, event) -> None:
         self._started_playback = True
+        self._apply_target_volume("playback start", force=True)
         self._cancel_stream_start_watchdog()
         now = time.monotonic()
         if now - self._last_playing_evt_time >= 2.0:
@@ -2668,6 +3487,7 @@ class TVPlayer:
             self._dispatch(_update_panel_safe())
 
     def _on_vlc_media_changed(self, event) -> None:
+        self._apply_target_volume("media change", force=True)
         self._dispatch(_update_panel_safe())
 
     async def _handle_auto_advance(self) -> None:
@@ -3252,11 +4072,13 @@ class TVPlayer:
 
             media_list = self.instance.media_list_new()
             for ep in episodes:
-                media = self.instance.media_new(str(ep))
+                media_mrl = get_episode_playback_mrl(ep)
+                media = self.instance.media_new(media_mrl)
                 media.add_option(":avcodec-hw=none")
                 media.add_option(":no-avcodec-dr")
                 media.add_option(":no-spu")
                 media.add_option(":no-sub-autodetect-file")
+                media.add_option(":audio-replay-gain-mode=none")
                 media_list.add_media(media)
 
             self.list_player.set_media_list(media_list)
@@ -3632,6 +4454,7 @@ class TVPlayer:
             media.add_option(":no-sub-autodetect-file")
             media.add_option(":clock-jitter=0")
             media.add_option(":clock-synchro=0")
+            media.add_option(":audio-replay-gain-mode=none")
 
             if resolved_audio_url:
                 media.add_option(f":input-slave={resolved_audio_url}")
@@ -3760,30 +4583,37 @@ class TVPlayer:
             self.player.set_time(max(0, min(dur - 1000, cur + seconds * 1000)))
 
     def set_volume(self, pct: int) -> None:
+        try:
+            requested = int(pct)
+        except Exception:
+            requested = VLC_DEFAULT_VOLUME
+        clamped = max(0, min(100, requested))
+        changed = clamped != int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))
+        self._target_volume = clamped
+
         if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
+            if changed:
+                save_state(self)
             return
-        clamped = max(0, min(100, pct))
-        changed = False
+
         with self._vlc_lock:
-            if self.player is None:
-                return
-            current = self.player.audio_get_volume()
-            current = current if current >= 0 else 70
-            if clamped != current:
-                self.player.audio_set_volume(clamped)
-                changed = True
+            if self.player is not None:
+                try:
+                    current = self.player.audio_get_volume()
+                except Exception:
+                    current = -1
+
+                if current != clamped:
+                    try:
+                        self.player.audio_set_volume(clamped)
+                    except Exception:
+                        pass
+
         if changed:
             save_state(self)
 
     def get_volume(self) -> int:
-        with self._vlc_lock:
-            if self.player is None:
-                return 70
-            try:
-                vol = self.player.audio_get_volume()
-                return vol if vol >= 0 else 70
-            except Exception:
-                return 70
+        return max(0, min(100, int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))))
 
     def get_state(self):
         with self._vlc_lock:

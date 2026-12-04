@@ -21,6 +21,9 @@ STREAM_START_IN_PROGRESS = False
 _STREAM_SUBMIT_LOCK: Optional[asyncio.Lock] = None
 STREAM_EPHEMERAL_TIMEOUT_SECONDS = 60.0
 STREAM_HISTORY_REPLAY_DELETE_SECONDS = 2.0
+# Interactive browser popups should stay usable long enough for big NAS libraries.
+# Short auto-delete timers caused Discord 10008/10062 errors while users were still picking shows.
+BROWSER_VIEW_TIMEOUT_SECONDS = 900.0
 
 
 async def ensure_live_panel(inter: discord.Interaction) -> bool:
@@ -1239,26 +1242,67 @@ def main_panel_embed_or_none() -> Optional[discord.Embed]:
 async def _defer_component_interaction_safely(
     inter: discord.Interaction,
     action_name: str = "button",
-) -> None:
+) -> bool:
     """Acknowledge a component click before doing work that may edit the panel later."""
     if inter.response.is_done():
-        return
+        return True
 
     try:
         await inter.response.defer()
+        return True
     except discord.NotFound as e:
         # Discord can expire interaction tokens if the event loop was delayed or
-        # Discord had a short 503 outage. Keep the local action going and let
-        # update_panel() refresh the real panel outside the interaction token.
+        # Discord had a short 503 outage. Once this happens, this click cannot be
+        # answered, so callers should stop instead of doing slow work and logging
+        # a second traceback.
         try:
             core.log.warning("%s interaction expired before defer: %s", action_name, e)
         except Exception:
             pass
+        return False
     except discord.HTTPException as e:
         try:
             core.log.warning("%s interaction defer failed: %s", action_name, e)
         except Exception:
             pass
+        return False
+
+
+async def _edit_component_message_safely(
+    inter: discord.Interaction,
+    *,
+    action_name: str = "browser",
+    expired_notice: str = "That browser expired. Open **Shows** again and try once more.",
+    **kwargs: Any,
+) -> bool:
+    """Edit the message for a component interaction without noisy 10008/10062 tracebacks."""
+    try:
+        if inter.response.is_done():
+            await inter.edit_original_response(**kwargs)
+        else:
+            await inter.response.edit_message(**kwargs)
+        return True
+    except discord.NotFound as e:
+        try:
+            core.log.warning("%s message/interaction expired before edit: %s", action_name, e)
+        except Exception:
+            pass
+
+        try:
+            if not inter.response.is_done():
+                await inter.response.send_message(expired_notice, ephemeral=True)
+            else:
+                msg = await inter.followup.send(expired_notice, ephemeral=True, wait=True)
+                asyncio.create_task(_delete_message_later(msg))
+        except Exception:
+            pass
+        return False
+    except discord.HTTPException as e:
+        try:
+            core.log.warning("%s edit failed: %s", action_name, e)
+        except Exception:
+            pass
+        return False
 
 
 class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
@@ -1717,124 +1761,13 @@ class StreamAddChoiceView(View):
 
     @discord.ui.button(label="Play next", style=discord.ButtonStyle.primary, row=0)
     async def play_next(self, inter: discord.Interaction, btn: Button) -> None:
-        await inter.response.send_modal(
-            StreamSubmitModal(
-                force_queue=True,
-                play_next=True,
-                close_source_on_submit=True,
-                source_message=inter.message,
-            )
-        )
-
-    @discord.ui.button(label="Add to queue", style=discord.ButtonStyle.secondary, row=0)
-    async def add_to_queue(self, inter: discord.Interaction, btn: Button) -> None:
-        await inter.response.send_modal(
-            StreamSubmitModal(
-                force_queue=True,
-                close_source_on_submit=True,
-                source_message=inter.message,
-            )
-        )
-
-
-class SuggestionsView(View):
-    def __init__(self) -> None:
-        super().__init__(timeout=120)
-
-    @discord.ui.button(label="➕  Suggest a Show", style=discord.ButtonStyle.primary, row=0)
-    async def add_suggestion(self, inter: discord.Interaction, btn: Button) -> None:
-        await inter.response.send_modal(SuggestionModal())
-
-
-class HistoryView(View):
-    def __init__(self, page: int = 0) -> None:
-        super().__init__(timeout=120)
-        self.page = page
-        self._build()
-
-    def _build(self) -> None:
-        self.clear_items()
-        entries, total_pages = _history_page_entries(self.page)
-
-        for idx, entry in enumerate(entries, start=1):
-            show_name = _history_entry_show_name(entry)
-            label = f"{idx}"
-            button = Button(
-                label=label,
-                style=discord.ButtonStyle.primary,
-                row=0 if idx <= 5 else 1,
-            )
-            button.callback = self._make_history_play_cb(entry)
-            stream_url = _history_entry_stream_url(entry)
-            button.disabled = (not stream_url and show_name not in core.get_shows())
-            button.emoji = "▶" if not button.disabled else "⚠️"
-            self.add_item(button)
-
-        nav_row = 2
-        if self.page > 0:
-            prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
-            prev_btn.callback = self._make_page_cb(self.page - 1)
-            self.add_item(prev_btn)
-
-        if self.page < total_pages - 1:
-            next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=nav_row)
-            next_btn.callback = self._make_page_cb(self.page + 1)
-            self.add_item(next_btn)
-
-    def _make_history_play_cb(self, entry: dict[str, Any]):
-        async def cb(inter: discord.Interaction) -> None:
-            await _play_history_entry(inter, entry)
-        return cb
-
-    def _make_page_cb(self, new_page: int):
-        async def cb(inter: discord.Interaction) -> None:
-            await inter.response.edit_message(
-                embed=history_browser_embed(new_page),
-                view=HistoryView(new_page),
-                attachments=[],
-            )
-        return cb
-
-
-class QueueView(View):
-    def __init__(self) -> None:
-        super().__init__(timeout=120)
-        self._sync_buttons()
-
-    def _sync_buttons(self) -> "QueueView":
-        for item in self.children:
-            cid = getattr(item, "custom_id", None)
-            if cid in ("qv_playnext", "qv_clear"):
-                item.disabled = len(core.play_queue) == 0
-        return self
-
-    @discord.ui.button(
-        label="➕  Browse to Add",
-        style=discord.ButtonStyle.primary,
-        custom_id="qv_browse",
-        row=0,
-    )
-    async def browse_to_add(self, inter: discord.Interaction, btn: Button) -> None:
-        shows = core.get_shows()
-        if not shows:
-            await inter.response.send_message("No shows found!", ephemeral=True)
+        if not await _defer_component_interaction_safely(inter, "queue play next"):
             return
 
-        await inter.response.edit_message(
-            embed=show_browser_embed(shows, 0, queue_mode=True),
-            view=ShowBrowserView(shows, 0, queue_mode=True),
-            attachments=[],
-        )
-
-    @discord.ui.button(
-        label="▶  Play Next Now",
-        style=discord.ButtonStyle.success,
-        custom_id="qv_playnext",
-        row=0,
-    )
-    async def play_next(self, inter: discord.Interaction, btn: Button) -> None:
         if not core.play_queue:
-            await inter.response.edit_message(
+            await _edit_component_message_safely(
+                inter,
+                action_name="queue play next empty",
                 embed=core.build_queue_embed(),
                 view=self._sync_buttons(),
             )
@@ -1851,7 +1784,9 @@ class QueueView(View):
             error_text = ""
 
         if not played:
-            await inter.response.edit_message(
+            await _edit_component_message_safely(
+                inter,
+                action_name="queue play next failed",
                 embed=discord.Embed(
                     title="⚠️  Queue Item Failed",
                     description=error_text or "That queued item could not be played.",
@@ -1885,7 +1820,9 @@ class QueueView(View):
                 f"{len(core.play_queue)} item(s) remaining."
             )
 
-        await inter.response.edit_message(
+        await _edit_component_message_safely(
+            inter,
+            action_name="queue play next",
             embed=discord.Embed(
                 title="▶  Loading from Queue",
                 description=desc,
@@ -1906,13 +1843,17 @@ class QueueView(View):
         row=0,
     )
     async def clear_queue(self, inter: discord.Interaction, btn: Button) -> None:
+        if not await _defer_component_interaction_safely(inter, "clear queue"):
+            return
         clear_fn = getattr(core, "clear_queue", None)
         if callable(clear_fn):
             clear_fn(cancel_prefetch=True)
         else:
             core.play_queue.clear()
             core.save_queue()
-        await inter.response.edit_message(
+        await _edit_component_message_safely(
+            inter,
+            action_name="clear queue",
             embed=core.build_queue_embed(),
             view=self._sync_buttons(),
         )
@@ -1957,7 +1898,7 @@ class ShowsMenu(Select):
             discord.SelectOption(
                 label="Refresh Library",
                 value="refresh",
-                description=f"Rescan {core.TV_SHOWS_PATH}",
+                description=f"Rescan {core.library_path_summary()}",
                 emoji="🔄",
             ),
             discord.SelectOption(
@@ -2011,7 +1952,6 @@ class ShowsMenu(Select):
                 view=ShowBrowserView(shows, 0),
                 ephemeral=True,
             )
-            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "queue":
@@ -2020,7 +1960,6 @@ class ShowsMenu(Select):
                 view=QueueView(),
                 ephemeral=True,
             )
-            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "streams":
@@ -2029,7 +1968,6 @@ class ShowsMenu(Select):
                 view=StreamCategoryBrowserView(0),
                 ephemeral=True,
             )
-            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "shuffle":
@@ -2082,8 +2020,8 @@ class ShowsMenu(Select):
         if choice == "refresh":
             await inter.response.defer(ephemeral=True)
 
-            core.load_shows_cache()
-            core.load_streams_cache()
+            await asyncio.to_thread(core.load_shows_cache)
+            await asyncio.to_thread(core.load_streams_cache)
 
             if update_panel is not None:
                 await update_panel()
@@ -2106,7 +2044,6 @@ class ShowsMenu(Select):
                 view=HistoryView(0),
                 ephemeral=True,
             )
-            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "fullscreen_fix":
@@ -2273,7 +2210,7 @@ class MainControlView(View):
                     discord.SelectOption(
                         label="Refresh Library",
                         value="refresh",
-                        description=f"Rescan {core.TV_SHOWS_PATH}",
+                        description=f"Rescan {core.library_path_summary()}",
                         emoji="🔄",
                     ),
                     discord.SelectOption(
@@ -2619,9 +2556,41 @@ class ShowSelect(Select):
 
     async def callback(self, inter: discord.Interaction) -> None:
         show_name = self.values[0]
-        shows = core.get_shows()
-        seasons, root_episodes = core.get_show_seasons(show_name)
-        art = core.find_show_art(show_name)
+        if not await _defer_component_interaction_safely(inter, "show browser select"):
+            return
+
+        await _edit_component_message_safely(
+            inter,
+            action_name="show browser loading",
+            embed=discord.Embed(
+                title="⏳  Opening Show",
+                description=f"Loading **{show_name}** from the cached library...",
+                color=COLOR_INFO,
+            ),
+            view=View(),
+            attachments=[],
+        )
+
+        def _load_show_browser_data() -> tuple[dict[str, List[Path]], List[core.SeasonEntry], List[Path]]:
+            shows_local = core.get_shows()
+            seasons_local, root_episodes_local = core.get_show_seasons(show_name)
+            return shows_local, seasons_local, root_episodes_local
+
+        shows, seasons, root_episodes = await asyncio.to_thread(_load_show_browser_data)
+
+        if show_name not in shows:
+            await _edit_component_message_safely(
+                inter,
+                action_name="show browser missing show",
+                embed=discord.Embed(
+                    title="⚠️  Show Not Found",
+                    description=f"**{show_name}** is no longer in the library. Open Shows again after the refresh finishes.",
+                    color=COLOR_ERROR,
+                ),
+                view=View(),
+                attachments=[],
+            )
+            return
 
         if seasons:
             embed = season_browser_embed(
@@ -2653,17 +2622,18 @@ class ShowSelect(Select):
                 return_page=self.page,
             )
 
-        if art:
-            f = discord.File(str(art), filename="poster.jpg")
-            embed.set_thumbnail(url="attachment://poster.jpg")
-            await inter.response.edit_message(embed=embed, view=view, attachments=[f])
-        else:
-            await inter.response.edit_message(embed=embed, view=view, attachments=[])
+        await _edit_component_message_safely(
+            inter,
+            action_name="show browser select",
+            embed=embed,
+            view=view,
+            attachments=[],
+        )
 
 
 class ShowBrowserView(View):
     def __init__(self, shows: dict[str, List[Path]], page: int = 0, queue_mode: bool = False) -> None:
-        super().__init__(timeout=120)
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.shows = shows
         self.page = page
         self.queue_mode = queue_mode
@@ -2697,8 +2667,12 @@ class ShowBrowserView(View):
 
     def _make_page_cb(self, new_page: int):
         async def cb(inter: discord.Interaction) -> None:
+            if not await _defer_component_interaction_safely(inter, "show browser page"):
+                return
             shows = core.get_shows()
-            await inter.response.edit_message(
+            await _edit_component_message_safely(
+                inter,
+                action_name="show browser page",
                 embed=show_browser_embed(shows, new_page, queue_mode=self.queue_mode),
                 view=ShowBrowserView(shows, new_page, queue_mode=self.queue_mode),
                 attachments=[],
@@ -2706,7 +2680,11 @@ class ShowBrowserView(View):
         return cb
 
     async def _open_suggestions(self, inter: discord.Interaction) -> None:
-        await inter.response.edit_message(
+        if not await _defer_component_interaction_safely(inter, "open suggestions"):
+            return
+        await _edit_component_message_safely(
+            inter,
+            action_name="open suggestions",
             embed=core.build_suggestions_embed(),
             view=SuggestionsView(),
             attachments=[],
@@ -2794,6 +2772,9 @@ class SeasonSelect(Select):
         )
 
     async def callback(self, inter: discord.Interaction) -> None:
+        if not await _defer_component_interaction_safely(inter, "season select"):
+            return
+
         value = self.values[0]
 
         if value == "root":
@@ -2802,7 +2783,6 @@ class SeasonSelect(Select):
             idx = int(value.split(":", 1)[1])
             episodes = self.seasons[idx][1]
 
-        art = core.find_show_art(self.show_name)
         embed = episode_browser_embed(self.show_name, episodes, 0, queue_mode=self.queue_mode)
         view = EpisodeBrowserView(
             self.show_name,
@@ -2813,12 +2793,13 @@ class SeasonSelect(Select):
             return_page=self.return_page,
         )
 
-        if art:
-            f = discord.File(str(art), filename="poster.jpg")
-            embed.set_thumbnail(url="attachment://poster.jpg")
-            await inter.response.edit_message(embed=embed, view=view, attachments=[f])
-        else:
-            await inter.response.edit_message(embed=embed, view=view, attachments=[])
+        await _edit_component_message_safely(
+            inter,
+            action_name="season select",
+            embed=embed,
+            view=view,
+            attachments=[],
+        )
 
 
 class SeasonBrowserView(View):
@@ -2830,7 +2811,7 @@ class SeasonBrowserView(View):
         queue_mode: bool = False,
         return_page: int = 0,
     ) -> None:
-        super().__init__(timeout=120)
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.show_name = show_name
         self.seasons = seasons
         self.root_episodes = root_episodes
@@ -2852,8 +2833,12 @@ class SeasonBrowserView(View):
         self.add_item(back)
 
     async def _back_to_shows(self, inter: discord.Interaction) -> None:
+        if not await _defer_component_interaction_safely(inter, "back to shows"):
+            return
         shows = core.get_shows()
-        await inter.response.edit_message(
+        await _edit_component_message_safely(
+            inter,
+            action_name="back to shows",
             embed=show_browser_embed(shows, self.return_page, queue_mode=self.queue_mode),
             view=ShowBrowserView(shows, self.return_page, queue_mode=self.queue_mode),
             attachments=[],
@@ -2995,6 +2980,9 @@ class EpisodeSelect(Select):
         )
 
     async def callback(self, inter: discord.Interaction) -> None:
+        if not await _defer_component_interaction_safely(inter, "episode select"):
+            return
+
         local_ep_index = int(self.values[0])
         selected_episode = self.episodes[local_ep_index]
         ep_name = selected_episode.stem
@@ -3011,7 +2999,9 @@ class EpisodeSelect(Select):
                 ep_name,
                 inter.user.display_name,
             )
-            await inter.response.edit_message(
+            await _edit_component_message_safely(
+                inter,
+                action_name="queue episode select",
                 embed=discord.Embed(
                     title="📑  Added to Queue",
                     description=(
@@ -3026,8 +3016,6 @@ class EpisodeSelect(Select):
             )
             return
 
-        await inter.response.defer()
-
         async with core.player_lock:
             core.tv.load_show(self.show_name, full_show_episodes, start_index=full_ep_index)
 
@@ -3039,7 +3027,9 @@ class EpisodeSelect(Select):
             user=inter.user.display_name,
         )
 
-        await inter.edit_original_response(
+        await _edit_component_message_safely(
+            inter,
+            action_name="episode select",
             embed=discord.Embed(
                 title="▶  Now Playing",
                 description=(
@@ -3067,7 +3057,7 @@ class EpisodeBrowserView(View):
         queue_mode: bool = False,
         return_page: int = 0,
     ) -> None:
-        super().__init__(timeout=120)
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.show_name = show_name
         self.episodes = episodes
         self.page = page
@@ -3117,7 +3107,8 @@ class EpisodeBrowserView(View):
         return_page = self.return_page
 
         async def cb(inter: discord.Interaction) -> None:
-            art = core.find_show_art(show_name)
+            if not await _defer_component_interaction_safely(inter, "episode browser page"):
+                return
             embed = episode_browser_embed(show_name, episodes, new_page, queue_mode=queue_mode)
             view = EpisodeBrowserView(
                 show_name,
@@ -3127,12 +3118,13 @@ class EpisodeBrowserView(View):
                 queue_mode=queue_mode,
                 return_page=return_page,
             )
-            if art:
-                f = discord.File(str(art), filename="poster.jpg")
-                embed.set_thumbnail(url="attachment://poster.jpg")
-                await inter.response.edit_message(embed=embed, view=view, attachments=[f])
-            else:
-                await inter.response.edit_message(embed=embed, view=view, attachments=[])
+            await _edit_component_message_safely(
+                inter,
+                action_name="episode browser page",
+                embed=embed,
+                view=view,
+                attachments=[],
+            )
 
         return cb
 
@@ -3141,8 +3133,10 @@ class EpisodeBrowserView(View):
             await self._back_to_shows(inter)
             return
 
+        if not await _defer_component_interaction_safely(inter, "back to seasons"):
+            return
+
         seasons, root_episodes = self.season_context
-        art = core.find_show_art(self.show_name)
         embed = season_browser_embed(
             self.show_name,
             seasons,
@@ -3157,16 +3151,21 @@ class EpisodeBrowserView(View):
             return_page=self.return_page,
         )
 
-        if art:
-            f = discord.File(str(art), filename="poster.jpg")
-            embed.set_thumbnail(url="attachment://poster.jpg")
-            await inter.response.edit_message(embed=embed, view=view, attachments=[f])
-        else:
-            await inter.response.edit_message(embed=embed, view=view, attachments=[])
+        await _edit_component_message_safely(
+            inter,
+            action_name="back to seasons",
+            embed=embed,
+            view=view,
+            attachments=[],
+        )
 
     async def _back_to_shows(self, inter: discord.Interaction) -> None:
+        if not await _defer_component_interaction_safely(inter, "back to shows"):
+            return
         shows = core.get_shows()
-        await inter.response.edit_message(
+        await _edit_component_message_safely(
+            inter,
+            action_name="back to shows",
             embed=show_browser_embed(shows, self.return_page, queue_mode=self.queue_mode),
             view=ShowBrowserView(shows, self.return_page, queue_mode=self.queue_mode),
             attachments=[],
@@ -3264,7 +3263,11 @@ class StreamCategorySelect(Select):
             await inter.response.send_modal(StreamSubmitModal(close_source_on_submit=True, source_message=inter.message))
             return
 
-        await inter.response.edit_message(
+        if not await _defer_component_interaction_safely(inter, "stream category select"):
+            return
+        await _edit_component_message_safely(
+            inter,
+            action_name="stream category select",
             embed=stream_browser_embed(category, 0),
             view=StreamBrowserView(category, 0, return_page=self.page),
             attachments=[],
@@ -3273,7 +3276,7 @@ class StreamCategorySelect(Select):
 
 class StreamCategoryBrowserView(View):
     def __init__(self, page: int) -> None:
-        super().__init__(timeout=120)
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.page = page
         categories = core.get_stream_categories()
 
@@ -3301,7 +3304,11 @@ class StreamCategoryBrowserView(View):
 
     def _make_page_cb(self, new_page: int):
         async def cb(inter: discord.Interaction) -> None:
-            await inter.response.edit_message(
+            if not await _defer_component_interaction_safely(inter, "stream category page"):
+                return
+            await _edit_component_message_safely(
+                inter,
+                action_name="stream category page",
                 embed=stream_category_browser_embed(new_page),
                 view=StreamCategoryBrowserView(new_page),
                 attachments=[],
@@ -3636,7 +3643,7 @@ class StreamSelect(Select):
 
 class StreamBrowserView(View):
     def __init__(self, category: str, page: int, return_page: int = 0) -> None:
-        super().__init__(timeout=120)
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.category = category
         self.page = page
         self.return_page = return_page
@@ -3673,7 +3680,11 @@ class StreamBrowserView(View):
         return_page = self.return_page
 
         async def cb(inter: discord.Interaction) -> None:
-            await inter.response.edit_message(
+            if not await _defer_component_interaction_safely(inter, "stream browser page"):
+                return
+            await _edit_component_message_safely(
+                inter,
+                action_name="stream browser page",
                 embed=stream_browser_embed(category, new_page),
                 view=StreamBrowserView(category, new_page, return_page=return_page),
                 attachments=[],
@@ -3681,7 +3692,11 @@ class StreamBrowserView(View):
         return cb
 
     async def _back_to_categories(self, inter: discord.Interaction) -> None:
-        await inter.response.edit_message(
+        if not await _defer_component_interaction_safely(inter, "back to stream categories"):
+            return
+        await _edit_component_message_safely(
+            inter,
+            action_name="back to stream categories",
             embed=stream_category_browser_embed(self.return_page),
             view=StreamCategoryBrowserView(self.return_page),
             attachments=[],

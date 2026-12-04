@@ -1,0 +1,15 @@
+{
+  "libraries": [
+    {
+      "name": "Local Shows",
+      "path": "~/Videos",
+      "enabled": true
+    },
+    {
+      "name": "NAS Shows",
+      "path": "/mnt/shows",
+      "enabled": false,
+      "require_mount": true
+    }
+  ]
+}

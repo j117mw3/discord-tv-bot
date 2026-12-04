@@ -16,6 +16,7 @@ bot = discord.Client(intents=intents)
 panel_message: Optional[discord.Message] = None
 _panel_view: Optional[ui.MainControlView] = None
 _watchdog_task: Optional[asyncio.Task] = None
+_library_watchdog_task: Optional[asyncio.Task] = None
 _ready_called = False
 repost_lock: Optional[asyncio.Lock] = None
 _tv_channel_cache: Optional[discord.abc.GuildChannel] = None
@@ -23,7 +24,7 @@ _last_panel_state_signature: Optional[tuple] = None
 _last_panel_edit_at: float = 0.0
 
 PANEL_EDIT_MIN_INTERVAL_SECONDS = 1.5
-PANEL_PROGRESS_BUCKET_MS = 15_000
+PANEL_PROGRESS_BUCKET_MS = 18_000
 DISCORD_RETRY_ATTEMPTS = 10
 DISCORD_RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0)
 
@@ -365,6 +366,22 @@ async def playback_watchdog() -> None:
             core.log.error("[Watchdog] Unhandled exception: %s", e, exc_info=True)
 
 
+async def library_watchdog() -> None:
+    """Watch network/local library roots and refresh menus when they change.
+
+    Network drives marked require_mount=True in libraries.json disappear from the
+    show menus when the mount drops, then come back after the mount returns.
+    """
+    while True:
+        await asyncio.sleep(max(10.0, float(getattr(core, "LIBRARY_AUTO_REFRESH_SECONDS", 60.0))))
+        try:
+            refreshed = await asyncio.to_thread(core.refresh_libraries_if_changed, "auto")
+            if refreshed:
+                await update_panel()
+        except Exception as e:
+            core.log.warning("[Library Watchdog] Could not refresh TV libraries: %s", e, exc_info=True)
+
+
 async def _restore_stream_state(state: dict) -> None:
     stream_category = state.get("stream_category", "")
     stream_name = state.get("stream_name", "")
@@ -435,7 +452,7 @@ async def _restore_show_state(state: dict, shows: dict) -> None:
 
 @bot.event
 async def on_ready() -> None:
-    global repost_lock, _ready_called, _watchdog_task
+    global repost_lock, _ready_called, _watchdog_task, _library_watchdog_task
 
     if _ready_called:
         return
@@ -449,9 +466,10 @@ async def on_ready() -> None:
 
     core.tv._loop = asyncio.get_running_loop()
 
-    core.load_shows_cache()
-    core.load_streams_cache()
-    core.load_queue()
+    core.log.info("Loading TV libraries off the Discord event loop")
+    await asyncio.to_thread(core.load_shows_cache)
+    await asyncio.to_thread(core.load_streams_cache)
+    await asyncio.to_thread(core.load_queue)
     core.schedule_prefetch_for_existing_queue()
 
     channel = None
@@ -481,6 +499,12 @@ async def on_ready() -> None:
 
     if _watchdog_task is None or _watchdog_task.done():
         _watchdog_task = asyncio.create_task(playback_watchdog())
+
+    if (
+        bool(getattr(core, "LIBRARY_AUTO_REFRESH_ENABLED", True))
+        and (_library_watchdog_task is None or _library_watchdog_task.done())
+    ):
+        _library_watchdog_task = asyncio.create_task(library_watchdog())
 
 
 @bot.event
