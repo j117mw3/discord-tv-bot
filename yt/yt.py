@@ -48,8 +48,9 @@ YOUTUBE_FALLBACK_HEIGHT = 720
 # One yt-dlp resolve call only. Prefer exact 1080p when it exists, never pick
 # video above 1080p, and fall back to the best available quality at/below 1080p.
 YOUTUBE_FORMAT_SELECTOR_1080 = (
-    f"bv*[vcodec^=avc1][height<={YOUTUBE_MAX_HEIGHT}][protocol=https]+"
+    f"bv*[vcodec^=avc1][height={YOUTUBE_MAX_HEIGHT}][protocol=https]+"
     f"ba[acodec^=mp4a][protocol=https]/"
+    f"bv*[height={YOUTUBE_MAX_HEIGHT}][protocol=https]+ba[protocol=https]/"
     f"bv*[height<={YOUTUBE_MAX_HEIGHT}][protocol=https]+ba[protocol=https]/"
     f"b[vcodec!=none][acodec!=none][height<={YOUTUBE_MAX_HEIGHT}][protocol=https]/"
     f"b[height<={YOUTUBE_MAX_HEIGHT}]"

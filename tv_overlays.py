@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 from collections import OrderedDict
 import json
 import logging
@@ -23,7 +24,8 @@ VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 TEXT_LIMIT = 240
 CHAT_RETENTION = 150
 COMMENT_DISPLAY_MS = 4000
-COMMENT_LIMIT = 10
+COMMENT_MIN_INTERVAL_MS = 8000
+COMMENT_MAX_INTERVAL_MS = 25000
 COMMENT_TIMESTAMP = re.compile(r"(?<![\w:])(?:\d{1,3}:[0-5]\d:[0-5]\d|\d{1,4}:[0-5]\d)(?![\w:])")
 
 
@@ -83,39 +85,39 @@ def schedule_comments(comments, duration):
                 seconds = seconds * 60 + int(part)
             start = seconds * 1000
             if start < end_ms:
-                if len(schedule) < COMMENT_LIMIT:
-                    schedule.setdefault(start, comment)
+                schedule.setdefault(start, comment)
                 break
         else:
             untimed.append(comment)
 
-    # Untimed comments use the open parts of the timeline between fixed cues.
     display_ms = min(COMMENT_DISPLAY_MS, end_ms)
-    if not display_ms:
-        return ()
-    count = min(len(untimed), COMMENT_LIMIT - len(schedule))
-    first = min(3000, end_ms - display_ms)
-    last = end_ms - display_ms
-    for index, comment in enumerate(untimed[:count]):
-        target = first + (last - first) * (index + 1) // (count + 1)
-        gaps = []
-        start = first
-        for cue in sorted(schedule):
-            if start <= cue - display_ms:
-                gaps.append((start, cue - display_ms))
-            start = max(start, cue + COMMENT_DISPLAY_MS)
-        if start <= last:
-            gaps.append((start, last))
-        if gaps:
-            positions = (min(high, max(low, target)) for low, high in gaps)
-            schedule[min(positions, key=lambda position: abs(position - target))] = comment
+    if untimed and display_ms:
+        last = end_ms - display_ms
+        start = min(3000, last)
+        interval = min(COMMENT_MAX_INTERVAL_MS,
+                       max(COMMENT_MIN_INTERVAL_MS, (end_ms - start) // len(untimed)))
+        fixed_cues = iter(sorted(schedule))
+        cue = next(fixed_cues, None)
+        index = 0
+        while start <= last:
+            # Leave each timestamp intact and move any overlapping untimed comment.
+            while cue is not None and cue < start + display_ms:
+                start = max(start, cue + COMMENT_DISPLAY_MS)
+                cue = next(fixed_cues, None)
+            if start > last:
+                break
+            schedule[start] = untimed[index % len(untimed)]
+            index += 1
+            start += interval
     return tuple(sorted(schedule.items()))
 
 
 def comment_at(schedule, time_ms):
-    for start, comment in reversed(schedule):
-        if start <= time_ms:
-            return comment if time_ms < start + COMMENT_DISPLAY_MS else None
+    index = bisect_right(schedule, time_ms, key=lambda item: item[0]) - 1
+    if index >= 0:
+        start, comment = schedule[index]
+        if time_ms < start + COMMENT_DISPLAY_MS:
+            return comment
     return None
 
 

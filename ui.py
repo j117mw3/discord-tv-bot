@@ -1203,11 +1203,13 @@ def build_embed() -> discord.Embed:
     else:
         color = COLOR_BROWSE
 
-    if len_ms > 0:
+    if core.tv.is_current_youtube_live():
+        progress = "`LIVE` " + "█" * core.PROGRESS_BAR_SIZE
+    elif len_ms > 0:
         bar = core.progress_bar(cur_ms, len_ms)
         progress = f"`{core.format_ms(cur_ms)}` {bar} `{core.format_ms(len_ms)}`"
     elif is_stream:
-        progress = "`LIVE` " + "█" * core.PROGRESS_BAR_SIZE
+        progress = f"`{core.format_ms(cur_ms)}` " + "░" * core.PROGRESS_BAR_SIZE + " `--:--`"
     else:
         progress = "`--:-- " + "░" * core.PROGRESS_BAR_SIZE + " --:--`"
 
@@ -2720,7 +2722,7 @@ class MainControlView(View):
             elif cid == "tv_seek":
                 item.label = "⏱"
                 item.style = discord.ButtonStyle.secondary
-                item.disabled = not bool(core.tv.current_show)
+                item.disabled = not core.tv.current_show or core.tv.is_current_youtube_live()
 
             elif cid == "tv_pause":
                 if core.tv.is_paused():

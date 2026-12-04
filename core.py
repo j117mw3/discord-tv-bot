@@ -6169,6 +6169,7 @@ class TVPlayer:
         self.current_stream_category = display_category
         self.current_stream_name = STREAM_LOADING_TITLE
         self.current_stream_title = STREAM_LOADING_TITLE
+        self._overlay_metadata = {}
         self.current_stream_uploader = display_category
         self.current_stream_url = None
         self.current_stream_original_url = stream_url
@@ -6633,6 +6634,13 @@ class TVPlayer:
             self.player.pause()
         save_state(self)
 
+    def is_current_youtube_live(self) -> bool:
+        return (
+            self.current_media_kind == MEDIA_KIND_STREAM
+            and self.current_stream_source_type == STREAM_SOURCE_YOUTUBE
+            and self._overlay_metadata.get("live_status") == "is_live"
+        )
+
     def get_seek_status(self) -> Dict[str, Any]:
         """Return whether the current media can be seeked and why.
 
@@ -6665,6 +6673,11 @@ class TVPlayer:
             )
             return status
 
+        if self.is_current_youtube_live():
+            status["current_ms"] = self.get_time_ms()
+            status["reason"] = "Seeking is unavailable during a YouTube live stream."
+            return status
+
         with self._vlc_lock:
             if self.player is None:
                 status["reason"] = "The VLC player is not ready yet."
@@ -6675,10 +6688,7 @@ class TVPlayer:
             except Exception:
                 current_ms = 0
 
-            try:
-                length_ms = max(0, int(self.player.get_length()))
-            except Exception:
-                length_ms = 0
+            length_ms = self.get_length_ms()
 
             status["current_ms"] = current_ms
             status["length_ms"] = length_ms
@@ -6990,13 +7000,28 @@ class TVPlayer:
         if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
             return max(0, self._spotify_duration_ms)
 
+        if self.is_current_youtube_live():
+            return 0
+
         with self._vlc_lock:
             if self.player is None:
                 return 0
             try:
-                return max(0, self.player.get_length())
+                length_ms = max(0, int(self.player.get_length()))
             except Exception:
-                return 0
+                length_ms = 0
+            if length_ms > 0:
+                return length_ms
+
+            if (self.current_media_kind == MEDIA_KIND_STREAM
+                    and self.current_stream_source_type == STREAM_SOURCE_YOUTUBE
+                    and self._overlay_metadata.get("live_status") != "is_upcoming"):
+                # A streaming remux can omit duration even for a finite video.
+                try:
+                    return max(0, int(float(self._overlay_metadata["duration"]) * 1000))
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    pass
+            return 0
 
     @staticmethod
     def _normalize_media_location(value: Any) -> str:

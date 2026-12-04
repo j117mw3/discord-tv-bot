@@ -1,8 +1,8 @@
-# 9.0.15 - YouTube comment timing
+# 9.0.16 - YouTube comment frequency
 
 ### Changed
 
-- Refines the timing used to display YouTube comments during playback.
+- Adds control over the frequency of YouTube comments shown during playback.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.
