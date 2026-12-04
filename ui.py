@@ -3154,9 +3154,19 @@ class ShowBrowserView(View):
         total_pg = max(1, (len(names) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
 
         nav_row = 1
+        for label, destination in (("⬅", page - 1), ("➡", page + 1)):
+            arrow = Button(
+                label=label,
+                style=discord.ButtonStyle.secondary,
+                row=nav_row,
+                disabled=not 0 <= destination < total_pg,
+            )
+            if not arrow.disabled:
+                arrow.callback = self._make_page_cb(destination)
+            self.add_item(arrow)
 
         if not queue_mode:
-            suggestions_btn = Button(label="Suggestions", style=discord.ButtonStyle.secondary, row=nav_row)
+            suggestions_btn = Button(label="Sugg", style=discord.ButtonStyle.secondary, row=nav_row)
             suggestions_btn.callback = self._open_suggestions
             self.add_item(suggestions_btn)
 
@@ -3173,16 +3183,6 @@ class ShowBrowserView(View):
             add_stream_btn = Button(label="➕ Add Stream", style=discord.ButtonStyle.primary, row=nav_row)
             add_stream_btn.callback = self._open_add_stream
             self.add_item(add_stream_btn)
-
-        if page > 0:
-            prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=nav_row)
-            prev_btn.callback = self._make_page_cb(page - 1)
-            self.add_item(prev_btn)
-
-        if page < total_pg - 1:
-            next_btn = Button(label="➡", style=discord.ButtonStyle.secondary, row=nav_row)
-            next_btn.callback = self._make_page_cb(page + 1)
-            self.add_item(next_btn)
 
     def _make_page_cb(self, new_page: int):
         async def cb(inter: discord.Interaction) -> None:
@@ -3384,6 +3384,54 @@ class SeasonSelect(Select):
         )
 
 
+def _add_show_resume_button(view: View, show_name: str) -> None:
+    episodes = core.get_shows().get(show_name, [])
+    if core.get_show_bookmark(show_name, episodes) is None:
+        return
+
+    async def resume(inter: discord.Interaction) -> None:
+        if not await _defer_component_interaction_safely(inter, "resume show"):
+            return
+
+        async with core.player_lock:
+            episodes = core.get_shows().get(show_name, [])
+            bookmark = core.get_show_bookmark(show_name, episodes)
+            if bookmark is None:
+                notice = "The saved episode is no longer available in Open Shows."
+            else:
+                index, position_ms = bookmark
+                if core.tv.load_show(show_name, episodes, start_index=index):
+                    core.tv.restore_position(position_ms, bookmark=True)
+                    notice = None
+                else:
+                    notice = "The saved episode could not be started."
+
+        if notice is not None:
+            await inter.followup.send(notice, ephemeral=True)
+            return
+
+        episode_name = episodes[index].stem
+        core.log_history(show_name, episode_name, index, "resumed", user=inter.user.display_name)
+        await _edit_component_message_safely(
+            inter,
+            action_name="resume show",
+            embed=discord.Embed(
+                title="▶  Resuming Show",
+                description=f"**{show_name}**\nEp {index + 1}: {episode_name}\nSaved position {core.format_ms(position_ms)}",
+                color=COLOR_QUEUE,
+            ),
+            view=View(),
+            attachments=[],
+        )
+        if get_tv_channel is not None and repost_panel is not None:
+            channel = await get_tv_channel()
+            await repost_panel(channel)
+
+    button = Button(label="Resume from Last", style=discord.ButtonStyle.primary, row=1)
+    button.callback = resume
+    view.add_item(button)
+
+
 class SeasonBrowserView(View):
     def __init__(
         self,
@@ -3416,6 +3464,8 @@ class SeasonBrowserView(View):
         back = Button(label="🔙 Shows", style=discord.ButtonStyle.secondary, row=1)
         back.callback = self._back_to_shows
         self.add_item(back)
+        if not queue_mode:
+            _add_show_resume_button(self, show_name)
         count = len(seasons) + bool(root_episodes)
         for label, destination in (("⬅", page - 1), ("➡", page + 1)):
             if 0 <= destination <= (count - 1) // 25:
@@ -3693,6 +3743,8 @@ class EpisodeBrowserView(View):
             back_btn = Button(label="🔙 Shows", style=discord.ButtonStyle.secondary, row=nav_row)
             back_btn.callback = self._back_to_shows
             self.add_item(back_btn)
+            if not queue_mode:
+                _add_show_resume_button(self, show_name)
 
         if page > 0:
             prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=nav_row)

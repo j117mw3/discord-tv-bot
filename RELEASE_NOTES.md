@@ -1,8 +1,8 @@
-# 9.0.7 - Reliable YouTube backward seeking
+# 9.0.8 - Show bookmarks and resume
 
-### Fixed
+### Added
 
-- Improves backward seeking for retained YouTube streams while preserving the active playback session.
+- Saves show episode bookmarks and restores the prior episode position.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.

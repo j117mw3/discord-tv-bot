@@ -212,6 +212,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".we
 EPISODES_PER_PAGE = 25
 SHOWS_PER_PAGE = 25
 STATE_FILE = "tv_state.json"
+SHOW_BOOKMARKS_FILE = "tv_show_bookmarks.json"
 STREAMS_FILE = "Streams.json"
 SUGGESTIONS_FILE = "suggestions.json"
 HISTORY_FILE = "watch_history.json"
@@ -2624,6 +2625,26 @@ def get_shows() -> Dict[str, List[Path]]:
     return shows_cache
 
 
+def get_show_bookmark(show_name: str, episodes: List[Path]) -> Optional[Tuple[int, int]]:
+    """Resolve a saved path against the show's current playlist."""
+    bookmarks = _read_json_file(SHOW_BOOKMARKS_FILE, {})
+    record = bookmarks.get(show_name) if isinstance(bookmarks, dict) else None
+    if not isinstance(record, dict):
+        return None
+    path = record.get("episode_path")
+    position_ms = record.get("position_ms")
+    if not isinstance(path, str) or not path or type(position_ms) is not int or position_ms < 0:
+        return None
+
+    for index, episode in enumerate(episodes):
+        if os.path.normcase(os.path.abspath(episode)) == path:
+            try:
+                return (index, position_ms) if episode.is_file() else None
+            except OSError:
+                return None
+    return None
+
+
 def get_browse_shows() -> dict:
     """Compose the browser without exposing remote records to local VLC lists."""
     result = dict(get_shows())
@@ -3451,6 +3472,50 @@ class TVPlayer:
                 await self.stop_everything(clear_queue_items=False)
             return False
 
+    def _save_current_show_bookmark(self) -> None:
+        if self.current_media_kind != MEDIA_KIND_SHOW or not self.current_show:
+            return
+        if not self._started_playback or (self._restore_task and not self._restore_task.done()):
+            return
+
+        try:
+            with self._vlc_lock:
+                if self.player is None:
+                    return
+                index = self.get_actual_ep_index()
+                if index < 0:
+                    return
+                state = self.player.get_state()
+                if state == vlc.State.Ended:
+                    position_ms = 0
+                elif state in (vlc.State.Playing, vlc.State.Paused):
+                    position_ms = self.player.get_time()
+                else:
+                    return
+                if position_ms < 0 or self.get_actual_ep_index() != index:
+                    return
+                if state == vlc.State.Ended:
+                    index += 1
+
+            path = SHOW_BOOKMARKS_FILE
+            with _json_lock_for(path):
+                bookmarks = _read_json_file(path, {})
+                if not isinstance(bookmarks, dict):
+                    bookmarks = {}
+                if index < len(self.episodes):
+                    record = {
+                        "episode_path": os.path.normcase(os.path.abspath(self.episodes[index])),
+                        "position_ms": position_ms,
+                    }
+                    if bookmarks.get(self.current_show) == record:
+                        return
+                    bookmarks[self.current_show] = record
+                elif bookmarks.pop(self.current_show, None) is None:
+                    return
+                _atomic_write_json(path, bookmarks)
+        except Exception as e:
+            log.warning("Could not save bookmark for '%s': %s", self.current_show, e)
+
     def _capture_resume_from_current_show(self) -> None:
         if self.current_media_kind != MEDIA_KIND_SHOW:
             return
@@ -3459,6 +3524,7 @@ class TVPlayer:
         if not self.episodes:
             return
 
+        self._save_current_show_bookmark()
         self.resume_show_name = self.current_show
         self.resume_episode_index = max(0, self.current_index)
 
@@ -3595,6 +3661,9 @@ class TVPlayer:
         """Start a new media attempt and invalidate stale VLC error callbacks."""
         self._cancel_local_error_stable_reset()
         self._cancel_audio_selection()
+        if self._restore_task and not self._restore_task.done():
+            self._restore_task.cancel()
+        self._restore_task = None
         self._playback_token += 1
         self._backward_seek_generation += 1
         self._backward_seek_pending = False
@@ -4110,10 +4179,11 @@ class TVPlayer:
         self._stop_youtube_remux_bridge()
         self._stop_spotify_browser()
         spotify_tools.close_current_karaoke()
-        self._cancel_pending_ui_tasks()
 
         try:
             async with player_lock:
+                self._save_current_show_bookmark()
+                self._cancel_pending_ui_tasks()
                 try:
                     if self.list_player is not None:
                         self.list_player.stop()
@@ -4949,6 +5019,7 @@ class TVPlayer:
             return
 
         log.info("[VLC Event] End of show: %s", self.current_show)
+        self._save_current_show_bookmark()
         shows = get_shows()
 
         if self.shuffle_mode == SHUFFLE_EPISODES:
@@ -5205,7 +5276,7 @@ class TVPlayer:
         self._restart_panel_progress_updates()
         save_state(self)
 
-    def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> None:
+    def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> bool:
         self._cancel_audio_selection()
         self.current_online_episode = None
         self.resume_online_episode = None
@@ -5214,7 +5285,10 @@ class TVPlayer:
         self._stop_spotify_browser()
         if not episodes:
             log.warning("load_show: empty list for '%s' — ignoring", show_name)
-            return
+            return False
+
+        if self.current_show != show_name:
+            self._save_current_show_bookmark()
 
         if self.current_media_kind == MEDIA_KIND_STREAM:
             self._recreate_player(stream_mode=False)
@@ -5224,7 +5298,7 @@ class TVPlayer:
         if self.instance is None or self.player is None or self.list_player is None:
             self.last_error = "VLC is not available"
             log.error("load_show failed: VLC is not available")
-            return
+            return False
 
         self.current_media_kind = MEDIA_KIND_SHOW
         self.current_stream_category = None
@@ -5262,7 +5336,8 @@ class TVPlayer:
             self.current_index = max(0, min(start_index, len(episodes) - 1))
             self._stamp_nav()
             self._begin_playback_attempt()
-            self.list_player.play_item_at_index(self.current_index)
+            if self.list_player.play_item_at_index(self.current_index) == -1:
+                raise RuntimeError("VLC rejected the selected episode")
             self._set_fullscreen()
             self._restart_introdb_skip_monitor()
 
@@ -5278,6 +5353,8 @@ class TVPlayer:
         except Exception as e:
             self.last_error = str(e)
             log.error("load_show failed: %s", e)
+            return False
+        return True
 
     def _stop_youtube_remux_bridge(self) -> None:
         """Release a completed/replaced stream's retained video data and producer."""
@@ -6046,10 +6123,10 @@ class TVPlayer:
             log.error("play_stream failed: %s", e)
             raise
 
-    def restore_position(self, position_ms: int) -> None:
+    def restore_position(self, position_ms: int, *, bookmark: bool = False) -> None:
         if self.current_media_kind == MEDIA_KIND_STREAM:
             return
-        if position_ms < POSITION_MIN_RESTORE_MS:
+        if position_ms < (1 if bookmark else POSITION_MIN_RESTORE_MS):
             return
         if self.player is None:
             return
@@ -6057,17 +6134,25 @@ class TVPlayer:
         if self._restore_task and not self._restore_task.done():
             self._restore_task.cancel()
 
+        token = self._playback_token
+        episode_index = self.current_index
+        player = self.player
+
         async def _do() -> None:
             for _ in range(16):
                 await asyncio.sleep(0.5)
+                if token != self._playback_token or self.player is not player:
+                    return
+                if self.current_media_kind != MEDIA_KIND_SHOW:
+                    return
                 if not self._started_playback:
                     continue
-                if self.player is None:
-                    return
-                dur = self.player.get_length()
+                if bookmark and (self.get_actual_ep_index() != episode_index or not player.is_seekable()):
+                    continue
+                dur = player.get_length()
                 if dur > 0:
-                    if position_ms < dur - POSITION_END_MARGIN_MS:
-                        self.player.set_time(position_ms)
+                    if bookmark or position_ms < dur - POSITION_END_MARGIN_MS:
+                        player.set_time(min(position_ms, dur - 1))
                         log.info("Restored position: %s", format_ms(position_ms))
                     else:
                         log.info("Saved position near end — starting from beginning")
@@ -6344,6 +6429,7 @@ class TVPlayer:
     async def shutdown(self) -> None:
         """Persist playback and release browser, karaoke, task, and VLC resources."""
         try:
+            self._save_current_show_bookmark()
             save_state(self)
         except Exception as e:
             log.warning("Could not save final playback state during shutdown: %s", e)
