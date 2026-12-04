@@ -396,6 +396,8 @@ def build_embed() -> discord.Embed:
     len_ms = core.tv.get_length_ms()
     paused = core.tv.is_paused()
     status = "⏸  Paused" if paused else "▶  Playing"
+    if is_stream and (core.tv.current_stream_title == core.STREAM_LOADING_TITLE or core.tv.current_stream_name == core.STREAM_LOADING_TITLE):
+        status = "⏳  Loading"
     mode = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
 
     shuffle_icon = "" if core.tv.shuffle_mode == core.SHUFFLE_OFF else (
@@ -426,7 +428,7 @@ def build_embed() -> discord.Embed:
     e.add_field(name="Status", value=status, inline=True)
     if is_stream:
         e.add_field(name="Category", value=core.tv.current_stream_category or "Unknown", inline=True)
-        e.add_field(name="Mode", value="Live Stream", inline=True)
+        e.add_field(name="Mode", value="Resolving Stream" if status.startswith("⏳") else "Live Stream", inline=True)
         e.add_field(name="Now Playing", value=f"**{ep_name}**", inline=False)
     else:
         e.add_field(name="Episode", value=f"{ep_idx + 1} of {ep_tot}", inline=True)
@@ -435,15 +437,24 @@ def build_embed() -> discord.Embed:
 
     e.add_field(name="Progress", value=progress, inline=False)
 
-    if core.play_queue and not is_stream:
+    if core.play_queue:
         q = core.play_queue[0]
         qty = f"+{len(core.play_queue) - 1} more" if len(core.play_queue) > 1 else "only item"
-        e.add_field(
-            name="⏭  Up Next (Queue)",
-            value=(
+        if q.get("media_kind") == core.MEDIA_KIND_STREAM:
+            source_type = str(q.get("stream_source_type") or "").lower()
+            source_label = "YouTube" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "Direct Stream"
+            queue_value = (
+                f"**{str(q.get('stream_name') or 'Queued Stream')[:40]}** — {source_label}\n"
+                f"{str(q.get('stream_category') or core.USER_STREAMS_CATEGORY)}\n({qty} in queue)"
+            )
+        else:
+            queue_value = (
                 f"**{q['show_name']}** — Ep {q['episode_index'] + 1}: "
                 f"{q['episode_name'][:40]}\n({qty} in queue)"
-            ),
+            )
+        e.add_field(
+            name="⏭  Up Next (Queue)",
+            value=queue_value,
             inline=False,
         )
 
@@ -518,6 +529,10 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
         max_length=500,
     )
 
+    def __init__(self, force_queue: bool = False) -> None:
+        super().__init__()
+        self.force_queue = force_queue
+
     async def on_submit(self, inter: discord.Interaction) -> None:
         url = self.stream_url.value.strip()
 
@@ -549,6 +564,54 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
         )
 
         try:
+            queue_stream = self.force_queue or (
+                core.tv.current_media_kind == core.MEDIA_KIND_STREAM and bool(core.tv.current_show)
+            )
+
+            if queue_stream:
+                queued_item = core.add_stream_to_queue(
+                    derived_name,
+                    url,
+                    inter.user.display_name,
+                    core.USER_STREAMS_CATEGORY,
+                    source_type,
+                )
+                core.schedule_queue_stream_prefetch(queued_item)
+
+                if update_panel is not None:
+                    await update_panel()
+
+                pretty_source = "YouTube" if source_type == core.STREAM_SOURCE_YOUTUBE else "Direct Stream"
+                queue_note = (
+                    "yt-dlp is resolving it in the background now so it should be ready when its turn comes."
+                    if source_type == core.STREAM_SOURCE_YOUTUBE
+                    else "It will play automatically after the current stream ends."
+                )
+                await inter.followup.send(
+                    embed=discord.Embed(
+                        title="📑  Stream Queued",
+                        description=(
+                            f"**{derived_name}**\n"
+                            f"Type: **{pretty_source}**\n\n"
+                            f"{queue_note}"
+                        ),
+                        color=COLOR_QUEUE,
+                    ),
+                    ephemeral=True,
+                )
+                return
+
+            async with core.player_lock:
+                core.tv.begin_stream_loading(
+                    core.USER_STREAMS_CATEGORY,
+                    derived_name,
+                    url,
+                    source_type,
+                )
+
+            if update_panel is not None:
+                await update_panel()
+
             await _play_stream_async(
                 core.USER_STREAMS_CATEGORY,
                 derived_name,
@@ -556,16 +619,23 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                 source_type,
             )
 
+            played_name = core.tv.current_stream_title or core.tv.current_stream_name or derived_name
+            played_category = core.tv.current_stream_category or core.USER_STREAMS_CATEGORY
+            played_source_type = core.tv.current_stream_source_type or source_type
+            played_url = core.tv.current_stream_original_url or url
+
             core.log_history(
-                f"Stream · {core.USER_STREAMS_CATEGORY}",
-                derived_name,
+                f"Stream · {played_category}",
+                played_name,
                 0,
                 "stream:selected",
                 user=inter.user.display_name,
-                stream_url=url,
-                stream_original_url=url,
-                stream_source_type=source_type,
-                stream_category=core.USER_STREAMS_CATEGORY,
+                stream_url=played_url,
+                stream_original_url=played_url,
+                stream_source_type=played_source_type,
+                stream_category=played_category,
+                stream_title=core.tv.current_stream_title or played_name,
+                stream_uploader=core.tv.current_stream_uploader or played_category,
             )
 
             if repost_panel is not None and get_tv_channel is not None:
@@ -574,7 +644,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
             elif update_panel is not None:
                 await update_panel()
 
-            pretty_source = "YouTube" if source_type == core.STREAM_SOURCE_YOUTUBE else "Direct Stream"
+            pretty_source = "YouTube" if played_source_type == core.STREAM_SOURCE_YOUTUBE else "Direct Stream"
 
             await inter.followup.send(
                 embed=discord.Embed(
@@ -702,42 +772,46 @@ class QueueView(View):
             )
             return
 
-        shows = core.get_shows()
         item = core.play_queue.pop(0)
         core.save_queue()
 
-        q_show = item["show_name"]
-        q_ep = item["episode_index"]
+        try:
+            played = await core.tv._play_queue_item(item)
+        except Exception as e:
+            played = False
+            error_text = str(e)
+        else:
+            error_text = ""
 
-        if q_show not in shows:
+        if not played:
             await inter.response.edit_message(
                 embed=discord.Embed(
-                    title="⚠️  Show Not Found",
-                    description=f"**{q_show}** is no longer in the library.",
+                    title="⚠️  Queue Item Failed",
+                    description=error_text or "That queued item could not be played.",
                     color=COLOR_ERROR,
                 ),
                 view=self._sync_buttons(),
             )
             return
 
-        async with core.player_lock:
-            core.tv.load_show(q_show, shows[q_show], start_index=q_ep)
-
-        core.log_history(
-            q_show,
-            shows[q_show][q_ep].stem,
-            q_ep,
-            "auto:queue",
-            user=inter.user.display_name,
-        )
+        if item.get("media_kind") == core.MEDIA_KIND_STREAM:
+            desc = (
+                f"**{core.tv.current_stream_title or core.tv.current_stream_name or item.get('stream_name', 'Queued Stream')}**\n"
+                f"{core.tv.current_stream_category or item.get('stream_category', core.USER_STREAMS_CATEGORY)}\n\n"
+                f"{len(core.play_queue)} item(s) remaining."
+            )
+        else:
+            q_show = item["show_name"]
+            q_ep = max(0, min(int(item.get("episode_index", 0)), len(core.get_shows().get(q_show, [])) - 1))
+            desc = (
+                f"**{q_show}**\nEp {q_ep + 1}: {item['episode_name']}\n\n"
+                f"{len(core.play_queue)} item(s) remaining."
+            )
 
         await inter.response.edit_message(
             embed=discord.Embed(
                 title="▶  Loading from Queue",
-                description=(
-                    f"**{q_show}**\nEp {q_ep + 1}: {item['episode_name']}\n\n"
-                    f"{len(core.play_queue)} item(s) remaining."
-                ),
+                description=desc,
                 color=COLOR_QUEUE,
             ),
             view=None,
@@ -998,19 +1072,64 @@ class ShowsMenu(Select):
 class MainControlView(View):
     def __init__(self) -> None:
         super().__init__(timeout=None)
+
+        is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
+
+        if is_stream:
+            for item in list(self.children):
+                if getattr(item, "custom_id", None) in {"tv_seekback", "tv_seekfwd"}:
+                    self.remove_item(item)
+
+            add_button = Button(
+                label="➕ Add",
+                style=discord.ButtonStyle.success,
+                custom_id="tv_add_stream",
+                row=0,
+            )
+            add_button.callback = self.add_stream
+            self.add_item(add_button)
+
         self.add_item(ShowsMenu())
 
     def sync_state(self) -> "MainControlView":
+        is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
+
         for item in self.children:
             cid = getattr(item, "custom_id", None)
 
-            if cid == "tv_pause":
+            if cid == "tv_prev":
+                item.label = "⏹ Stop" if is_stream else "⏮"
+                item.style = discord.ButtonStyle.danger if is_stream else discord.ButtonStyle.secondary
+                item.disabled = not bool(core.tv.current_show)
+
+            elif cid == "tv_seekback":
+                item.label = "◀ 15s"
+                item.style = discord.ButtonStyle.secondary
+                item.disabled = not bool(core.tv.current_show)
+
+            elif cid == "tv_pause":
                 if core.tv.is_paused():
-                    item.label = "▶"
+                    item.label = "▶ Play" if is_stream else "▶"
                     item.style = discord.ButtonStyle.success
                 else:
-                    item.label = "⏸"
+                    item.label = "⏸ Pause" if is_stream else "⏸"
                     item.style = discord.ButtonStyle.primary
+                item.disabled = not bool(core.tv.current_show)
+
+            elif cid == "tv_seekfwd":
+                item.label = "15s ▶"
+                item.style = discord.ButtonStyle.secondary
+                item.disabled = not bool(core.tv.current_show)
+
+            elif cid == "tv_skip":
+                item.label = "⏭ Next" if is_stream else "⏭"
+                item.style = discord.ButtonStyle.success if is_stream else discord.ButtonStyle.secondary
+                item.disabled = not bool(core.tv.current_show)
+
+            elif cid == "tv_add_stream":
+                item.label = "➕ Add"
+                item.style = discord.ButtonStyle.success
+                item.disabled = not is_stream
 
             elif cid == "shows_menu":
                 mode_label = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
@@ -1080,6 +1199,13 @@ class MainControlView(View):
 
         return self
 
+
+    async def add_stream(self, inter: discord.Interaction) -> None:
+        if not await ensure_live_panel(inter):
+            return
+
+        await inter.response.send_modal(StreamSubmitModal(force_queue=True))
+
     @discord.ui.button(
         label="⏮",
         style=discord.ButtonStyle.secondary,
@@ -1093,9 +1219,15 @@ class MainControlView(View):
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
+
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
-            await inter.response.send_message("Episode controls do not apply to live streams.", ephemeral=True)
+            await inter.response.defer()
+            await core.tv.stop_stream()
+            if update_panel is not None:
+                await update_panel()
+            await inter.edit_original_response(embed=build_embed(), view=MainControlView().sync_state())
             return
+
         if core.tv.current_index == 0:
             await inter.response.send_message("Already on episode 1.", ephemeral=True)
             return
@@ -1185,7 +1317,22 @@ class MainControlView(View):
             return
 
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
-            await inter.response.send_message("Episode controls do not apply to live streams.", ephemeral=True)
+            await inter.response.defer()
+            played_next = await core.tv._play_next_queue_item(resume_previous=False)
+            if update_panel is not None:
+                await update_panel()
+            if played_next:
+                await inter.edit_original_response(embed=build_embed(), view=MainControlView().sync_state())
+            else:
+                await inter.edit_original_response(
+                    embed=discord.Embed(
+                        title="⏭  Nothing Queued",
+                        description="There is no queued stream ready to play next.",
+                        color=COLOR_INFO,
+                    ),
+                    view=MainControlView().sync_state(),
+                    attachments=[],
+                )
             return
 
         if core.tv.shuffle_mode == core.SHUFFLE_EPISODES:
@@ -2032,6 +2179,50 @@ class StreamSelect(Select):
 
         await inter.response.defer()
 
+        queue_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM and bool(core.tv.current_show)
+
+        if queue_stream:
+            core.add_stream_to_queue(
+                stream_name,
+                stream["url"],
+                inter.user.display_name,
+                self.category,
+                stream.get("source_type", ""),
+            )
+
+            if update_panel is not None:
+                await update_panel()
+
+            source_type = str(stream.get("source_type", "")).lower()
+            source_label = "YouTube" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "Direct Stream"
+
+            await inter.edit_original_response(
+                embed=discord.Embed(
+                    title="📑  Stream Queued",
+                    description=(
+                        f"**{stream_name}**\n"
+                        f"Category: **{self.category}**\n"
+                        f"Type: **{source_label}**\n\n"
+                        f"It will play automatically after the current stream ends."
+                    ),
+                    color=COLOR_QUEUE,
+                ),
+                view=None,
+                attachments=[],
+            )
+            return
+
+        async with core.player_lock:
+            core.tv.begin_stream_loading(
+                self.category,
+                stream_name,
+                stream["url"],
+                stream.get("source_type", ""),
+            )
+
+        if update_panel is not None:
+            await update_panel()
+
         await _play_stream_async(
             self.category,
             stream_name,
@@ -2039,30 +2230,36 @@ class StreamSelect(Select):
             stream.get("source_type", ""),
         )
 
+        played_name = core.tv.current_stream_title or core.tv.current_stream_name or stream_name
+        played_category = core.tv.current_stream_category or self.category
+        played_source_type = core.tv.current_stream_source_type or str(stream.get("source_type", "")).lower()
+        played_url = core.tv.current_stream_original_url or stream["url"]
+
         core.log_history(
-            f"Stream · {self.category}",
-            stream_name,
+            f"Stream · {played_category}",
+            played_name,
             0,
             "stream:selected",
             user=inter.user.display_name,
-            stream_url=stream["url"],
-            stream_original_url=stream["url"],
-            stream_source_type=stream.get("source_type", ""),
-            stream_category=self.category,
+            stream_url=played_url,
+            stream_original_url=played_url,
+            stream_source_type=played_source_type,
+            stream_category=played_category,
+            stream_title=core.tv.current_stream_title or played_name,
+            stream_uploader=core.tv.current_stream_uploader or played_category,
         )
 
         if update_panel is not None:
             await update_panel()
 
-        source_type = str(stream.get("source_type", "")).lower()
-        source_label = "YouTube" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "Direct Stream"
+        source_label = "YouTube" if played_source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "Direct Stream"
 
         await inter.edit_original_response(
             embed=discord.Embed(
                 title="📡  Loading Stream",
                 description=(
-                    f"**{stream_name}**\n"
-                    f"Category: **{self.category}**\n"
+                    f"**{played_name}**\n"
+                    f"Category: **{played_category}**\n"
                     f"Type: **{source_label}**"
                 ),
                 color=COLOR_QUEUE,

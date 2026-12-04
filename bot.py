@@ -1,5 +1,7 @@
 from __future__ import annotations
+
 import asyncio
+import time
 from typing import Optional
 
 import discord
@@ -10,15 +12,38 @@ import ui
 intents = discord.Intents.default()
 intents.messages = True
 bot = discord.Client(intents=intents)
+
 panel_message: Optional[discord.Message] = None
 _panel_view: Optional[ui.MainControlView] = None
 _watchdog_task: Optional[asyncio.Task] = None
 _ready_called = False
 repost_lock: Optional[asyncio.Lock] = None
+_tv_channel_cache: Optional[discord.abc.GuildChannel] = None
+_last_panel_state_signature: Optional[tuple] = None
+_last_panel_edit_at: float = 0.0
+
+PANEL_EDIT_MIN_INTERVAL_SECONDS = 1.5
+PANEL_PROGRESS_BUCKET_MS = 15_000
+
+_PANEL_CONTROL_IDS = {
+    "tv_prev",
+    "tv_seekback",
+    "tv_pause",
+    "tv_seekfwd",
+    "tv_skip",
+    "shows_menu",
+}
 
 
 async def get_tv_channel():
-    return bot.get_channel(core.TV_CHANNEL_ID) or await bot.fetch_channel(core.TV_CHANNEL_ID)
+    global _tv_channel_cache
+
+    if _tv_channel_cache is None:
+        _tv_channel_cache = bot.get_channel(core.TV_CHANNEL_ID)
+        if _tv_channel_cache is None:
+            _tv_channel_cache = await bot.fetch_channel(core.TV_CHANNEL_ID)
+
+    return _tv_channel_cache
 
 
 def is_current_panel_message(message_id: int) -> bool:
@@ -26,34 +51,34 @@ def is_current_panel_message(message_id: int) -> bool:
 
 
 def is_panel_control_message(message: discord.Message) -> bool:
-    if message.author.id != bot.user.id:
+    if bot.user is None or message.author.id != bot.user.id:
         return False
 
-    if (
-        message.embeds
-        and message.embeds[0].title
-        and message.embeds[0].title.startswith(core.PANEL_EMBED_TITLE_PREFIX)
-    ):
+    if message.embeds and message.embeds[0].title:
+        if message.embeds[0].title.startswith(core.PANEL_EMBED_TITLE_PREFIX):
+            return True
+
+    return any(
+        getattr(child, "custom_id", None) in _PANEL_CONTROL_IDS
+        for row in getattr(message, "components", [])
+        for child in getattr(row, "children", [])
+    )
+
+
+async def _safe_delete_message(message: discord.Message) -> bool:
+    try:
+        await message.delete()
         return True
-
-    for row in getattr(message, "components", []):
-        for child in getattr(row, "children", []):
-            custom_id = getattr(child, "custom_id", None)
-            if custom_id in {"tv_prev", "tv_seekback", "tv_pause", "tv_seekfwd", "tv_skip", "shows_menu"}:
-                return True
-
-    return False
+    except (discord.NotFound, discord.Forbidden):
+        return False
+    except discord.HTTPException as e:
+        core.log.warning("Could not delete message %s: %s", getattr(message, "id", "unknown"), e)
+        return False
 
 
 async def delete_panel_message(message: Optional[discord.Message]) -> None:
-    if not message:
-        return
-    try:
-        await message.delete()
-    except (discord.NotFound, discord.Forbidden):
-        pass
-    except discord.HTTPException as e:
-        core.log.warning("Could not delete panel message %s: %s", getattr(message, "id", "unknown"), e)
+    if message is not None:
+        await _safe_delete_message(message)
 
 
 async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, limit: int = 50) -> int:
@@ -62,17 +87,10 @@ async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, lim
     async for msg in channel.history(limit=limit):
         if not is_panel_control_message(msg):
             continue
-
         if keep_message_id is not None and msg.id == keep_message_id:
             continue
-
-        try:
-            await msg.delete()
+        if await _safe_delete_message(msg):
             deleted += 1
-        except (discord.Forbidden, discord.NotFound):
-            pass
-        except discord.HTTPException as e:
-            core.log.warning("Could not delete old panel %s: %s", msg.id, e)
 
     if deleted:
         core.log.info("Cleaned up %d old panel message(s)", deleted)
@@ -80,69 +98,138 @@ async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, lim
     return deleted
 
 
-async def repost_panel(channel) -> None:
-    global panel_message, _panel_view, repost_lock
+def _panel_progress_bucket() -> Optional[int]:
+    if not core.tv.current_show:
+        return None
 
-    if repost_lock is None:
-        repost_lock = asyncio.Lock()
+    if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
+        return None
+
+    try:
+        length_ms = core.tv.get_length_ms()
+        current_ms = core.tv.get_time_ms()
+    except Exception:
+        return None
+
+    if length_ms <= 0 or current_ms < 0:
+        return None
+
+    return current_ms // PANEL_PROGRESS_BUCKET_MS
+
+
+def _queue_state_signature() -> tuple:
+    if not core.play_queue:
+        return (0, None)
+
+    first = core.play_queue[0]
+    return (
+        len(core.play_queue),
+        first.get("show_name"),
+        first.get("episode_index"),
+        first.get("episode_name"),
+    )
+
+
+def _build_panel_state_signature() -> tuple:
+    return (
+        bool(core.PANEL_HIDDEN),
+        core.tv.current_media_kind,
+        core.tv.current_show,
+        core.tv.get_current_ep_index(),
+        core.tv.get_current_ep_name(),
+        core.tv.current_stream_category,
+        core.tv.current_stream_name,
+        core.tv.current_stream_title,
+        core.tv.current_stream_uploader,
+        core.tv.current_stream_source_type,
+        core.tv.shuffle_mode,
+        core.tv.is_paused(),
+        core.tv.get_volume(),
+        _panel_progress_bucket(),
+        core.tv.last_error,
+        _queue_state_signature(),
+    )
+
+
+async def repost_panel(channel) -> None:
+    global panel_message, _panel_view, _last_panel_state_signature, _last_panel_edit_at
 
     async with repost_lock:
         old = panel_message
         panel_message = None
         _panel_view = None
+        _last_panel_state_signature = None
 
         await delete_panel_message(old)
 
-        send_kwargs = {
-            "view": ui.MainControlView().sync_state(),
-            "silent": True,
-        }
-        if not core.PANEL_HIDDEN:
-            send_kwargs["embed"] = ui.build_embed()
-
-        panel_message = await channel.send(**send_kwargs)
-        _panel_view = panel_message.view if hasattr(panel_message, "view") else None
-        if _panel_view is None:
-            _panel_view = ui.MainControlView()
+        view = ui.MainControlView().sync_state()
+        panel_message = await channel.send(
+            view=view,
+            embed=None if core.PANEL_HIDDEN else ui.build_embed(),
+            silent=True,
+        )
+        _panel_view = view
+        _last_panel_state_signature = _build_panel_state_signature()
+        _last_panel_edit_at = time.monotonic()
 
         await cleanup_old_panels(channel, keep_message_id=panel_message.id, limit=25)
 
 
 async def update_panel() -> None:
-    global panel_message, _panel_view
+    global panel_message, _panel_view, _last_panel_state_signature, _last_panel_edit_at
 
-    if not panel_message:
+    if repost_lock is None:
+        return
+
+    need_repost = False
+
+    async with repost_lock:
+        if panel_message is None:
+            need_repost = True
+        else:
+            if _panel_view is None:
+                _panel_view = ui.MainControlView()
+
+            next_signature = _build_panel_state_signature()
+            if next_signature == _last_panel_state_signature:
+                return
+
+            remaining = PANEL_EDIT_MIN_INTERVAL_SECONDS - (time.monotonic() - _last_panel_edit_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+            try:
+                synced_view = _panel_view.sync_state()
+                if core.PANEL_HIDDEN:
+                    await panel_message.edit(
+                        view=synced_view,
+                        embed=None,
+                        attachments=[],
+                    )
+                else:
+                    await panel_message.edit(
+                        view=synced_view,
+                        embed=ui.build_embed(),
+                    )
+                _last_panel_state_signature = next_signature
+                _last_panel_edit_at = time.monotonic()
+                return
+            except discord.NotFound:
+                core.log.info("Panel message not found during update — reposting")
+                panel_message = None
+                _panel_view = None
+                _last_panel_state_signature = None
+                need_repost = True
+            except discord.HTTPException as e:
+                core.log.warning("update_panel HTTP error: %s", e)
+                return
+
+    if need_repost:
         try:
             channel = await get_tv_channel()
             await repost_panel(channel)
         except Exception as e:
             core.log.warning("update_panel: could not repost missing panel: %s", e)
-        return
-
-    if _panel_view is None:
-        _panel_view = ui.MainControlView()
-
-    try:
-        edit_kwargs = {
-            "view": _panel_view.sync_state(),
-        }
-        if core.PANEL_HIDDEN:
-            edit_kwargs["embeds"] = []
-        else:
-            edit_kwargs["embed"] = ui.build_embed()
-
-        await panel_message.edit(**edit_kwargs)
-    except discord.NotFound:
-        core.log.info("Panel message not found during update — reposting")
-        panel_message = None
-        _panel_view = None
-        try:
-            channel = await get_tv_channel()
-            await repost_panel(channel)
-        except Exception as e:
-            core.log.warning("update_panel: repost after NotFound failed: %s", e)
-    except discord.HTTPException as e:
-        core.log.warning("update_panel HTTP error: %s", e)
 
 
 def wire_modules() -> None:
@@ -165,15 +252,83 @@ async def playback_watchdog() -> None:
             core.log.error("[Watchdog] Unhandled exception: %s", e, exc_info=True)
 
 
+async def _restore_stream_state(state: dict) -> None:
+    stream_category = state.get("stream_category", "")
+    stream_name = state.get("stream_name", "")
+    stream_original_url = state.get("stream_original_url", "")
+    stream_url = state.get("stream_url", "")
+    stream_source_type = state.get("stream_source_type", "")
+    saved_volume = state.get("volume", 70)
+    saved_shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
+
+    stream = core.get_stream_by_name(stream_category, stream_name) if stream_category and stream_name else None
+
+    core.tv.shuffle_mode = saved_shuffle_mode
+    core.tv.set_volume(saved_volume)
+
+    restore_category = stream_category or core.USER_STREAMS_CATEGORY
+    restore_name = stream_name or (stream.get("name") if stream else "Restored Stream")
+    restore_url = stream_original_url or stream_url or (stream.get("url") if stream else "")
+    restore_source_type = stream_source_type or (stream.get("source_type", "") if stream else "")
+
+    if restore_name and restore_url:
+        async with core.player_lock:
+            core.tv.play_stream(restore_category, restore_name, restore_url, restore_source_type)
+            core.tv.set_volume(saved_volume)
+        core.log_history(
+            f"Stream · {restore_category}",
+            restore_name,
+            0,
+            "restore",
+            user="Auto",
+            stream_url=restore_url,
+            stream_original_url=restore_url,
+            stream_source_type=restore_source_type,
+            stream_category=restore_category,
+        )
+
+
+async def _restore_show_state(state: dict, shows: dict) -> None:
+    show_name = state.get("show")
+    episode_index = state.get("episode", 0)
+    position_ms = state.get("position_ms", 0)
+    saved_volume = state.get("volume", 70)
+    saved_shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
+
+    if not show_name or show_name not in shows:
+        core.tv.shuffle_mode = saved_shuffle_mode
+        core.tv.set_volume(saved_volume)
+        return
+
+    episodes = shows[show_name]
+    episode_index = max(0, min(episode_index, len(episodes) - 1))
+
+    async with core.player_lock:
+        core.tv.shuffle_mode = saved_shuffle_mode
+        core.tv.load_show(show_name, episodes, start_index=episode_index)
+        core.tv.set_volume(saved_volume)
+
+    if position_ms > 0:
+        core.tv.restore_position(position_ms)
+
+    core.log_history(
+        show_name,
+        episodes[episode_index].stem,
+        episode_index,
+        "restore",
+        user="Auto",
+    )
+
+
 @bot.event
 async def on_ready() -> None:
-    global repost_lock
-    repost_lock = asyncio.Lock()
-    global _ready_called, _watchdog_task
+    global repost_lock, _ready_called, _watchdog_task
 
     if _ready_called:
         return
     _ready_called = True
+
+    repost_lock = asyncio.Lock()
 
     core.log.info("Logged in as %s (%s)", bot.user, bot.user.id)
 
@@ -184,76 +339,20 @@ async def on_ready() -> None:
     core.load_shows_cache()
     core.load_streams_cache()
     core.load_queue()
+    core.schedule_prefetch_for_existing_queue()
 
     channel = await get_tv_channel()
-
     await cleanup_old_panels(channel)
 
     state = core.load_state()
     shows = core.get_shows()
 
-    media_kind = state.get("media_kind", core.MEDIA_KIND_SHOW)
-    show_name = state.get("show")
-    episode_index = state.get("episode", 0)
-    position_ms = state.get("position_ms", 0)
-    saved_volume = state.get("volume", 70)
-    saved_shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
     core.PANEL_HIDDEN = state.get("panel_hidden", False)
 
-    if media_kind == core.MEDIA_KIND_STREAM:
-        stream_category = state.get("stream_category", "")
-        stream_name = state.get("stream_name", "")
-        stream_original_url = state.get("stream_original_url", "")
-        stream_url = state.get("stream_url", "")
-        stream_source_type = state.get("stream_source_type", "")
-        stream = core.get_stream_by_name(stream_category, stream_name) if stream_category and stream_name else None
-
-        core.tv.shuffle_mode = saved_shuffle_mode
-        core.tv.set_volume(saved_volume)
-
-        restore_category = stream_category or core.USER_STREAMS_CATEGORY
-        restore_name = stream_name or (stream.get("name") if stream else "Restored Stream")
-        restore_url = stream_original_url or stream_url or (stream.get("url") if stream else "")
-        restore_source_type = stream_source_type or (stream.get("source_type", "") if stream else "")
-
-        if restore_name and restore_url:
-            async with core.player_lock:
-                core.tv.play_stream(restore_category, restore_name, restore_url, restore_source_type)
-                core.tv.set_volume(saved_volume)
-            core.log_history(
-                f"Stream · {restore_category}",
-                restore_name,
-                0,
-                "restore",
-                user="Auto",
-                stream_url=restore_url,
-                stream_original_url=restore_url,
-                stream_source_type=restore_source_type,
-                stream_category=restore_category,
-            )
-    elif show_name and show_name in shows:
-        episodes = shows[show_name]
-        episode_index = max(0, min(episode_index, len(episodes) - 1))
-
-        async with core.player_lock:
-            core.tv.shuffle_mode = saved_shuffle_mode
-            core.tv.load_show(show_name, episodes, start_index=episode_index)
-            core.tv.set_volume(saved_volume)
-
-        if position_ms > 0:
-            core.tv.restore_position(position_ms)
-
-        ep_name = episodes[episode_index].stem
-        core.log_history(
-            show_name,
-            ep_name,
-            episode_index,
-            "restore",
-            user="Auto",
-        )
+    if state.get("media_kind", core.MEDIA_KIND_SHOW) == core.MEDIA_KIND_STREAM:
+        await _restore_stream_state(state)
     else:
-        core.tv.shuffle_mode = saved_shuffle_mode
-        core.tv.set_volume(saved_volume)
+        await _restore_show_state(state, shows)
 
     await repost_panel(channel)
 
@@ -263,7 +362,7 @@ async def on_ready() -> None:
 
 @bot.event
 async def on_message(message: discord.Message) -> None:
-    if message.author.id == bot.user.id:
+    if bot.user is not None and message.author.id == bot.user.id:
         return
 
     if message.channel.id == core.TV_CHANNEL_ID:
@@ -281,8 +380,6 @@ async def on_error(event: str, *args, **kwargs) -> None:
 
 
 def main() -> None:
-    wire_modules()
-
     if not core.BOT_TOKEN:
         raise RuntimeError(
             "BOT_TOKEN is empty. Set TV_BOT_TOKEN in your environment "

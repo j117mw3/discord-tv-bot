@@ -12,15 +12,19 @@ import subprocess
 import sys
 import importlib.util
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeAlias
 from urllib.parse import urlparse
 
 import discord
 import vlc
 
-on_update_panel: Optional[Callable[[], Awaitable[None]]] = None
-on_repost_panel: Optional[Callable[[discord.abc.Messageable], Awaitable[None]]] = None
-on_get_tv_channel: Optional[Callable[[], Awaitable[discord.abc.Messageable]]] = None
+PanelUpdateCallback: TypeAlias = Callable[[], Awaitable[None]]
+PanelRepostCallback: TypeAlias = Callable[[discord.abc.Messageable], Awaitable[None]]
+GetTVChannelCallback: TypeAlias = Callable[[], Awaitable[discord.abc.Messageable]]
+
+on_update_panel: Optional[PanelUpdateCallback] = None
+on_repost_panel: Optional[PanelRepostCallback] = None
+on_get_tv_channel: Optional[GetTVChannelCallback] = None
 
 
 async def _update_panel_safe() -> None:
@@ -71,6 +75,8 @@ HISTORY_DISPLAY = 10
 HISTORY_ITEMS_PER_PAGE = 5
 NAV_GUARD_SECONDS = 6
 VLC_END_GRACE_SECONDS = 1.0
+STREAM_END_IGNORE_SECONDS = 4.0
+STREAM_END_MIN_PROGRESS_MS = 3_000
 PANEL_EMBED_TITLE_PREFIX = "📺"
 SHUFFLE_OFF = "off"
 SHUFFLE_EPISODES = "episodes"
@@ -79,7 +85,6 @@ VALID_SHUFFLE_MODES = {SHUFFLE_OFF, SHUFFLE_EPISODES, SHUFFLE_SHOWS}
 PANEL_HIDDEN = False
 MEDIA_KIND_SHOW = "show"
 MEDIA_KIND_STREAM = "stream"
-
 STREAM_SOURCE_DIRECT = "direct"
 STREAM_SOURCE_YOUTUBE = "youtube"
 USER_STREAMS_CATEGORY = "Submitted Stream"
@@ -87,21 +92,19 @@ YTDLP_TIMEOUT_SECONDS = 45
 YOUTUBE_MAX_HEIGHT = 1080
 YOUTUBE_FALLBACK_HEIGHT = 720
 STREAM_TITLE_PANEL_LIMIT = 38
+STREAM_LOADING_TITLE = "Loading Stream"
 LAST_YTDLP_AUTH_ERROR = ""
 LAST_YTDLP_COOKIE_SOURCE = ""
 YTDLP_AUTH_NEEDED = False
-
 YTDLP_COOKIES_TXT_CANDIDATES = [
     "cookies.txt",
 ]
 YTDLP_LOGGED_COOKIES_FILE = ""
-
 ARTWORK_NAMES = [
     "poster.jpg", "poster.png", "folder.jpg", "folder.png",
     "banner.jpg", "banner.png", "fanart.jpg", "fanart.png",
     "show.jpg", "show.png",
 ]
-
 IGNORED_EXTENSIONS = {
     ".srt", ".sub", ".ass", ".ssa", ".vtt", ".idx", ".sup",
     ".pgs", ".usf", ".smi", ".mpl", ".dks",
@@ -109,7 +112,6 @@ IGNORED_EXTENSIONS = {
     ".tbn", ".webp", ".bmp", ".ico",
     ".db", ".ini", ".sfv", ".md5", ".nzb", ".tmp",
 }
-
 TRIGGER_LABELS: Dict[str, str] = {
     "selected": "picked",
     "skipped": "skipped to",
@@ -122,7 +124,6 @@ TRIGGER_LABELS: Dict[str, str] = {
     "stream:selected": "played stream",
     "stream:history": "replayed stream from history",
 }
-
 
 def _natural_key(name: str) -> List[object]:
     return [
@@ -388,6 +389,22 @@ def load_queue() -> None:
         with open(QUEUE_FILE, encoding="utf-8") as f:
             data = json.load(f)
         play_queue = data if isinstance(data, list) else []
+        changed = False
+        for item in play_queue:
+            if not isinstance(item, dict):
+                continue
+            if item.get("media_kind") == MEDIA_KIND_STREAM:
+                if not item.get("queue_id"):
+                    item["queue_id"] = f"stream-{time.time_ns()}-{random.randint(1000, 9999)}"
+                    changed = True
+                if not item.get("stream_original_url") and item.get("stream_url"):
+                    item["stream_original_url"] = item.get("stream_url")
+                    changed = True
+                if item.get("stream_source_type") == STREAM_SOURCE_YOUTUBE and not item.get("prefetch_status"):
+                    item["prefetch_status"] = "pending"
+                    changed = True
+        if changed:
+            save_queue()
         if play_queue:
             log.info("TV queue restored — %d item(s)", len(play_queue))
     except Exception:
@@ -407,6 +424,7 @@ def save_queue() -> None:
 def add_to_queue(show_name: str, episode_index: int, episode_name: str, added_by: str) -> None:
     play_queue.append(
         {
+            "media_kind": MEDIA_KIND_SHOW,
             "show_name": show_name,
             "episode_index": episode_index,
             "episode_name": episode_name,
@@ -424,17 +442,74 @@ def add_to_queue(show_name: str, episode_index: int, episode_name: str, added_by
     )
 
 
+def add_stream_to_queue(
+    stream_name: str,
+    stream_url: str,
+    added_by: str,
+    stream_category: str = USER_STREAMS_CATEGORY,
+    stream_source_type: str = "",
+) -> Dict[str, Any]:
+    normalized_source_type = str(stream_source_type or "").strip().lower()
+    if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE}:
+        normalized_source_type = STREAM_SOURCE_YOUTUBE if is_youtube_url(stream_url) else STREAM_SOURCE_DIRECT
+
+    item: Dict[str, Any] = {
+        "queue_id": f"stream-{time.time_ns()}",
+        "media_kind": MEDIA_KIND_STREAM,
+        "stream_name": str(stream_name or "Queued Stream").strip() or "Queued Stream",
+        "stream_url": stream_url,
+        "stream_original_url": stream_url,
+        "stream_category": str(stream_category or USER_STREAMS_CATEGORY).strip() or USER_STREAMS_CATEGORY,
+        "stream_source_type": normalized_source_type,
+        "added_by": added_by,
+        "added_at": time.time(),
+        "prefetch_status": "pending" if normalized_source_type == STREAM_SOURCE_YOUTUBE else "ready",
+    }
+
+    play_queue.append(item)
+    save_queue()
+    log.info(
+        "Stream queued: %s (%s) by %s — queue size: %d",
+        stream_name,
+        normalized_source_type,
+        added_by,
+        len(play_queue),
+    )
+    return item
+
+
 def build_queue_embed() -> discord.Embed:
     if not play_queue:
-        desc = "The queue is empty.\nBrowse the library to add shows!"
+        desc = "The queue is empty.\nBrowse the library to add shows or submit streams!"
     else:
         lines = []
         for i, item in enumerate(play_queue, 1):
-            lines.append(
-                f"**{i}.** {item['show_name']}  ·  Ep {item['episode_index'] + 1}: "
-                f"{item['episode_name'][:35]}\n"
-                f"↳ added by {item['added_by']}"
-            )
+            kind = item.get("media_kind", MEDIA_KIND_SHOW)
+            added_by = item.get("added_by", "Unknown")
+            if kind == MEDIA_KIND_STREAM:
+                stream_name = str(item.get("stream_name") or "Queued Stream")
+                source_type = str(item.get("stream_source_type") or "").lower()
+                source_label = "YouTube" if source_type == STREAM_SOURCE_YOUTUBE else "Direct Stream"
+                stream_category = str(item.get("stream_category") or USER_STREAMS_CATEGORY)
+                prefetch_status = str(item.get("prefetch_status") or "").strip().lower()
+                status_badge = ""
+                if source_type == STREAM_SOURCE_YOUTUBE:
+                    if prefetch_status == "ready":
+                        status_badge = "  ·  ready"
+                    elif prefetch_status in {"pending", "resolving"}:
+                        status_badge = "  ·  resolving"
+                    elif prefetch_status == "error":
+                        status_badge = "  ·  will retry"
+                lines.append(
+                    f"**{i}.** {stream_name[:45]}  ·  {source_label}{status_badge}\n"
+                    f"↳ {stream_category}  ·  added by {added_by}"
+                )
+            else:
+                lines.append(
+                    f"**{i}.** {item['show_name']}  ·  Ep {item['episode_index'] + 1}: "
+                    f"{item['episode_name'][:35]}\n"
+                    f"↳ added by {added_by}"
+                )
         desc = "\n\n".join(lines[:10])
         if len(play_queue) > 10:
             desc += f"\n\n*… and {len(play_queue) - 10} more*"
@@ -443,7 +518,7 @@ def build_queue_embed() -> discord.Embed:
         title=f"📑  Watch Queue  ·  {len(play_queue)} item(s)",
         description=desc,
         color=0x5865F2,
-    ).set_footer(text="Queue auto-loads when the current episode ends")
+    ).set_footer(text="Queue auto-loads when the current show or stream ends")
 
 
 def collect_episodes(show_folder: Path) -> List[Path]:
@@ -835,6 +910,8 @@ def _run_yt_dlp_with_cookie_fallback(
 
 
 _youtube_metadata_cache: Dict[str, Dict[str, str]] = {}
+_queue_prefetch_tasks: Dict[str, asyncio.Task] = {}
+
 
 
 def truncate_stream_title(name: str, limit: int = STREAM_TITLE_PANEL_LIMIT) -> str:
@@ -972,6 +1049,123 @@ def resolve_stream_url(url: str, source_type: str = "") -> Tuple[str, str, Optio
     return url, STREAM_SOURCE_DIRECT, None, {}
 
 
+def _get_queue_item_by_id(queue_id: str) -> Optional[Dict[str, Any]]:
+    for item in play_queue:
+        if isinstance(item, dict) and str(item.get("queue_id") or "") == queue_id:
+            return item
+    return None
+
+
+def _consume_prefetched_stream_data(item: Dict[str, Any]) -> Optional[Tuple[str, str, Optional[str], Dict[str, str]]]:
+    resolved_url = str(item.get("resolved_stream_url") or "").strip()
+    if not resolved_url:
+        return None
+
+    resolved_source_type = str(item.get("resolved_stream_source_type") or item.get("stream_source_type") or STREAM_SOURCE_DIRECT).strip().lower()
+    resolved_audio_url = str(item.get("resolved_audio_url") or "").strip() or None
+    metadata = item.get("resolved_stream_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    return resolved_url, resolved_source_type, resolved_audio_url, dict(metadata)
+
+
+def _apply_prefetched_stream_result(queue_id: str, resolved: Tuple[str, str, Optional[str], Dict[str, str]]) -> bool:
+    item = _get_queue_item_by_id(queue_id)
+    if item is None:
+        return False
+
+    resolved_url, resolved_source_type, resolved_audio_url, metadata = resolved
+    item["resolved_stream_url"] = resolved_url
+    item["resolved_stream_source_type"] = resolved_source_type
+    if resolved_audio_url:
+        item["resolved_audio_url"] = resolved_audio_url
+    else:
+        item.pop("resolved_audio_url", None)
+    item["resolved_stream_metadata"] = dict(metadata or {})
+    item["prefetch_status"] = "ready"
+
+    title = str((metadata or {}).get("title") or "").strip()
+    uploader = str((metadata or {}).get("uploader") or "").strip()
+    if title:
+        item["stream_name"] = title[:100]
+    if uploader:
+        item["stream_category"] = uploader[:100]
+
+    save_queue()
+    return True
+
+
+def _apply_prefetch_error(queue_id: str, error_text: str) -> bool:
+    item = _get_queue_item_by_id(queue_id)
+    if item is None:
+        return False
+
+    item["prefetch_status"] = "error"
+    item["prefetch_error"] = str(error_text or "Unknown yt-dlp error")[:500]
+    save_queue()
+    return True
+
+
+async def _prefetch_queued_stream(queue_id: str) -> None:
+    item = _get_queue_item_by_id(queue_id)
+    if item is None:
+        return
+
+    source_type = str(item.get("stream_source_type") or "").strip().lower()
+    original_url = str(item.get("stream_original_url") or item.get("stream_url") or "").strip()
+    if source_type != STREAM_SOURCE_YOUTUBE or not original_url:
+        return
+
+    item["prefetch_status"] = "resolving"
+    save_queue()
+
+    try:
+        resolved = await asyncio.to_thread(resolve_stream_url, original_url, source_type)
+    except Exception as e:
+        log.warning("[Queue Prefetch] Failed for %s: %s", original_url, e)
+        _apply_prefetch_error(queue_id, str(e))
+        return
+    finally:
+        _queue_prefetch_tasks.pop(queue_id, None)
+
+    if _apply_prefetched_stream_result(queue_id, resolved):
+        log.info("[Queue Prefetch] Ready: %s", original_url)
+
+
+def schedule_queue_stream_prefetch(item: Optional[Dict[str, Any]]) -> None:
+    if not isinstance(item, dict):
+        return
+
+    queue_id = str(item.get("queue_id") or "").strip()
+    source_type = str(item.get("stream_source_type") or "").strip().lower()
+    if not queue_id or source_type != STREAM_SOURCE_YOUTUBE:
+        return
+    if _consume_prefetched_stream_data(item) is not None:
+        item["prefetch_status"] = "ready"
+        save_queue()
+        return
+    if queue_id in _queue_prefetch_tasks and not _queue_prefetch_tasks[queue_id].done():
+        return
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = getattr(tv, "_loop", None)
+
+    if loop is None:
+        return
+
+    task = loop.create_task(_prefetch_queued_stream(queue_id))
+    _queue_prefetch_tasks[queue_id] = task
+
+
+def schedule_prefetch_for_existing_queue() -> None:
+    for item in play_queue:
+        if isinstance(item, dict) and item.get("media_kind") == MEDIA_KIND_STREAM:
+            schedule_queue_stream_prefetch(item)
+
+
 player_lock = asyncio.Lock()
 
 
@@ -1007,6 +1201,8 @@ class TVPlayer:
         self._last_playing_evt_time: float = 0.0
         self._started_playback: bool = False
         self._restore_task: Optional[asyncio.Task] = None
+        self._stream_started_at: float = 0.0
+        self._ignore_stream_end_until: float = 0.0
         self._recreate_player(stream_mode=False)
 
     def _capture_resume_from_current_show(self) -> None:
@@ -1072,6 +1268,8 @@ class TVPlayer:
 
         log_history(show_name, episodes[ep_index].stem, ep_index, "restore", user="Auto")
         self._clear_resume_state()
+        self._stream_started_at = 0.0
+        self._ignore_stream_end_until = 0.0
         save_state(self)
         return True
 
@@ -1246,36 +1444,180 @@ class TVPlayer:
         save_state(self)
 
         if play_queue and self.shuffle_mode == SHUFFLE_OFF:
-            next_item = play_queue.pop(0)
-            save_queue()
-
-            q_show = next_item["show_name"]
-            q_ep = next_item["episode_index"]
-            q_user = next_item.get("added_by", "Auto")
-
-            if q_show in shows:
-                log.info("[Queue] Loading on ep transition: %s ep %d", q_show, q_ep + 1)
-                async with player_lock:
-                    self.load_show(q_show, shows[q_show], start_index=q_ep)
-                log_history(q_show, shows[q_show][q_ep].stem, q_ep, "auto:queue", user=q_user)
+            if await self._play_next_queue_item():
                 channel = await _get_tv_channel_safe()
                 await _repost_panel_safe(channel)
                 return
-            else:
-                log.warning("[Queue] '%s' not in library — skipping", q_show)
 
         await _update_panel_safe()
+
+    async def _play_queue_item(self, item: Dict[str, Any]) -> bool:
+        kind = str(item.get("media_kind") or MEDIA_KIND_SHOW)
+        user = str(item.get("added_by") or "Auto")
+
+        if kind == MEDIA_KIND_STREAM:
+            stream_name = str(item.get("stream_name") or "Queued Stream").strip() or "Queued Stream"
+            stream_url = str(item.get("stream_original_url") or item.get("stream_url") or "").strip()
+            stream_category = str(item.get("stream_category") or USER_STREAMS_CATEGORY).strip() or USER_STREAMS_CATEGORY
+            source_type = str(item.get("stream_source_type") or "").strip().lower()
+
+            if not stream_url:
+                log.warning("[Queue] Skipping queued stream with no URL: %s", stream_name)
+                return False
+
+            prefetched = _consume_prefetched_stream_data(item)
+            if prefetched is None and source_type == STREAM_SOURCE_YOUTUBE:
+                queue_id = str(item.get("queue_id") or "").strip()
+                if queue_id:
+                    task = _queue_prefetch_tasks.get(queue_id)
+                    if task is not None and not task.done():
+                        try:
+                            await task
+                        except Exception:
+                            pass
+                    prefetched = _consume_prefetched_stream_data(item)
+
+            log.info("[Queue] Loading stream: %s (%s)", stream_name, source_type or "auto")
+
+            async with player_lock:
+                self.begin_stream_loading(stream_category, stream_name, stream_url, source_type)
+
+            await _update_panel_safe()
+
+            async with player_lock:
+                await asyncio.to_thread(self.play_stream, stream_category, stream_name, stream_url, source_type, prefetched)
+
+            played_name = self.current_stream_title or self.current_stream_name or stream_name
+            played_category = self.current_stream_category or stream_category
+            played_source_type = self.current_stream_source_type or source_type
+            played_url = self.current_stream_original_url or stream_url
+
+            log_history(
+                f"Stream · {played_category}",
+                played_name,
+                0,
+                "auto:queue",
+                user=user,
+                stream_url=played_url,
+                stream_original_url=played_url,
+                stream_source_type=played_source_type,
+                stream_category=played_category,
+                stream_title=self.current_stream_title or played_name,
+                stream_uploader=self.current_stream_uploader or played_category,
+            )
+            return True
+
+        q_show = item.get("show_name")
+        q_ep = int(item.get("episode_index", 0))
+        shows = get_shows()
+
+        if q_show not in shows:
+            log.warning("[Queue] '%s' not in library — skipping", q_show)
+            return False
+
+        episodes = shows[q_show]
+        if not episodes:
+            log.warning("[Queue] '%s' has no episodes — skipping", q_show)
+            return False
+
+        q_ep = max(0, min(q_ep, len(episodes) - 1))
+        log.info("[Queue] Loading show from queue: %s ep %d", q_show, q_ep + 1)
+
+        async with player_lock:
+            self.load_show(q_show, episodes, start_index=q_ep)
+
+        log_history(q_show, episodes[q_ep].stem, q_ep, "auto:queue", user=user)
+        return True
+
+    async def _play_next_queue_item(self, *, resume_previous: bool = False) -> bool:
+        while play_queue:
+            next_item = play_queue.pop(0)
+            save_queue()
+
+            try:
+                played = await self._play_queue_item(next_item)
+            except Exception as e:
+                log.warning("[Queue] Failed to play queued item: %s", e)
+                played = False
+
+            if played:
+                return True
+
+        if resume_previous:
+            return await self._resume_previous_local_video()
+
+        return False
+
+    async def stop_stream(self) -> bool:
+        if self.current_media_kind != MEDIA_KIND_STREAM:
+            return False
+
+        try:
+            async with player_lock:
+                self.player.stop()
+        except Exception:
+            pass
+
+        self._stream_started_at = 0.0
+        self._ignore_stream_end_until = 0.0
+        self.last_error = None
+
+        if await self._play_next_queue_item(resume_previous=True):
+            channel = await _get_tv_channel_safe()
+            await _repost_panel_safe(channel)
+            return True
+
+        self.current_media_kind = MEDIA_KIND_SHOW
+        self.current_show = None
+        self.current_stream_category = None
+        self.current_stream_name = None
+        self.current_stream_title = None
+        self.current_stream_uploader = None
+        self.current_stream_url = None
+        self.current_stream_original_url = None
+        self.current_stream_source_type = STREAM_SOURCE_DIRECT
+        self.episodes = []
+        self.current_index = 0
+        save_state(self)
+        return True
+
+    def _should_ignore_stream_end(self) -> bool:
+        if self.current_media_kind != MEDIA_KIND_STREAM:
+            return False
+
+        now = time.monotonic()
+        if now < self._ignore_stream_end_until:
+            log.info("[Stream] Ignoring early end event during startup grace window")
+            return True
+
+        try:
+            pos_ms = self.get_time_ms()
+        except Exception:
+            pos_ms = 0
+
+        if not self._started_playback and pos_ms <= 0:
+            log.info("[Stream] Ignoring end event before stream playback actually started")
+            return True
+
+        if pos_ms < STREAM_END_MIN_PROGRESS_MS and (now - self._stream_started_at) < STREAM_END_IGNORE_SECONDS:
+            log.info("[Stream] Ignoring suspicious early end event at %s", format_ms(pos_ms))
+            return True
+
+        return False
 
     async def _handle_end_reached(self) -> None:
         await asyncio.sleep(VLC_END_GRACE_SECONDS)
 
         if self.current_media_kind == MEDIA_KIND_STREAM:
-            if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
-                resumed = await self._resume_previous_local_video()
-                if resumed:
-                    channel = await _get_tv_channel_safe()
-                    await _repost_panel_safe(channel)
-                    return
+            if self._should_ignore_stream_end():
+                await _update_panel_safe()
+                return
+
+            if await self._play_next_queue_item(resume_previous=self.current_stream_source_type == STREAM_SOURCE_YOUTUBE):
+                channel = await _get_tv_channel_safe()
+                await _repost_panel_safe(channel)
+                return
+
             await _update_panel_safe()
             return
 
@@ -1308,28 +1650,16 @@ class TVPlayer:
 
         else:
             if play_queue:
-                next_item = play_queue.pop(0)
-                save_queue()
-
-                q_show = next_item["show_name"]
-                q_ep = next_item["episode_index"]
-                q_user = next_item.get("added_by", "Auto")
-
-                if q_show in shows:
+                if not await self._play_next_queue_item() and self.current_show in shows:
                     async with player_lock:
-                        self.load_show(q_show, shows[q_show], start_index=q_ep)
-                    log_history(q_show, shows[q_show][q_ep].stem, q_ep, "auto:queue", user=q_user)
-                else:
-                    if self.current_show in shows:
-                        async with player_lock:
-                            self.load_show(self.current_show, shows[self.current_show], start_index=0)
-                        log_history(
-                            self.current_show,
-                            shows[self.current_show][0].stem,
-                            0,
-                            "auto:ended",
-                            user="Auto",
-                        )
+                        self.load_show(self.current_show, shows[self.current_show], start_index=0)
+                    log_history(
+                        self.current_show,
+                        shows[self.current_show][0].stem,
+                        0,
+                        "auto:ended",
+                        user="Auto",
+                    )
             elif self.current_show in shows:
                 async with player_lock:
                     self.load_show(self.current_show, shows[self.current_show], start_index=0)
@@ -1491,6 +1821,8 @@ class TVPlayer:
         self.current_stream_url = None
         self.current_stream_original_url = None
         self.current_stream_source_type = STREAM_SOURCE_DIRECT
+        self._stream_started_at = 0.0
+        self._ignore_stream_end_until = 0.0
         self.last_error = None
         self._started_playback = False
         self.current_index = max(0, min(index, len(self.episodes) - 1))
@@ -1554,7 +1886,7 @@ class TVPlayer:
             self.last_error = str(e)
             log.error("load_show failed: %s", e)
 
-    def play_stream(
+    def begin_stream_loading(
         self,
         category: str,
         stream_name: str,
@@ -1563,12 +1895,51 @@ class TVPlayer:
     ) -> None:
         if self.current_media_kind == MEDIA_KIND_SHOW:
             self._capture_resume_from_current_show()
+
+        display_category = str(category or USER_STREAMS_CATEGORY).strip() or USER_STREAMS_CATEGORY
+        display_name = str(stream_name or STREAM_LOADING_TITLE).strip() or STREAM_LOADING_TITLE
+        normalized_source_type = str(source_type or "").strip().lower()
+        if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE}:
+            normalized_source_type = STREAM_SOURCE_YOUTUBE if is_youtube_url(stream_url) else STREAM_SOURCE_DIRECT
+
+        self.current_media_kind = MEDIA_KIND_STREAM
+        self.current_show = f"Stream · {STREAM_LOADING_TITLE}"
+        self.current_stream_category = display_category
+        self.current_stream_name = STREAM_LOADING_TITLE
+        self.current_stream_title = STREAM_LOADING_TITLE
+        self.current_stream_uploader = display_category
+        self.current_stream_url = None
+        self.current_stream_original_url = stream_url
+        self.current_stream_source_type = normalized_source_type
+        self.last_error = None
+        self._vlc_advanced = False
+        self._started_playback = False
+        self._stream_started_at = 0.0
+        self._ignore_stream_end_until = 0.0
+        self.episodes = []
+        self.current_index = 0
+        self._stamp_nav()
+        save_state(self)
+
+    def play_stream(
+        self,
+        category: str,
+        stream_name: str,
+        stream_url: str,
+        source_type: str = "",
+        prefetched: Optional[Tuple[str, str, Optional[str], Dict[str, str]]] = None,
+    ) -> None:
+        if self.current_media_kind == MEDIA_KIND_SHOW:
+            self._capture_resume_from_current_show()
         self.last_error = None
         self._vlc_advanced = False
         self._started_playback = False
 
         try:
-            resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = resolve_stream_url(stream_url, source_type)
+            if prefetched is not None:
+                resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = prefetched
+            else:
+                resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = resolve_stream_url(stream_url, source_type)
 
             self._recreate_player(stream_mode=True)
 
@@ -1601,6 +1972,8 @@ class TVPlayer:
             self.current_stream_url = resolved_url
             self.current_stream_original_url = stream_url
             self.current_stream_source_type = resolved_source_type
+            self._stream_started_at = time.monotonic()
+            self._ignore_stream_end_until = self._stream_started_at + STREAM_END_IGNORE_SECONDS
             self.episodes = []
             self.current_index = 0
             self._stamp_nav()
