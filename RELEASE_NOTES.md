@@ -1,8 +1,8 @@
-# 9.0.11 - YouTube playback fixes
+# 9.0.12 - Rumble playback recovery
 
 ### Fixed
 
-- Improves YouTube playback startup, source handling, and recovery.
+- Improves Rumble source resolution and playback recovery.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.

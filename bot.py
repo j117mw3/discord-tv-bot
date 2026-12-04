@@ -300,6 +300,7 @@ def _build_panel_state_signature() -> tuple:
         tuple(core.tv.youtube_feature_status()),
         _panel_progress_bucket(),
         core.tv.last_error,
+        core.tv.rumble_loading,
         _queue_state_signature(),
     )
 
@@ -517,6 +518,15 @@ async def _restore_stream_state(state: dict) -> None:
     restore_source_type = stream_source_type or (stream.get("source_type", "") if stream else "")
 
     if restore_name and restore_url:
+        if core.rumble_media.handles(restore_url):
+            try:
+                playback = await core.tv.start_rumble(restore_category, restore_name, restore_url)
+            except core.rumble_media.RumbleError as exc:
+                core.log.warning("Saved Rumble playback could not be restored: %s", exc)
+                return
+            core.tv.log_rumble_start(restore_category, restore_name, restore_url, playback, "restore")
+            return
+
         try:
             async with core.player_lock:
                 await asyncio.to_thread(

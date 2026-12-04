@@ -122,6 +122,9 @@ def _is_stream_busy() -> bool:
     if tv is None:
         return False
 
+    if getattr(tv, "rumble_loading", False):
+        return True
+
     if getattr(tv, "current_media_kind", None) != getattr(core, "MEDIA_KIND_STREAM", "stream"):
         return False
 
@@ -939,38 +942,48 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
                 asyncio.create_task(_delete_original_response_later(inter))
                 return
 
-            async with core.player_lock:
-                core.tv.begin_stream_loading(
+            if core.rumble_media.handles(stream_url):
+                await inter.edit_original_response(
+                    embed=discord.Embed(title="Loading Rumble", color=COLOR_INFO),
+                    view=View(), attachments=[],
+                )
+                playback = await core.tv.start_rumble(stream_category, ep_name, stream_url)
+                core.tv.log_rumble_start(stream_category, ep_name, stream_url, playback,
+                                         "stream:history", inter.user.display_name)
+                ep_name = playback.title or ep_name
+            else:
+                async with core.player_lock:
+                    core.tv.begin_stream_loading(
+                        stream_category,
+                        ep_name,
+                        stream_url,
+                        stream_source_type,
+                    )
+
+                await _release_stream_start_reservation()
+                reserved = False
+
+                if update_panel is not None:
+                    await update_panel()
+
+                await _play_stream_async(
                     stream_category,
                     ep_name,
                     stream_url,
                     stream_source_type,
                 )
 
-            await _release_stream_start_reservation()
-            reserved = False
-
-            if update_panel is not None:
-                await update_panel()
-
-            await _play_stream_async(
-                stream_category,
-                ep_name,
-                stream_url,
-                stream_source_type,
-            )
-
-            core.log_history(
-                f"Stream · {stream_category}",
-                ep_name,
-                0,
-                "stream:history",
-                user=inter.user.display_name,
-                stream_url=stream_url,
-                stream_original_url=stream_url,
-                stream_source_type=stream_source_type,
-                stream_category=stream_category,
-            )
+                core.log_history(
+                    f"Stream · {stream_category}",
+                    ep_name,
+                    0,
+                    "stream:history",
+                    user=inter.user.display_name,
+                    stream_url=stream_url,
+                    stream_original_url=stream_url,
+                    stream_source_type=stream_source_type,
+                    stream_category=stream_category,
+                )
 
             await inter.edit_original_response(
                 embed=discord.Embed(
@@ -987,10 +1000,15 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
                 channel = await get_tv_channel()
                 await repost_panel(channel)
             return
-        except Exception:
+        except core.rumble_media.RumbleError as exc:
+            await inter.edit_original_response(
+                embed=discord.Embed(title="Rumble playback unavailable", description=str(exc), color=COLOR_ERROR),
+                view=View(), attachments=[],
+            )
+            return
+        finally:
             if reserved:
                 await _release_stream_start_reservation()
-            raise
 
     show_name = _history_entry_show_name(entry)
     ep_index = _history_entry_episode_index(entry)
@@ -1138,6 +1156,10 @@ def build_embed() -> discord.Embed:
             description="Nothing playing — use the **Shows** menu to get started.",
             color=COLOR_INFO,
         )
+        if core.tv.rumble_loading:
+            e.description = "Loading Rumble"
+        elif core.tv.last_error:
+            e.add_field(name="Playback error", value=core.tv.last_error[:200], inline=False)
         e.set_footer(text=core.library_stats())
         return e
 
@@ -1158,6 +1180,8 @@ def build_embed() -> discord.Embed:
     status = "⏸  Paused" if paused else "▶  Playing"
     if is_stream and (core.tv.current_stream_title == core.STREAM_LOADING_TITLE or core.tv.current_stream_name == core.STREAM_LOADING_TITLE):
         status = "⏳  Loading"
+    if core.tv._rumble_startup_token == core.tv._playback_token:
+        status = "⏳  Loading Rumble"
     stremio_state = core.tv.submitted_stremio_state()
     if stremio_state is not None and status != "⏳  Loading":
         status = {
@@ -1199,6 +1223,8 @@ def build_embed() -> discord.Embed:
     )
 
     e.add_field(name="Status", value=status, inline=True)
+    if core.tv.rumble_loading and core.tv._rumble_startup_token != core.tv._playback_token:
+        e.add_field(name="Rumble", value="Loading Rumble", inline=True)
     if is_stream:
         category_name = "Artist" if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify") else "Category"
         e.add_field(name=category_name, value=core.tv.current_stream_category or "Unknown", inline=True)
@@ -1474,6 +1500,17 @@ async def _start_submitted_stream(
     reserved: bool,
     youtube_metadata: Optional[dict[str, str]] = None,
 ) -> tuple[str, str]:
+    if core.rumble_media.handles(url):
+        try:
+            playback = await core.tv.start_rumble(category, name, url)
+            core.tv.log_rumble_start(category, name, url, playback, "stream:selected", added_by)
+        finally:
+            if reserved:
+                await _release_stream_start_reservation()
+        if update_panel is not None:
+            await update_panel()
+        return playback.title or name, core.STREAM_SOURCE_DIRECT
+
     try:
         async with core.player_lock:
             core.tv.begin_stream_loading(category, name, url, source_type)
@@ -1525,6 +1562,8 @@ async def submit_browser_video(url: str, added_by: str, *, source_type: str = co
 
     try:
         await _start_submitted_stream(category, name, url, source_type, added_by, reserved=reserved)
+    except core.rumble_media.RumbleError:
+        raise
     except Exception:
         if core.tv.current_stream_original_url == url and core.tv.last_error:
             if not core.play_queue or not await core.tv._play_next_queue_item(resume_previous=True):
@@ -1831,7 +1870,8 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     )
                 )
 
-            if self.force_play and getattr(core.tv, "current_media_kind", None) == getattr(core, "MEDIA_KIND_STREAM", "stream"):
+            is_rumble = core.rumble_media.handles(play_url)
+            if self.force_play and not is_rumble and core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
                 await core.tv.prepare_for_immediate_stream_replacement()
 
             start_reserved = reserved
@@ -1846,7 +1886,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                 youtube_metadata=play_youtube_metadata,
             )
 
-            pretty_source = _stream_source_label(played_source_type)
+            pretty_source = "Rumble" if is_rumble else _stream_source_label(played_source_type)
 
             if playlist_items:
                 playlist_note = (
@@ -1869,7 +1909,8 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     title="📡  Playing Stream",
                     description=(
                         f"Type: **{pretty_source}**{playlist_note}\n\n"
-                        f"VLC is opening the stream and forcing it to the front/fullscreen."
+                        + ("VLC started playback." if is_rumble else
+                           "VLC is opening the stream and forcing it to the front/fullscreen.")
                     ),
                     color=COLOR_QUEUE,
                 ),
@@ -4213,6 +4254,23 @@ class StreamSelect(Select):
                         collection_url=stream_url_value,
                     )
                 )
+
+            if core.rumble_media.handles(play_url):
+                start_reserved, reserved = reserved, False
+                try:
+                    played_name, _ = await _start_submitted_stream(
+                        play_category, play_name, play_url, source_type,
+                        inter.user.display_name, reserved=start_reserved,
+                    )
+                except core.rumble_media.RumbleError as exc:
+                    await _edit_original_stream_notice(inter, discord.Embed(
+                        title="Rumble playback unavailable", description=str(exc), color=COLOR_ERROR,
+                    ))
+                    return
+                await _edit_original_stream_notice(inter, discord.Embed(
+                    title="Playing Rumble", description=played_name, color=COLOR_QUEUE,
+                ))
+                return
 
             async with core.player_lock:
                 core.tv.begin_stream_loading(

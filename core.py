@@ -22,6 +22,7 @@ import discord
 import vlc
 
 import gf2_media
+import rumble_media
 import tv_settings
 from tv_audio import StreamGain
 from tv_overlays import source_for, youtube_id
@@ -3415,6 +3416,9 @@ class TVPlayer:
         self._audio_check_task = None
         self._audio_check_complete = False
         self._playback_token: int = 0
+        self._rumble_request = 0
+        self._rumble_startup_token = None
+        self.rumble_loading = False
         self._stremio_completion_token: Optional[int] = None
         self._last_error_handled_token: int = -1
         self._local_error_attempts: Dict[str, Tuple[int, float]] = {}
@@ -4228,6 +4232,7 @@ class TVPlayer:
 
     async def stop_everything(self, *, clear_queue_items: bool = True) -> bool:
         """Hard stop: stop playback, close Spotify/karaoke, clear queue, and go idle."""
+        self._cancel_rumble_request()
         if clear_queue_items:
             clear_queue(cancel_prefetch=True)
         else:
@@ -4633,13 +4638,14 @@ class TVPlayer:
 
     def _on_vlc_end_reached(self, event, playback_token=None) -> None:
         token = self._playback_token if playback_token is None else playback_token
-        if token != self._playback_token or self._backward_seek_pending:
+        if token != self._playback_token or token == self._rumble_startup_token or self._backward_seek_pending:
             return
         self._dispatch(self._handle_end_reached(token, self._backward_seek_generation))
 
     def _on_vlc_error(self, event, playback_token=None) -> None:
         token = self._playback_token if playback_token is None else playback_token
-        self._dispatch(self._handle_error(token))
+        if token != self._rumble_startup_token:
+            self._dispatch(self._handle_error(token))
 
     def _on_vlc_length_changed(self, event) -> None:
         self._dispatch(_update_panel_safe())
@@ -4900,6 +4906,11 @@ class TVPlayer:
                 log.warning("[Queue] Skipping queued stream with no URL: %s", stream_name)
                 return False
 
+            if rumble_media.handles(stream_url):
+                playback = await self.start_rumble(stream_category, stream_name, stream_url, recover=False)
+                self.log_rumble_start(stream_category, stream_name, stream_url, playback, "auto:queue", user)
+                return True
+
             prefetched = _consume_prefetched_stream_data(item)
             spotify_prefetched = _consume_prefetched_spotify_data(item)
             youtube_metadata = _youtube_metadata_from_queue_item(item) if source_type == STREAM_SOURCE_YOUTUBE else {}
@@ -4992,6 +5003,12 @@ class TVPlayer:
 
             try:
                 played = await self._play_queue_item(next_item)
+            except rumble_media.Superseded:
+                return True
+            except rumble_media.RumbleError as e:
+                log.warning("[Queue] Rumble playback failed: %s", e)
+                resume_previous = True
+                played = False
             except Exception as e:
                 log.warning("[Queue] Failed to play queued item: %s", e)
                 played = False
@@ -5010,6 +5027,7 @@ class TVPlayer:
 
     async def prepare_for_immediate_stream_replacement(self) -> None:
         """Stop the active stream cleanly without pulling from the queue or resuming a show."""
+        self._cancel_rumble_request()
         if self.current_media_kind != MEDIA_KIND_STREAM:
             return
 
@@ -5099,6 +5117,7 @@ class TVPlayer:
 
     def _cleanup_current_stream_before_stop(self) -> None:
         """Clean stream-only resources before either resuming local media or going idle."""
+        self._cancel_rumble_request()
         was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
 
         self._stop_youtube_remux_bridge()
@@ -6125,6 +6144,85 @@ class TVPlayer:
         self._restart_panel_progress_updates()
         save_state(self)
 
+    def _cancel_rumble_request(self) -> None:
+        self._rumble_request += 1
+        self.rumble_loading = False
+        self._rumble_startup_token = None
+
+    def _rumble_video_state(self, token):
+        with self._vlc_lock:
+            if token != self._playback_token or token != self._rumble_startup_token or self.player is None:
+                raise rumble_media.Superseded("A newer playback request replaced this Rumble selection.")
+            state = self.player.get_state()
+            if state in (vlc.State.Error, vlc.State.Ended):
+                raise rumble_media.RumbleError("VLC could not open the Rumble stream.")
+            return state == vlc.State.Playing and bool(self.player.has_vout())
+
+    async def start_rumble(self, category, name, url, *, recover=True) -> rumble_media.Playback:
+        self._rumble_request += 1
+        request, previous_token = self._rumble_request, self._playback_token
+        self.rumble_loading = True
+        token = None
+        self._dispatch(_update_panel_safe(), "Rumble loading")
+        try:
+            playback = await asyncio.to_thread(rumble_media.resolve, url)
+            async with player_lock:
+                if request != self._rumble_request or previous_token != self._playback_token:
+                    raise rumble_media.Superseded("A newer playback request replaced this Rumble selection.")
+                try:
+                    token = await asyncio.to_thread(self.play_stream, category, name, url,
+                                                    rumble_playback=playback)
+                except Exception as exc:
+                    if self._rumble_startup_token == self._playback_token:
+                        token = self._playback_token
+                    raise rumble_media.RumbleError("VLC could not open the Rumble stream.") from exc
+            deadline = time.monotonic() + STREAM_STARTUP_WATCHDOG_SECONDS
+            while time.monotonic() < deadline:
+                if await asyncio.to_thread(self._rumble_video_state, token):
+                    if token != self._playback_token or token != self._rumble_startup_token:
+                        raise rumble_media.Superseded("A newer playback request replaced this Rumble selection.")
+                    self._rumble_startup_token = None
+                    log.info("[Rumble] VLC started playback")
+                    return playback
+                await asyncio.sleep(0.15)
+            raise rumble_media.RumbleError("VLC did not start the Rumble stream in time.")
+        except rumble_media.Superseded:
+            raise
+        except rumble_media.RumbleError as exc:
+            if token is None and (request != self._rumble_request or previous_token != self._playback_token):
+                raise rumble_media.Superseded("A newer playback request replaced this Rumble selection.") from None
+            if token is not None:
+                async with player_lock:
+                    if token != self._playback_token or token != self._rumble_startup_token:
+                        raise rumble_media.Superseded("A newer playback request replaced this Rumble selection.") from None
+                    self._playback_token += 1
+                    if self.player is not None:
+                        try:
+                            await asyncio.to_thread(self.player.stop)
+                        except Exception:
+                            log.warning("VLC cleanup after failed Rumble startup did not finish", exc_info=True)
+                    resume_online_episode = self.resume_online_episode
+                    self._clear_current_stream_state_after_stop()
+                    self.resume_online_episode = resume_online_episode
+                    self._started_playback = False
+                    self._rumble_startup_token = None
+                    save_state(self)
+                if recover and await self._play_next_queue_item(resume_previous=True):
+                    raise
+            self.last_error = str(exc)
+            raise
+        finally:
+            if request == self._rumble_request:
+                self.rumble_loading = False
+            self._dispatch(_update_panel_safe(), "Rumble startup result")
+
+    @staticmethod
+    def log_rumble_start(category, name, url, playback, trigger, user="Auto") -> None:
+        title = playback.title or name
+        log_history(f"Stream · {category}", title, 0, trigger, user=user,
+                    stream_url=url, stream_original_url=url, stream_source_type=STREAM_SOURCE_DIRECT,
+                    stream_category=category, stream_title=title, stream_uploader=playback.uploader)
+
     def play_stream(
         self,
         category: str,
@@ -6136,7 +6234,10 @@ class TVPlayer:
         youtube_metadata: Optional[Dict[str, str]] = None,
         youtube_startup_retry: bool = False,
         online_episode: Optional[Dict[str, str]] = None,
-    ) -> None:
+        rumble_playback: Optional[rumble_media.Playback] = None,
+    ) -> Optional[int]:
+        if rumble_playback is None and rumble_media.handles(stream_url):
+            raise rumble_media.RumbleError("Rumble playback requires a resolved video stream.")
         self._cancel_audio_selection()
         if not youtube_startup_retry:
             self._switch_online_context(online_episode)
@@ -6244,7 +6345,12 @@ class TVPlayer:
 
             stored_youtube_metadata = youtube_metadata if isinstance(youtube_metadata, dict) else {}
 
-            if normalized_source_type in gf2_media.SOURCES:
+            if rumble_playback is not None:
+                self._cancel_spotify_end_task()
+                self._stop_youtube_remux_bridge()
+                resolved_url, resolved_source_type, resolved_audio_url = rumble_playback.url, STREAM_SOURCE_DIRECT, None
+                stream_metadata = {"title": rumble_playback.title, "uploader": rumble_playback.uploader}
+            elif normalized_source_type in gf2_media.SOURCES:
                 resolved_url, gf2_download = gf2_media.prepare(stream_url, normalized_source_type)
                 resolved_source_type, resolved_audio_url, stream_metadata = normalized_source_type, None, {}
             elif prefetched is not None:
@@ -6368,23 +6474,27 @@ class TVPlayer:
             self.current_stream_name = display_title
             self.current_stream_title = display_title
             self.current_stream_uploader = youtube_uploader or category
-            self.current_stream_url = stream_url if gf2_download is not None else playback_url
+            self.current_stream_url = stream_url if gf2_download is not None or rumble_playback else playback_url
             self.current_stream_original_url = stream_url
             self.current_stream_source_type = resolved_source_type
             self._overlay_metadata = stream_metadata
             self._stream_started_at = time.monotonic()
             self._ignore_stream_end_until = self._stream_started_at + STREAM_END_IGNORE_SECONDS
-            self._schedule_stream_start_watchdog(stream_url, self._stream_started_at)
+            if rumble_playback is None:
+                self._schedule_stream_start_watchdog(stream_url, self._stream_started_at)
             self.episodes = []
             self.current_index = 0
             self._stamp_nav()
-            self._begin_playback_attempt()
+            token = self._begin_playback_attempt()
+            if rumble_playback is not None:
+                self._rumble_startup_token = token
             self._apply_target_volume()
-            self.player.play()
+            if self.player.play() == -1 and rumble_playback is not None:
+                raise rumble_media.RumbleError("VLC rejected the Rumble stream.")
             self._set_fullscreen()
 
             log.info(
-                "Playing stream: %s / %s (%s%s)",
+                "Opening stream: %s / %s (%s%s)",
                 self.current_stream_category,
                 self.current_stream_name,
                 resolved_source_type,
@@ -6392,13 +6502,14 @@ class TVPlayer:
             )
             self._restart_panel_progress_updates()
             save_state(self)
+            return token
         except Exception as e:
             if gf2_download is not None:
                 gf2_download.cleanup()
                 self._gf2_download = None
             self.last_error = str(e)
             restore_like_startup = _startup_restore_matches_saved_stream(category, stream_name, stream_url, source_type)
-            if restore_like_startup and not self.current_online_episode:
+            if restore_like_startup and not self.current_online_episode and rumble_playback is None:
                 self.current_media_kind = MEDIA_KIND_SHOW
                 self.current_show = None
                 self.current_stream_category = None
