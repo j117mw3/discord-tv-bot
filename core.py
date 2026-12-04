@@ -7,8 +7,13 @@ import random
 import re
 import time
 import ctypes
+import shutil
+import subprocess
+import sys
+import importlib.util
 from pathlib import Path
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import discord
 import vlc
 
@@ -58,6 +63,7 @@ POSITION_END_MARGIN_MS = 10_000
 POSITION_SAVE_INTERVAL = 10.0
 HISTORY_MAX_DISK = 200
 HISTORY_DISPLAY = 10
+HISTORY_ITEMS_PER_PAGE = 5
 NAV_GUARD_SECONDS = 6
 VLC_END_GRACE_SECONDS = 1.0
 PANEL_EMBED_TITLE_PREFIX = "📺"
@@ -68,6 +74,10 @@ VALID_SHUFFLE_MODES = {SHUFFLE_OFF, SHUFFLE_EPISODES, SHUFFLE_SHOWS}
 PANEL_HIDDEN = False
 MEDIA_KIND_SHOW = "show"
 MEDIA_KIND_STREAM = "stream"
+STREAM_SOURCE_DIRECT = "direct"
+STREAM_SOURCE_YOUTUBE = "youtube"
+USER_STREAMS_CATEGORY = "Submitted Stream"
+YTDLP_TIMEOUT_SECONDS = 45
 ARTWORK_NAMES = [
     "poster.jpg", "poster.png", "folder.jpg", "folder.png",
     "banner.jpg", "banner.png", "fanart.jpg", "fanart.png",
@@ -88,6 +98,9 @@ TRIGGER_LABELS: Dict[str, str] = {
     "auto:shuffle": "shuffled to",
     "auto:queue": "from queue",
     "restore": "restored",
+    "history:selected": "picked from history",
+    "stream:selected": "played stream",
+    "stream:history": "replayed stream from history",
 }
 
 def _natural_key(name: str) -> List[object]:
@@ -118,6 +131,8 @@ def save_state(player: "TVPlayer") -> None:
         "stream_category": player.current_stream_category or "",
         "stream_name": player.current_stream_name or "",
         "stream_url": player.current_stream_url or "",
+        "stream_original_url": player.current_stream_original_url or "",
+        "stream_source_type": player.current_stream_source_type or STREAM_SOURCE_DIRECT,
     }
     player._last_saved_position_ms = pos_ms
     tmp = STATE_FILE + ".tmp"
@@ -171,6 +186,15 @@ def load_state() -> dict:
 
     stream_url = raw.get("stream_url", "")
     state["stream_url"] = stream_url if isinstance(stream_url, str) else ""
+
+    stream_original_url = raw.get("stream_original_url", "")
+    state["stream_original_url"] = stream_original_url if isinstance(stream_original_url, str) else ""
+
+    source_type = raw.get("stream_source_type", STREAM_SOURCE_DIRECT)
+    state["stream_source_type"] = (
+        source_type if source_type in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE}
+        else STREAM_SOURCE_DIRECT
+    )
 
     return state
 
@@ -235,11 +259,15 @@ def log_history(
     ep_index: int,
     trigger: str,
     user: str = "Auto",
+    stream_url: str = "",
+    stream_original_url: str = "",
+    stream_source_type: str = "",
+    stream_category: str = "",
 ) -> None:
     if not show or not ep_name:
         return
 
-    entry = {
+    entry: Dict[str, Any] = {
         "show": show,
         "episode": ep_name,
         "index": ep_index,
@@ -247,6 +275,15 @@ def log_history(
         "user": user,
         "timestamp": time.time(),
     }
+
+    if stream_url:
+        entry["stream_url"] = stream_url
+    if stream_original_url:
+        entry["stream_original_url"] = stream_original_url
+    if stream_source_type:
+        entry["stream_source_type"] = stream_source_type
+    if stream_category:
+        entry["stream_category"] = stream_category
 
     history = load_history()
     history.append(entry)
@@ -386,7 +423,53 @@ def collect_episodes(show_folder: Path) -> List[Path]:
     return result
 
 shows_cache: Dict[str, List[Path]] = {}
-streams_cache: Dict[str, List[Dict[str, str]]] = {}
+streams_cache: Dict[str, List[Dict[str, Any]]] = {}
+
+def is_youtube_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url.strip())
+        host = (parsed.netloc or "").lower()
+    except Exception:
+        return False
+
+    if host.startswith("www."):
+        host = host[4:]
+
+    return (
+        host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+        or host.endswith(".youtube.com")
+    )
+
+def _normalize_stream_item(item: dict) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+
+    name = str(item.get("name", "")).strip()
+    url = str(item.get("url", "")).strip()
+    if not name or not url:
+        return None
+
+    source_type = str(item.get("source_type", "")).strip().lower()
+    if source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE}:
+        source_type = STREAM_SOURCE_YOUTUBE if is_youtube_url(url) else STREAM_SOURCE_DIRECT
+
+    normalized: Dict[str, Any] = {
+        "name": name,
+        "url": url,
+        "source_type": source_type,
+    }
+
+    added_by = str(item.get("added_by", "")).strip()
+    if added_by:
+        normalized["added_by"] = added_by
+
+    added_at = item.get("added_at")
+    if isinstance(added_at, (int, float)):
+        normalized["added_at"] = added_at
+
+    return normalized
 
 def load_streams_cache() -> None:
     global streams_cache
@@ -409,20 +492,17 @@ def load_streams_cache() -> None:
         streams_cache = {}
         return
 
-    result: Dict[str, List[Dict[str, str]]] = {}
+    result: Dict[str, List[Dict[str, Any]]] = {}
     if isinstance(raw, dict):
         for category, items in raw.items():
             if not isinstance(category, str) or not isinstance(items, list):
                 continue
 
-            parsed: List[Dict[str, str]] = []
+            parsed: List[Dict[str, Any]] = []
             for item in items:
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("name", "")).strip()
-                url = str(item.get("url", "")).strip()
-                if name and url:
-                    parsed.append({"name": name, "url": url})
+                normalized = _normalize_stream_item(item)
+                if normalized is not None:
+                    parsed.append(normalized)
 
             if parsed:
                 result[category] = parsed
@@ -434,10 +514,10 @@ def load_streams_cache() -> None:
 def get_stream_categories() -> List[str]:
     return list(streams_cache.keys())
 
-def get_streams(category: str) -> List[Dict[str, str]]:
+def get_streams(category: str) -> List[Dict[str, Any]]:
     return streams_cache.get(category, [])
 
-def get_stream_by_name(category: str, stream_name: str) -> Optional[Dict[str, str]]:
+def get_stream_by_name(category: str, stream_name: str) -> Optional[Dict[str, Any]]:
     for item in streams_cache.get(category, []):
         if item.get("name") == stream_name:
             return item
@@ -521,6 +601,77 @@ def progress_bar(current: int, total: int, size: int = PROGRESS_BAR_SIZE) -> str
     filled = max(0, min(size, round((current / total) * size)))
     return "█" * filled + "░" * (size - filled)
 
+def _yt_dlp_command_base() -> List[str]:
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return [sys.executable, "-m", "yt_dlp"]
+
+    yt_dlp_exe = shutil.which("yt-dlp")
+    if yt_dlp_exe:
+        return [yt_dlp_exe]
+
+    raise RuntimeError(
+        "yt-dlp is not available. Install it into the same Python that runs the bot, "
+        "or make sure the standalone yt-dlp executable is on PATH."
+    )
+
+def resolve_youtube_stream_url(url: str) -> str:
+    base_cmd = _yt_dlp_command_base()
+    
+    # Format priorities: mp4 single file -> any single file -> worst case m3u8
+    formats_to_try = [
+        "best[ext=mp4]/best",       # Prefer mp4 single file
+        "best",                      # Any single file
+        "bestvideo+bestaudio/best",  # Last resort (may return two URLs, but we'll handle)
+    ]
+    
+    last_error = None
+    for fmt in formats_to_try:
+        cmd = base_cmd + [
+            "--no-warnings",
+            "--no-playlist",
+            "--get-url",
+            "--format", fmt,
+            url,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=YTDLP_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("yt-dlp timed out")
+        except Exception as e:
+            raise RuntimeError(f"yt-dlp failed to start: {e}")
+        
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        
+        if proc.returncode == 0 and stdout:
+            # For "bestvideo+bestaudio", yt-dlp prints two lines (video then audio)
+            # We need only the video URL (first line) for VLC
+            first_line = stdout.splitlines()[0].strip()
+            if first_line.startswith(("http://", "https://")):
+                return first_line
+        else:
+            last_error = stderr
+            log.debug("Format %s failed: %s", fmt, stderr)
+            continue
+    
+    raise RuntimeError(last_error or "No playable URL found")
+
+def resolve_stream_url(url: str, source_type: str = "") -> Tuple[str, str]:
+    normalized_type = (source_type or "").strip().lower()
+    if normalized_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE}:
+        normalized_type = STREAM_SOURCE_YOUTUBE if is_youtube_url(url) else STREAM_SOURCE_DIRECT
+
+    if normalized_type == STREAM_SOURCE_YOUTUBE:
+        return resolve_youtube_stream_url(url), STREAM_SOURCE_YOUTUBE
+
+    return url, STREAM_SOURCE_DIRECT
+
 player_lock = asyncio.Lock()
 
 class TVPlayer:
@@ -533,6 +684,8 @@ class TVPlayer:
         self.current_stream_category: Optional[str] = None
         self.current_stream_name: Optional[str] = None
         self.current_stream_url: Optional[str] = None
+        self.current_stream_original_url: Optional[str] = None
+        self.current_stream_source_type: str = STREAM_SOURCE_DIRECT
         self.episodes: List[Path] = []
         self.current_index: int = 0
         self.shuffle_mode: str = SHUFFLE_OFF
@@ -896,29 +1049,43 @@ class TVPlayer:
             return False
 
     def _set_fullscreen(self) -> None:
-        if self._fullscreen_task and not self._fullscreen_task.done():
-            self._fullscreen_task.cancel()
-
         async def _do() -> None:
             await asyncio.sleep(FULLSCREEN_DELAY)
-            if not self._started_playback:
+            if not self._started_playback or self.player is None:
                 return
+
             try:
-                self.player.set_fullscreen(True)
-                await asyncio.sleep(0.15)
                 self._bring_vlc_to_front()
+                self.player.set_fullscreen(True)
+                await asyncio.sleep(0.2)
+                self._bring_vlc_to_front()
+                self.player.set_fullscreen(True)
             except Exception as e:
                 log.warning("Could not set VLC fullscreen: %s", e)
 
-        self._fullscreen_task = asyncio.create_task(_do())
+        old_task = self._fullscreen_task
+        if old_task and not old_task.done():
+            old_task.cancel()
+
+        if self._loop and self._loop.is_running():
+            self._fullscreen_task = asyncio.run_coroutine_threadsafe(_do(), self._loop)
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._fullscreen_task = loop.create_task(_do())
+        except RuntimeError:
+            self.last_error = "Could not schedule fullscreen task: no running event loop"
+            log.warning(self.last_error)
+            self._fullscreen_task = None
 
     def force_fullscreen(self) -> bool:
         if self.player is None:
             return False
 
         try:
-            self.player.set_fullscreen(True)
             brought_front = self._bring_vlc_to_front()
+            self.player.set_fullscreen(True)
             self._set_fullscreen()
             log.info("Applied fullscreen fix%s", " and brought VLC to front" if brought_front else "")
             return True
@@ -941,6 +1108,8 @@ class TVPlayer:
         self.current_stream_category = None
         self.current_stream_name = None
         self.current_stream_url = None
+        self.current_stream_original_url = None
+        self.current_stream_source_type = STREAM_SOURCE_DIRECT
         self.last_error = None
         self._started_playback = False
         self.current_index = max(0, min(index, len(self.episodes) - 1))
@@ -961,6 +1130,8 @@ class TVPlayer:
         self.current_stream_category = None
         self.current_stream_name = None
         self.current_stream_url = None
+        self.current_stream_original_url = None
+        self.current_stream_source_type = STREAM_SOURCE_DIRECT
         self.last_error = None
         self._vlc_advanced = False
         self._started_playback = False
@@ -1000,15 +1171,23 @@ class TVPlayer:
             self.last_error = str(e)
             log.error("load_show failed: %s", e)
 
-    def play_stream(self, category: str, stream_name: str, stream_url: str) -> None:
+    def play_stream(
+        self,
+        category: str,
+        stream_name: str,
+        stream_url: str,
+        source_type: str = "",
+    ) -> None:
         self.last_error = None
         self._vlc_advanced = False
         self._started_playback = False
 
         try:
+            resolved_url, resolved_source_type = resolve_stream_url(stream_url, source_type)
+
             self._recreate_player(stream_mode=True)
 
-            media = self.instance.media_new(stream_url)
+            media = self.instance.media_new(resolved_url)
             media.add_option(":input-repeat=0")
             media.add_option(":network-caching=8000")
             media.add_option(":live-caching=8000")
@@ -1025,18 +1204,26 @@ class TVPlayer:
             self.current_show = f"Stream · {category}"
             self.current_stream_category = category
             self.current_stream_name = stream_name
-            self.current_stream_url = stream_url
+            self.current_stream_url = resolved_url
+            self.current_stream_original_url = stream_url
+            self.current_stream_source_type = resolved_source_type
             self.episodes = []
             self.current_index = 0
             self._stamp_nav()
             self.player.play()
             self._set_fullscreen()
 
-            log.info("Playing stream: %s / %s", category, stream_name)
+            log.info(
+                "Playing stream: %s / %s (%s)",
+                category,
+                stream_name,
+                resolved_source_type,
+            )
             save_state(self)
         except Exception as e:
             self.last_error = str(e)
             log.error("play_stream failed: %s", e)
+            raise
 
     def restore_position(self, position_ms: int) -> None:
         if self.current_media_kind == MEDIA_KIND_STREAM:

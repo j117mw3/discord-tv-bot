@@ -1,9 +1,10 @@
 @echo off
 title TV Bot
 
+:: MUST be python version 3.9 or Higher!
 :: ── Optional: pin to a specific Python if you have multiple installs ─────
 :: set PYTHON=C:\Python311\python.exe
-set PYTHON=python
+set PYTHON=py -3.11
 
 :: ─────────────────────────────────────────────────────────────────────────
 

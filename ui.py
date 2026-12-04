@@ -47,6 +47,21 @@ COLOR_PAUSED = 0xF0A500
 COLOR_ERROR = 0xE74C3C
 COLOR_INFO = 0x2B2D31
 
+async def _play_stream_async(
+    category: str,
+    stream_name: str,
+    stream_url: str,
+    source_type: str = "",
+) -> None:
+    async with core.player_lock:
+        await asyncio.to_thread(
+            core.tv.play_stream,
+            category,
+            stream_name,
+            stream_url,
+            source_type,
+        )
+
 def _load_history_entries() -> List[dict[str, Any]]:
     loaders = [
         getattr(core, "load_history", None),
@@ -101,7 +116,27 @@ def _history_entry_episode_index(entry: dict[str, Any]) -> int:
         return 0
 
 def _history_entry_action(entry: dict[str, Any]) -> str:
-    return str(entry.get("action") or "played")
+    trigger = str(entry.get("trigger") or entry.get("action") or "played")
+    return core.TRIGGER_LABELS.get(trigger, trigger)
+
+def _history_entry_stream_url(entry: dict[str, Any]) -> str:
+    return str(
+        entry.get("stream_original_url")
+        or entry.get("stream_url")
+        or ""
+    ).strip()
+
+def _history_entry_stream_category(entry: dict[str, Any]) -> str:
+    return str(
+        entry.get("stream_category")
+        or core.USER_STREAMS_CATEGORY
+    ).strip()
+
+def _history_entry_stream_source_type(entry: dict[str, Any]) -> str:
+    return str(
+        entry.get("stream_source_type")
+        or ""
+    ).strip().lower()
 
 def _truncate_filename(name: str, limit: int = 38) -> str:
     if not name:
@@ -139,10 +174,20 @@ def history_browser_embed(page: int = 0) -> discord.Embed:
         ep_name = _history_entry_episode_name(entry)
         ep_index = _history_entry_episode_index(entry)
         action = _history_entry_action(entry)
-        lines.append(
-            f"`{idx}.` **{show_name}** — Ep {ep_index + 1}: {ep_name[:70]}\n"
-            f"      *{action}*"
-        )
+        stream_url = _history_entry_stream_url(entry)
+
+        if stream_url:
+            source_type = _history_entry_stream_source_type(entry)
+            source_badge = "  🎬 YouTube" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "  📡 Stream"
+            lines.append(
+                f"`{idx}.` **{show_name}** — {ep_name[:70]}{source_badge}\n"
+                f"      *{action}*"
+            )
+        else:
+            lines.append(
+                f"`{idx}.` **{show_name}** — Ep {ep_index + 1}: {ep_name[:70]}\n"
+                f"      *{action}*"
+            )
 
     embed = discord.Embed(
         title=f"📜  Watch History  ·  Page {page + 1} of {total_pages}",
@@ -153,8 +198,50 @@ def history_browser_embed(page: int = 0) -> discord.Embed:
     return embed
 
 async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any]) -> None:
-    show_name = _history_entry_show_name(entry)
+    stream_url = _history_entry_stream_url(entry)
     ep_name = _history_entry_episode_name(entry)
+
+    if stream_url:
+        stream_category = _history_entry_stream_category(entry)
+        stream_source_type = _history_entry_stream_source_type(entry)
+
+        await inter.response.defer()
+
+        await _play_stream_async(
+            stream_category,
+            ep_name,
+            stream_url,
+            stream_source_type,
+        )
+
+        core.log_history(
+            f"Stream · {stream_category}",
+            ep_name,
+            0,
+            "stream:history",
+            user=inter.user.display_name,
+            stream_url=stream_url,
+            stream_original_url=stream_url,
+            stream_source_type=stream_source_type,
+            stream_category=stream_category,
+        )
+
+        await inter.edit_original_response(
+            embed=discord.Embed(
+                title="▶  Replaying Stream from History",
+                description=f"**{ep_name}**\nCategory: **{stream_category}**",
+                color=COLOR_QUEUE,
+            ),
+            view=None,
+            attachments=[],
+        )
+
+        if get_tv_channel is not None and repost_panel is not None:
+            channel = await get_tv_channel()
+            await repost_panel(channel)
+        return
+
+    show_name = _history_entry_show_name(entry)
     ep_index = _history_entry_episode_index(entry)
 
     shows = core.get_shows()
@@ -277,10 +364,12 @@ def build_embed() -> discord.Embed:
     ep_idx = core.tv.get_current_ep_index()
     ep_tot = len(core.tv.episodes)
     raw_name = core.tv.get_current_ep_name() or "Unknown"
+
     if is_stream:
         ep_name = raw_name
     else:
         ep_name = _truncate_filename(raw_name, 38)
+
     vol = core.tv.get_volume()
     cur_ms = core.tv.get_time_ms()
     len_ms = core.tv.get_length_ms()
@@ -398,6 +487,94 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
             ephemeral=True,
         )
 
+class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
+    stream_url = discord.ui.TextInput(
+        label="YouTube or Stream URL",
+        placeholder="Paste a YouTube link or direct network stream link",
+        min_length=1,
+        max_length=500,
+    )
+
+    async def on_submit(self, inter: discord.Interaction) -> None:
+        url = self.stream_url.value.strip()
+
+        if not url:
+            await inter.response.send_message("Please enter a YouTube or stream URL.", ephemeral=True)
+            return
+
+        await inter.response.defer(ephemeral=True)
+
+        source_type = (
+            core.STREAM_SOURCE_YOUTUBE
+            if core.is_youtube_url(url)
+            else core.STREAM_SOURCE_DIRECT
+        )
+
+        derived_name = url
+        try:
+            if source_type == core.STREAM_SOURCE_YOUTUBE:
+                derived_name = "YouTube Stream"
+            else:
+                from urllib.parse import urlparse
+                parsed = urlparse(url)
+                derived_name = parsed.netloc or parsed.path or "Network Stream"
+        except Exception:
+            derived_name = "YouTube Stream" if source_type == core.STREAM_SOURCE_YOUTUBE else "Network Stream"
+
+        derived_name = (derived_name or "").strip()[:100] or (
+            "YouTube Stream" if source_type == core.STREAM_SOURCE_YOUTUBE else "Network Stream"
+        )
+
+        try:
+            await _play_stream_async(
+                core.USER_STREAMS_CATEGORY,
+                derived_name,
+                url,
+                source_type,
+            )
+
+            core.log_history(
+                f"Stream · {core.USER_STREAMS_CATEGORY}",
+                derived_name,
+                0,
+                "stream:selected",
+                user=inter.user.display_name,
+                stream_url=url,
+                stream_original_url=url,
+                stream_source_type=source_type,
+                stream_category=core.USER_STREAMS_CATEGORY,
+            )
+
+            if repost_panel is not None and get_tv_channel is not None:
+                channel = await get_tv_channel()
+                await repost_panel(channel)
+            elif update_panel is not None:
+                await update_panel()
+
+            pretty_source = "YouTube" if source_type == core.STREAM_SOURCE_YOUTUBE else "Direct Stream"
+
+            await inter.followup.send(
+                embed=discord.Embed(
+                    title="📡  Playing Stream",
+                    description=(
+                        f"Type: **{pretty_source}**\n\n"
+                        f"VLC is opening the stream and forcing it to the front/fullscreen."
+                    ),
+                    color=COLOR_QUEUE,
+                ),
+                ephemeral=True,
+            )
+        except Exception as e:
+            core.log.warning("Could not play submitted stream: %s", e)
+            await inter.followup.send(
+                embed=discord.Embed(
+                    title="⚠️  Could Not Play Stream",
+                    description=str(e),
+                    color=COLOR_ERROR,
+                ),
+                ephemeral=True,
+            )
+
 class SuggestionsView(View):
     def __init__(self) -> None:
         super().__init__(timeout=120)
@@ -425,7 +602,8 @@ class HistoryView(View):
                 row=0 if idx <= 5 else 1,
             )
             button.callback = self._make_history_play_cb(entry)
-            button.disabled = show_name not in core.get_shows()
+            stream_url = _history_entry_stream_url(entry)
+            button.disabled = (not stream_url and show_name not in core.get_shows())
             button.emoji = "▶" if not button.disabled else "⚠️"
             self.add_item(button)
 
@@ -662,10 +840,6 @@ class ShowsMenu(Select):
             return
 
         if choice == "streams":
-            categories = core.get_stream_categories()
-            if not categories:
-                await inter.response.send_message("No streams found in Streams.json.", ephemeral=True)
-                return
             await inter.response.send_message(
                 embed=stream_category_browser_embed(0),
                 view=StreamCategoryBrowserView(0),
@@ -714,6 +888,7 @@ class ShowsMenu(Select):
             await inter.response.defer(ephemeral=True)
 
             core.load_shows_cache()
+            core.load_streams_cache()
 
             if update_panel is not None:
                 await update_panel()
@@ -774,7 +949,7 @@ class ShowsMenu(Select):
                 ephemeral=True,
             )
             return
-        
+
         if choice == "voldown":
             async with core.player_lock:
                 core.tv.set_volume(core.tv.get_volume() - 10)
@@ -1638,9 +1813,12 @@ def stream_category_browser_embed(page: int) -> discord.Embed:
         stream_count = len(core.get_streams(category))
         lines.append(f"`{i:>2}.` **{category}**  ·  {stream_count} stream{'s' if stream_count != 1 else ''}")
 
+    if not lines:
+        lines.append("No saved stream categories found.\n\nUse **Play Stream** below to open a temporary stream.")
+
     e = discord.Embed(
         title=f"📡  Stream Categories  ·  Page {page + 1} of {total_pg}",
-        description="\n".join(lines) if lines else "No stream categories found.",
+        description="\n".join(lines),
         color=COLOR_BROWSE,
     )
     e.set_footer(text="Select a category below to browse streams")
@@ -1656,11 +1834,16 @@ def stream_browser_embed(category: str, page: int) -> discord.Embed:
     current_name = core.tv.current_stream_name if core.tv.current_media_kind == core.MEDIA_KIND_STREAM else None
     for i, stream in enumerate(streams[start:end], start=1):
         marker = "▶ " if current_name == stream.get("name") and core.tv.current_stream_category == category else ""
-        lines.append(f"`{i:>2}.` {marker}**{stream.get('name', 'Unknown')}**")
+        source_type = str(stream.get("source_type", "")).lower()
+        source_badge = "  🎬" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else ""
+        lines.append(f"`{i:>2}.` {marker}**{stream.get('name', 'Unknown')}**{source_badge}")
+
+    if not lines:
+        lines.append("No streams found in this category.\n\nUse **Play Stream** below to open a temporary stream.")
 
     e = discord.Embed(
         title=f"📡  {category}  ·  Page {page + 1} of {total_pg}",
-        description="\n".join(lines) if lines else "No streams found in this category.",
+        description="\n".join(lines),
         color=COLOR_BROWSE,
     )
     e.set_footer(text="Select a stream below to start playback")
@@ -1690,12 +1873,24 @@ class StreamCategorySelect(Select):
             placeholder="Choose a stream category...",
             min_values=1,
             max_values=1,
-            options=options,
+            options=options or [
+                discord.SelectOption(
+                    label="No Categories Yet",
+                    value="__none__",
+                    description="Use Play Stream below",
+                    emoji="➕",
+                )
+            ],
             row=0,
         )
+        self.disabled = len(options) == 0
 
     async def callback(self, inter: discord.Interaction) -> None:
         category = self.values[0]
+        if category == "__none__":
+            await inter.response.send_modal(StreamSubmitModal())
+            return
+
         await inter.response.edit_message(
             embed=stream_browser_embed(category, 0),
             view=StreamBrowserView(category, 0, return_page=self.page),
@@ -1708,11 +1903,14 @@ class StreamCategoryBrowserView(View):
         self.page = page
         categories = core.get_stream_categories()
 
-        if categories:
-            self.add_item(StreamCategorySelect(page))
+        self.add_item(StreamCategorySelect(page))
 
         start = page * core.SHOWS_PER_PAGE
         end = min(start + core.SHOWS_PER_PAGE, len(categories))
+
+        add_btn = Button(label="▶ Play Stream", style=discord.ButtonStyle.primary, row=1)
+        add_btn.callback = self._open_add_stream
+        self.add_item(add_btn)
 
         if page > 0:
             prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=1)
@@ -1723,6 +1921,9 @@ class StreamCategoryBrowserView(View):
             next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=1)
             next_btn.callback = self._make_page_cb(page + 1)
             self.add_item(next_btn)
+
+    async def _open_add_stream(self, inter: discord.Interaction) -> None:
+        await inter.response.send_modal(StreamSubmitModal())
 
     def _make_page_cb(self, new_page: int):
         async def cb(inter: discord.Interaction) -> None:
@@ -1745,12 +1946,16 @@ class StreamSelect(Select):
         options = []
         for stream in page_streams[:25]:
             name = stream.get("name", "Unknown")
+            source_type = str(stream.get("source_type", "")).lower()
+            desc = "Play this live stream"
+            if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"):
+                desc = "Resolve via yt-dlp then play in VLC"
             options.append(
                 discord.SelectOption(
                     label=name[:100],
                     value=name,
-                    description="Play this live stream",
-                    emoji="📡",
+                    description=desc[:100],
+                    emoji="🎬" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "📡",
                 )
             )
 
@@ -1758,27 +1963,64 @@ class StreamSelect(Select):
             placeholder="Choose a stream to play...",
             min_values=1,
             max_values=1,
-            options=options,
+            options=options or [
+                discord.SelectOption(
+                    label="No Streams",
+                    value="__none__",
+                    description="Use Play Stream below",
+                    emoji="➕",
+                )
+            ],
             row=0,
         )
+        self.disabled = len(options) == 0
 
     async def callback(self, inter: discord.Interaction) -> None:
         stream_name = self.values[0]
+        if stream_name == "__none__":
+            await inter.response.send_modal(StreamSubmitModal())
+            return
+
         stream = core.get_stream_by_name(self.category, stream_name)
         if not stream:
             await inter.response.send_message("That stream could not be found.", ephemeral=True)
             return
 
-        async with core.player_lock:
-            core.tv.play_stream(self.category, stream_name, stream["url"])
+        await inter.response.defer()
+
+        await _play_stream_async(
+            self.category,
+            stream_name,
+            stream["url"],
+            stream.get("source_type", ""),
+        )
+
+        core.log_history(
+            f"Stream · {self.category}",
+            stream_name,
+            0,
+            "stream:selected",
+            user=inter.user.display_name,
+            stream_url=stream["url"],
+            stream_original_url=stream["url"],
+            stream_source_type=stream.get("source_type", ""),
+            stream_category=self.category,
+        )
 
         if update_panel is not None:
             await update_panel()
 
-        await inter.response.edit_message(
+        source_type = str(stream.get("source_type", "")).lower()
+        source_label = "YouTube" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "Direct Stream"
+
+        await inter.edit_original_response(
             embed=discord.Embed(
                 title="📡  Loading Stream",
-                description=f"**{stream_name}**\nCategory: **{self.category}**",
+                description=(
+                    f"**{stream_name}**\n"
+                    f"Category: **{self.category}**\n"
+                    f"Type: **{source_label}**"
+                ),
                 color=COLOR_QUEUE,
             ),
             view=None,
@@ -1793,11 +2035,14 @@ class StreamBrowserView(View):
         self.return_page = return_page
 
         streams = core.get_streams(category)
-        if streams:
-            self.add_item(StreamSelect(category, page))
+        self.add_item(StreamSelect(category, page))
 
         start = page * core.SHOWS_PER_PAGE
         end = min(start + core.SHOWS_PER_PAGE, len(streams))
+
+        add_btn = Button(label="▶ Play Stream", style=discord.ButtonStyle.primary, row=1)
+        add_btn.callback = self._open_add_stream
+        self.add_item(add_btn)
 
         if page > 0:
             prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=1)
@@ -1813,9 +2058,13 @@ class StreamBrowserView(View):
         back_btn.callback = self._back_to_categories
         self.add_item(back_btn)
 
+    async def _open_add_stream(self, inter: discord.Interaction) -> None:
+        await inter.response.send_modal(StreamSubmitModal())
+
     def _make_page_cb(self, new_page: int):
         category = self.category
         return_page = self.return_page
+
         async def cb(inter: discord.Interaction) -> None:
             await inter.response.edit_message(
                 embed=stream_browser_embed(category, new_page),
