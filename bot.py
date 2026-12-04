@@ -1,4 +1,3 @@
-# bot.py
 from __future__ import annotations
 
 import asyncio
@@ -47,6 +46,26 @@ def is_current_panel_message(message_id: int) -> bool:
     return panel_message is not None and panel_message.id == message_id
 
 
+def is_panel_control_message(message: discord.Message) -> bool:
+    if message.author.id != bot.user.id:
+        return False
+
+    if (
+        message.embeds
+        and message.embeds[0].title
+        and message.embeds[0].title.startswith(core.PANEL_EMBED_TITLE_PREFIX)
+    ):
+        return True
+
+    for row in getattr(message, "components", []):
+        for child in getattr(row, "children", []):
+            custom_id = getattr(child, "custom_id", None)
+            if custom_id in {"tv_prev", "tv_seekback", "tv_pause", "tv_seekfwd", "tv_skip", "shows_menu"}:
+                return True
+
+    return False
+
+
 async def delete_panel_message(message: Optional[discord.Message]) -> None:
     if not message:
         return
@@ -62,14 +81,7 @@ async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, lim
     deleted = 0
 
     async for msg in channel.history(limit=limit):
-        if msg.author.id != bot.user.id:
-            continue
-
-        if not (
-            msg.embeds
-            and msg.embeds[0].title
-            and msg.embeds[0].title.startswith(core.PANEL_EMBED_TITLE_PREFIX)
-        ):
+        if not is_panel_control_message(msg):
             continue
 
         if keep_message_id is not None and msg.id == keep_message_id:
@@ -106,11 +118,14 @@ async def repost_panel(channel) -> None:
 
         await delete_panel_message(old)
 
-        panel_message = await channel.send(
-            embed=ui.build_embed(),
-            view=ui.MainControlView().sync_state(),
-            silent=True,
-        )
+        send_kwargs = {
+            "view": ui.MainControlView().sync_state(),
+            "silent": True,
+        }
+        if not core.PANEL_HIDDEN:
+            send_kwargs["embed"] = ui.build_embed()
+
+        panel_message = await channel.send(**send_kwargs)
         _panel_view = panel_message.view if hasattr(panel_message, "view") else None
         if _panel_view is None:
             _panel_view = ui.MainControlView()
@@ -136,10 +151,15 @@ async def update_panel() -> None:
         _panel_view = ui.MainControlView()
 
     try:
-        await panel_message.edit(
-            embed=ui.build_embed(),
-            view=_panel_view.sync_state(),
-        )
+        edit_kwargs = {
+            "view": _panel_view.sync_state(),
+        }
+        if core.PANEL_HIDDEN:
+            edit_kwargs["embeds"] = []
+        else:
+            edit_kwargs["embed"] = ui.build_embed()
+
+        await panel_message.edit(**edit_kwargs)
     except discord.NotFound:
         core.log.info("Panel message not found during update — reposting")
         panel_message = None
@@ -203,6 +223,7 @@ async def on_ready() -> None:
 
     # Restore persisted data / caches.
     core.load_shows_cache()
+    core.load_streams_cache()
     core.load_queue()
 
     channel = await get_tv_channel()
@@ -214,13 +235,34 @@ async def on_ready() -> None:
     state = core.load_state()
     shows = core.get_shows()
 
+    media_kind = state.get("media_kind", core.MEDIA_KIND_SHOW)
     show_name = state.get("show")
     episode_index = state.get("episode", 0)
     position_ms = state.get("position_ms", 0)
     saved_volume = state.get("volume", 70)
     saved_shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
+    core.PANEL_HIDDEN = state.get("panel_hidden", False)
 
-    if show_name and show_name in shows:
+    if media_kind == core.MEDIA_KIND_STREAM:
+        stream_category = state.get("stream_category", "")
+        stream_name = state.get("stream_name", "")
+        stream = core.get_stream_by_name(stream_category, stream_name)
+
+        core.tv.shuffle_mode = saved_shuffle_mode
+        core.tv.set_volume(saved_volume)
+
+        if stream is not None:
+            async with core.player_lock:
+                core.tv.play_stream(stream_category, stream_name, stream["url"])
+                core.tv.set_volume(saved_volume)
+            core.log_history(
+                f"Stream · {stream_category}",
+                stream_name,
+                0,
+                "restore",
+                user="Auto",
+            )
+    elif show_name and show_name in shows:
         episodes = shows[show_name]
         episode_index = max(0, min(episode_index, len(episodes) - 1))
 
@@ -241,7 +283,7 @@ async def on_ready() -> None:
             user="Auto",
         )
     else:
-        # Still restore volume/shuffle defaults even if no show resumes.
+        # Still restore volume/shuffle defaults even if no media resumes.
         core.tv.shuffle_mode = saved_shuffle_mode
         core.tv.set_volume(saved_volume)
 
@@ -257,7 +299,9 @@ async def on_message(message: discord.Message) -> None:
     if message.author.id == bot.user.id:
         return
 
-    # Keep the control panel pinned to the bottom if people chat in the TV channel.
+    # Keep the control panel pinned to the bottom if anything is posted in the TV channel.
+    # This must still happen even when the panel embed is hidden, because the button row
+    # is still the live control panel and should remain the most recent message.
     if message.channel.id == core.TV_CHANNEL_ID:
         core.log.info("Message in TV channel from %s, reposting panel", message.author.name)
         try:

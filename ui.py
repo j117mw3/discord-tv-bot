@@ -70,6 +70,7 @@ def build_embed() -> discord.Embed:
         e.set_footer(text=core.library_stats())
         return e
 
+    is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
     ep_idx = core.tv.get_current_ep_index()
     ep_tot = len(core.tv.episodes)
     ep_name = core.tv.get_current_ep_name() or "Unknown"
@@ -86,7 +87,7 @@ def build_embed() -> discord.Embed:
 
     if paused:
         color = COLOR_PAUSED
-    elif core.tv.shuffle_mode != core.SHUFFLE_OFF:
+    elif core.tv.shuffle_mode != core.SHUFFLE_OFF and not is_stream:
         color = COLOR_QUEUE
     else:
         color = COLOR_BROWSE
@@ -94,21 +95,30 @@ def build_embed() -> discord.Embed:
     if len_ms > 0:
         bar = core.progress_bar(cur_ms, len_ms)
         progress = f"`{core.format_ms(cur_ms)}` {bar} `{core.format_ms(len_ms)}`"
+    elif is_stream:
+        progress = "`LIVE` " + "█" * core.PROGRESS_BAR_SIZE
     else:
         progress = "`--:-- " + "░" * core.PROGRESS_BAR_SIZE + " --:--`"
 
+    title = core.tv.current_show if is_stream else f"{core.tv.current_show}{shuffle_icon}"
     e = discord.Embed(
-        title=f"{core.PANEL_EMBED_TITLE_PREFIX}  {core.tv.current_show}{shuffle_icon}  •  🔊 {vol}%",
+        title=f"{core.PANEL_EMBED_TITLE_PREFIX}  {title}  •  🔊 {vol}%",
         color=color,
     )
 
     e.add_field(name="Status", value=status, inline=True)
-    e.add_field(name="Episode", value=f"{ep_idx + 1} of {ep_tot}", inline=True)
-    e.add_field(name="Mode", value=mode, inline=True)
-    e.add_field(name="Now Playing", value=f"**{ep_name}**", inline=False)
+    if is_stream:
+        e.add_field(name="Category", value=core.tv.current_stream_category or "Unknown", inline=True)
+        e.add_field(name="Mode", value="Live Stream", inline=True)
+        e.add_field(name="Now Playing", value=f"**{ep_name}**", inline=False)
+    else:
+        e.add_field(name="Episode", value=f"{ep_idx + 1} of {ep_tot}", inline=True)
+        e.add_field(name="Mode", value=mode, inline=True)
+        e.add_field(name="Now Playing", value=f"**{ep_name}**", inline=False)
+
     e.add_field(name="Progress", value=progress, inline=False)
 
-    if core.play_queue:
+    if core.play_queue and not is_stream:
         q = core.play_queue[0]
         qty = f"+{len(core.play_queue) - 1} more" if len(core.play_queue) > 1 else "only item"
         e.add_field(
@@ -124,10 +134,12 @@ def build_embed() -> discord.Embed:
         e.add_field(name="⚠️ Error", value=core.tv.last_error[:200], inline=False)
 
     footer = core.library_stats()
-    if core.tv.shuffle_mode == core.SHUFFLE_EPISODES:
+    if core.tv.shuffle_mode == core.SHUFFLE_EPISODES and not is_stream:
         footer += "  ·  Random episode in current show"
-    elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS:
+    elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS and not is_stream:
         footer += "  ·  Random show + random episode"
+    elif is_stream:
+        footer += "  ·  Stream loaded from Streams.json"
     e.set_footer(text=footer)
     return e
 
@@ -325,10 +337,22 @@ class ShowsMenu(Select):
                 emoji="💡",
             ),
             discord.SelectOption(
+                label="Open Stream",
+                value="streams",
+                description="Browse live streams by category",
+                emoji="📡",
+            ),
+            discord.SelectOption(
                 label=f"Shuffle Mode ({mode_label})",
                 value="shuffle",
                 description="Cycle shuffle mode",
                 emoji="🔀",
+            ),
+            discord.SelectOption(
+                label=("Show Panel" if core.PANEL_HIDDEN else "Hide Panel"),
+                value="toggle_panel",
+                description=("Restore the panel embed" if core.PANEL_HIDDEN else "Hide the panel embed and keep the buttons"),
+                emoji="🫥" if not core.PANEL_HIDDEN else "🪄",
             ),
             discord.SelectOption(
                 label="Refresh Library",
@@ -363,7 +387,7 @@ class ShowsMenu(Select):
         ]
 
         super().__init__(
-            placeholder="Shows",
+            placeholder="Shows & Streams",
             min_values=1,
             max_values=1,
             options=options,
@@ -385,6 +409,18 @@ class ShowsMenu(Select):
             await inter.response.send_message(
                 embed=show_browser_embed(shows, 0),
                 view=ShowBrowserView(shows, 0),
+                ephemeral=True,
+            )
+            return
+
+        if choice == "streams":
+            categories = core.get_stream_categories()
+            if not categories:
+                await inter.response.send_message("No streams found in Streams.json.", ephemeral=True)
+                return
+            await inter.response.send_message(
+                embed=stream_category_browser_embed(0),
+                view=StreamCategoryBrowserView(0),
                 ephemeral=True,
             )
             return
@@ -415,6 +451,29 @@ class ShowsMenu(Select):
                 embed=discord.Embed(
                     title="🔀  Shuffle Mode Updated",
                     description=f"Now set to **{MODE_LABELS.get(core.tv.shuffle_mode, 'Normal')}****.**".replace("****", "**"),
+                    color=COLOR_QUEUE,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        if choice == "toggle_panel":
+            core.PANEL_HIDDEN = not core.PANEL_HIDDEN
+            core.save_state(core.tv)
+
+            await inter.response.defer(ephemeral=True)
+
+            if update_panel is not None:
+                await update_panel()
+
+            await inter.followup.send(
+                embed=discord.Embed(
+                    title="🫥  Panel Visibility Updated",
+                    description=(
+                        "The panel embed is now hidden. The control buttons stay visible."
+                        if core.PANEL_HIDDEN else
+                        "The panel embed is visible again."
+                    ),
                     color=COLOR_QUEUE,
                 ),
                 ephemeral=True,
@@ -530,10 +589,22 @@ class MainControlView(View):
                         emoji="💡",
                     ),
                     discord.SelectOption(
+                        label="Open Stream",
+                        value="streams",
+                        description="Browse live streams by category",
+                        emoji="📡",
+                    ),
+                    discord.SelectOption(
                         label=f"Shuffle Mode ({mode_label})",
                         value="shuffle",
                         description="Cycle shuffle mode",
                         emoji="🔀",
+                    ),
+                    discord.SelectOption(
+                        label=("Show Panel" if core.PANEL_HIDDEN else "Hide Panel"),
+                        value="toggle_panel",
+                        description=("Restore the panel embed" if core.PANEL_HIDDEN else "Hide the panel embed and keep the buttons"),
+                        emoji="🫥" if not core.PANEL_HIDDEN else "🪄",
                     ),
                     discord.SelectOption(
                         label="Refresh Library",
@@ -582,6 +653,9 @@ class MainControlView(View):
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
+        if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
+            await inter.response.send_message("Episode controls do not apply to live streams.", ephemeral=True)
+            return
         if core.tv.current_index == 0:
             await inter.response.send_message("Already on episode 1.", ephemeral=True)
             return
@@ -611,6 +685,9 @@ class MainControlView(View):
 
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
+            return
+        if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
+            await inter.response.send_message("Seeking is not available for live streams.", ephemeral=True)
             return
         core.tv.seek_relative(-core.SEEK_SECONDS)
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
@@ -647,6 +724,9 @@ class MainControlView(View):
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
+        if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
+            await inter.response.send_message("Seeking is not available for live streams.", ephemeral=True)
+            return
         core.tv.seek_relative(core.SEEK_SECONDS)
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
@@ -662,6 +742,10 @@ class MainControlView(View):
 
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
+            return
+
+        if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
+            await inter.response.send_message("Episode controls do not apply to live streams.", ephemeral=True)
             return
 
         if core.tv.shuffle_mode == core.SHUFFLE_EPISODES:
@@ -1307,5 +1391,216 @@ class EpisodeBrowserView(View):
         await inter.response.edit_message(
             embed=show_browser_embed(shows, self.return_page, queue_mode=self.queue_mode),
             view=ShowBrowserView(shows, self.return_page, queue_mode=self.queue_mode),
+            attachments=[],
+        )
+
+# ─────────────────────────── STREAM BROWSER ───────────────────────────────
+
+def stream_category_browser_embed(page: int) -> discord.Embed:
+    categories = core.get_stream_categories()
+    total_pg = max(1, (len(categories) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
+    start = page * core.SHOWS_PER_PAGE
+    end = min(start + core.SHOWS_PER_PAGE, len(categories))
+
+    lines = []
+    for i, category in enumerate(categories[start:end], start=1):
+        stream_count = len(core.get_streams(category))
+        lines.append(f"`{i:>2}.` **{category}**  ·  {stream_count} stream{'s' if stream_count != 1 else ''}")
+
+    e = discord.Embed(
+        title=f"📡  Stream Categories  ·  Page {page + 1} of {total_pg}",
+        description="\n".join(lines) if lines else "No stream categories found.",
+        color=COLOR_BROWSE,
+    )
+    e.set_footer(text="Select a category below to browse streams")
+    return e
+
+
+def stream_browser_embed(category: str, page: int) -> discord.Embed:
+    streams = core.get_streams(category)
+    total_pg = max(1, (len(streams) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
+    start = page * core.SHOWS_PER_PAGE
+    end = min(start + core.SHOWS_PER_PAGE, len(streams))
+
+    lines = []
+    current_name = core.tv.current_stream_name if core.tv.current_media_kind == core.MEDIA_KIND_STREAM else None
+    for i, stream in enumerate(streams[start:end], start=1):
+        marker = "▶ " if current_name == stream.get("name") and core.tv.current_stream_category == category else ""
+        lines.append(f"`{i:>2}.` {marker}**{stream.get('name', 'Unknown')}**")
+
+    e = discord.Embed(
+        title=f"📡  {category}  ·  Page {page + 1} of {total_pg}",
+        description="\n".join(lines) if lines else "No streams found in this category.",
+        color=COLOR_BROWSE,
+    )
+    e.set_footer(text="Select a stream below to start playback")
+    return e
+
+
+class StreamCategorySelect(Select):
+    def __init__(self, page: int) -> None:
+        self.page = page
+        categories = core.get_stream_categories()
+        start = page * core.SHOWS_PER_PAGE
+        end = min(start + core.SHOWS_PER_PAGE, len(categories))
+        page_categories = categories[start:end]
+
+        options = []
+        for category in page_categories[:25]:
+            count = len(core.get_streams(category))
+            options.append(
+                discord.SelectOption(
+                    label=category[:100],
+                    value=category,
+                    description=f"{count} stream{'s' if count != 1 else ''}"[:100],
+                    emoji="📡",
+                )
+            )
+
+        super().__init__(
+            placeholder="Choose a stream category...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, inter: discord.Interaction) -> None:
+        category = self.values[0]
+        await inter.response.edit_message(
+            embed=stream_browser_embed(category, 0),
+            view=StreamBrowserView(category, 0, return_page=self.page),
+            attachments=[],
+        )
+
+
+class StreamCategoryBrowserView(View):
+    def __init__(self, page: int) -> None:
+        super().__init__(timeout=120)
+        self.page = page
+        categories = core.get_stream_categories()
+
+        if categories:
+            self.add_item(StreamCategorySelect(page))
+
+        start = page * core.SHOWS_PER_PAGE
+        end = min(start + core.SHOWS_PER_PAGE, len(categories))
+
+        if page > 0:
+            prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=1)
+            prev_btn.callback = self._make_page_cb(page - 1)
+            self.add_item(prev_btn)
+
+        if end < len(categories):
+            next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=1)
+            next_btn.callback = self._make_page_cb(page + 1)
+            self.add_item(next_btn)
+
+    def _make_page_cb(self, new_page: int):
+        async def cb(inter: discord.Interaction) -> None:
+            await inter.response.edit_message(
+                embed=stream_category_browser_embed(new_page),
+                view=StreamCategoryBrowserView(new_page),
+                attachments=[],
+            )
+        return cb
+
+
+class StreamSelect(Select):
+    def __init__(self, category: str, page: int) -> None:
+        self.category = category
+        self.page = page
+        streams = core.get_streams(category)
+        start = page * core.SHOWS_PER_PAGE
+        end = min(start + core.SHOWS_PER_PAGE, len(streams))
+        page_streams = streams[start:end]
+
+        options = []
+        for stream in page_streams[:25]:
+            name = stream.get("name", "Unknown")
+            options.append(
+                discord.SelectOption(
+                    label=name[:100],
+                    value=name,
+                    description="Play this live stream",
+                    emoji="📡",
+                )
+            )
+
+        super().__init__(
+            placeholder="Choose a stream to play...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, inter: discord.Interaction) -> None:
+        stream_name = self.values[0]
+        stream = core.get_stream_by_name(self.category, stream_name)
+        if not stream:
+            await inter.response.send_message("That stream could not be found.", ephemeral=True)
+            return
+
+        async with core.player_lock:
+            core.tv.play_stream(self.category, stream_name, stream["url"])
+
+        if update_panel is not None:
+            await update_panel()
+
+        await inter.response.edit_message(
+            embed=discord.Embed(
+                title="📡  Loading Stream",
+                description=f"**{stream_name}**\nCategory: **{self.category}**",
+                color=COLOR_QUEUE,
+            ),
+            view=None,
+            attachments=[],
+        )
+
+
+class StreamBrowserView(View):
+    def __init__(self, category: str, page: int, return_page: int = 0) -> None:
+        super().__init__(timeout=120)
+        self.category = category
+        self.page = page
+        self.return_page = return_page
+
+        streams = core.get_streams(category)
+        if streams:
+            self.add_item(StreamSelect(category, page))
+
+        start = page * core.SHOWS_PER_PAGE
+        end = min(start + core.SHOWS_PER_PAGE, len(streams))
+
+        if page > 0:
+            prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=1)
+            prev_btn.callback = self._make_page_cb(page - 1)
+            self.add_item(prev_btn)
+
+        if end < len(streams):
+            next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=1)
+            next_btn.callback = self._make_page_cb(page + 1)
+            self.add_item(next_btn)
+
+        back_btn = Button(label="🔙 Categories", style=discord.ButtonStyle.secondary, row=1)
+        back_btn.callback = self._back_to_categories
+        self.add_item(back_btn)
+
+    def _make_page_cb(self, new_page: int):
+        category = self.category
+        return_page = self.return_page
+        async def cb(inter: discord.Interaction) -> None:
+            await inter.response.edit_message(
+                embed=stream_browser_embed(category, new_page),
+                view=StreamBrowserView(category, new_page, return_page=return_page),
+                attachments=[],
+            )
+        return cb
+
+    async def _back_to_categories(self, inter: discord.Interaction) -> None:
+        await inter.response.edit_message(
+            embed=stream_category_browser_embed(self.return_page),
+            view=StreamCategoryBrowserView(self.return_page),
             attachments=[],
         )

@@ -48,10 +48,11 @@ TV_SHOWS_PATH = r"C:\Shows"
 BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
 GUILD_ID = int(os.getenv("TV_GUILD_ID") or "0")
 TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID") or "0")
-VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv"}
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".webm"}
 EPISODES_PER_PAGE = 25
 SHOWS_PER_PAGE = 25
 STATE_FILE = "tv_state.json"
+STREAMS_FILE = "Streams.json"
 SUGGESTIONS_FILE = "suggestions.json"
 HISTORY_FILE = "watch_history.json"
 QUEUE_FILE = "tv_queue.json"
@@ -72,6 +73,9 @@ SHUFFLE_OFF = "off"
 SHUFFLE_EPISODES = "episodes"
 SHUFFLE_SHOWS = "shows"
 VALID_SHUFFLE_MODES = {SHUFFLE_OFF, SHUFFLE_EPISODES, SHUFFLE_SHOWS}
+PANEL_HIDDEN = False
+MEDIA_KIND_SHOW = "show"
+MEDIA_KIND_STREAM = "stream"
 
 ARTWORK_NAMES = [
     "poster.jpg", "poster.png", "folder.jpg", "folder.png",
@@ -120,12 +124,17 @@ def find_show_art(show_name: str) -> Optional[Path]:
 def save_state(player: "TVPlayer") -> None:
     pos_ms = max(0, player.get_time_ms())
     state = {
+        "media_kind": player.current_media_kind,
         "show": player.current_show,
         "episode": player.current_index,
         "episode_stem": player.get_current_ep_name() or "",
         "volume": player.get_volume(),
         "shuffle_mode": player.shuffle_mode,
         "position_ms": pos_ms,
+        "panel_hidden": PANEL_HIDDEN,
+        "stream_category": player.current_stream_category or "",
+        "stream_name": player.current_stream_name or "",
+        "stream_url": player.current_stream_url or "",
     }
     player._last_saved_position_ms = pos_ms
     tmp = STATE_FILE + ".tmp"
@@ -144,6 +153,9 @@ def load_state() -> dict:
         return {}
 
     state: dict = {}
+
+    media_kind = raw.get("media_kind", MEDIA_KIND_SHOW)
+    state["media_kind"] = media_kind if media_kind in {MEDIA_KIND_SHOW, MEDIA_KIND_STREAM} else MEDIA_KIND_SHOW
 
     show = raw.get("show")
     if isinstance(show, str) and show:
@@ -164,6 +176,18 @@ def load_state() -> dict:
 
     pos = raw.get("position_ms", 0)
     state["position_ms"] = pos if isinstance(pos, int) and pos >= 0 else 0
+
+    panel_hidden = raw.get("panel_hidden", False)
+    state["panel_hidden"] = bool(panel_hidden)
+
+    stream_category = raw.get("stream_category", "")
+    state["stream_category"] = stream_category if isinstance(stream_category, str) else ""
+
+    stream_name = raw.get("stream_name", "")
+    state["stream_name"] = stream_name if isinstance(stream_name, str) else ""
+
+    stream_url = raw.get("stream_url", "")
+    state["stream_url"] = stream_url if isinstance(stream_url, str) else ""
 
     return state
 
@@ -389,6 +413,62 @@ def collect_episodes(show_folder: Path) -> List[Path]:
 # ─────────────────────────── SHOWS CACHE ───────────────────────────────────
 
 shows_cache: Dict[str, List[Path]] = {}
+streams_cache: Dict[str, List[Dict[str, str]]] = {}
+
+def load_streams_cache() -> None:
+    global streams_cache
+    stream_file = Path(STREAMS_FILE)
+
+    if not stream_file.exists():
+        alt = Path(__file__).with_name(STREAMS_FILE)
+        stream_file = alt if alt.exists() else stream_file
+
+    if not stream_file.exists():
+        log.warning("Streams file not found: %s", STREAMS_FILE)
+        streams_cache = {}
+        return
+
+    try:
+        with open(stream_file, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as e:
+        log.warning("Could not load streams file '%s': %s", stream_file, e)
+        streams_cache = {}
+        return
+
+    result: Dict[str, List[Dict[str, str]]] = {}
+    if isinstance(raw, dict):
+        for category, items in raw.items():
+            if not isinstance(category, str) or not isinstance(items, list):
+                continue
+
+            parsed: List[Dict[str, str]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name", "")).strip()
+                url = str(item.get("url", "")).strip()
+                if name and url:
+                    parsed.append({"name": name, "url": url})
+
+            if parsed:
+                result[category] = parsed
+
+    streams_cache = result
+    total_streams = sum(len(v) for v in streams_cache.values())
+    log.info("Streams loaded — %d categories, %d total streams", len(streams_cache), total_streams)
+
+def get_stream_categories() -> List[str]:
+    return list(streams_cache.keys())
+
+def get_streams(category: str) -> List[Dict[str, str]]:
+    return streams_cache.get(category, [])
+
+def get_stream_by_name(category: str, stream_name: str) -> Optional[Dict[str, str]]:
+    for item in streams_cache.get(category, []):
+        if item.get("name") == stream_name:
+            return item
+    return None
 
 def load_shows_cache() -> None:
     global shows_cache
@@ -416,7 +496,9 @@ def get_shows() -> Dict[str, List[Path]]:
 def library_stats() -> str:
     n_shows = len(shows_cache)
     n_eps = sum(len(v) for v in shows_cache.values())
-    return f"{n_shows} shows · {n_eps} episodes in library"
+    n_stream_categories = len(streams_cache)
+    n_streams = sum(len(v) for v in streams_cache.values())
+    return f"{n_shows} shows · {n_eps} episodes · {n_stream_categories} stream categories · {n_streams} streams"
 
 def get_show_episode_index(show_name: str, episode_path: Path) -> int:
     episodes = shows_cache.get(show_name, [])
@@ -476,21 +558,15 @@ player_lock = asyncio.Lock()
 
 class TVPlayer:
     def __init__(self) -> None:
-        self.instance = vlc.Instance(
-            "--file-caching=3000",
-            "--network-caching=3000",
-            "--disc-caching=3000",
-            "--no-sub-autodetect-file",
-            "--no-spu",
-            "--avcodec-hw=none",
-            "--vout=direct3d9",
-            "--no-video-title-show",
-        )
-        self.player = self.instance.media_player_new()
-        self.list_player = self.instance.media_list_player_new()
-        self.list_player.set_media_player(self.player)
+        self.instance: Optional[vlc.Instance] = None
+        self.player = None
+        self.list_player = None
 
         self.current_show: Optional[str] = None
+        self.current_media_kind: str = MEDIA_KIND_SHOW
+        self.current_stream_category: Optional[str] = None
+        self.current_stream_name: Optional[str] = None
+        self.current_stream_url: Optional[str] = None
         self.episodes: List[Path] = []
         self.current_index: int = 0
         self.shuffle_mode: str = SHUFFLE_OFF
@@ -505,20 +581,84 @@ class TVPlayer:
         self._last_pos_save_time: float = 0.0
         self._last_playing_evt_time: float = 0.0
 
-        lp_em = self.list_player.event_manager()
-        lp_em.event_attach(
-            vlc.EventType.MediaListPlayerNextItemSet,
-            self._on_vlc_next_item,
-        )
+        self._recreate_player(stream_mode=False)
 
-        p_em = self.player.event_manager()
-        p_em.event_attach(vlc.EventType.MediaPlayerEncounteredError, self._on_vlc_error)
-        p_em.event_attach(vlc.EventType.MediaPlayerEndReached, self._on_vlc_end_reached)
-        p_em.event_attach(vlc.EventType.MediaPlayerLengthChanged, self._on_vlc_length_changed)
-        p_em.event_attach(vlc.EventType.MediaPlayerTimeChanged, self._on_vlc_time_changed)
-        p_em.event_attach(vlc.EventType.MediaPlayerPaused, self._on_vlc_paused)
-        p_em.event_attach(vlc.EventType.MediaPlayerPlaying, self._on_vlc_playing)
-        p_em.event_attach(vlc.EventType.MediaPlayerMediaChanged, self._on_vlc_media_changed)
+    def _build_instance(self, stream_mode: bool = False) -> vlc.Instance:
+        options = [
+            "--file-caching=3000",
+            "--network-caching=5000",
+            "--disc-caching=3000",
+            "--live-caching=5000",
+            "--no-sub-autodetect-file",
+            "--no-spu",
+            "--avcodec-hw=none",
+            "--no-video-title-show",
+            "--no-snapshot-preview",
+        ]
+
+        if stream_mode:
+            options.extend([
+                "--vout=direct3d11",
+                "--network-caching=8000",
+                "--live-caching=8000",
+                "--clock-jitter=0",
+                "--clock-synchro=0",
+                "--drop-late-frames",
+                "--skip-frames",
+            ])
+
+        return vlc.Instance(*options)
+
+    def _wire_vlc_events(self) -> None:
+        if self.list_player is not None:
+            lp_em = self.list_player.event_manager()
+            lp_em.event_attach(
+                vlc.EventType.MediaListPlayerNextItemSet,
+                self._on_vlc_next_item,
+            )
+
+        if self.player is not None:
+            p_em = self.player.event_manager()
+            p_em.event_attach(vlc.EventType.MediaPlayerEncounteredError, self._on_vlc_error)
+            p_em.event_attach(vlc.EventType.MediaPlayerEndReached, self._on_vlc_end_reached)
+            p_em.event_attach(vlc.EventType.MediaPlayerLengthChanged, self._on_vlc_length_changed)
+            p_em.event_attach(vlc.EventType.MediaPlayerTimeChanged, self._on_vlc_time_changed)
+            p_em.event_attach(vlc.EventType.MediaPlayerPaused, self._on_vlc_paused)
+            p_em.event_attach(vlc.EventType.MediaPlayerPlaying, self._on_vlc_playing)
+            p_em.event_attach(vlc.EventType.MediaPlayerMediaChanged, self._on_vlc_media_changed)
+
+    def _recreate_player(self, stream_mode: bool = False) -> None:
+        volume = 70
+        try:
+            if self.player is not None:
+                current_volume = self.player.audio_get_volume()
+                if current_volume >= 0:
+                    volume = current_volume
+        except Exception:
+            pass
+
+        try:
+            if self.list_player is not None:
+                self.list_player.stop()
+        except Exception:
+            pass
+
+        try:
+            if self.player is not None:
+                self.player.stop()
+        except Exception:
+            pass
+
+        self.instance = self._build_instance(stream_mode=stream_mode)
+        self.player = self.instance.media_player_new()
+        self.list_player = self.instance.media_list_player_new()
+        self.list_player.set_media_player(self.player)
+        self._wire_vlc_events()
+
+        try:
+            self.player.audio_set_volume(volume)
+        except Exception:
+            pass
 
     def _dispatch(self, coro) -> None:
         if self._loop and self._loop.is_running():
@@ -598,6 +738,10 @@ class TVPlayer:
 
     async def _handle_end_reached(self) -> None:
         await asyncio.sleep(VLC_END_GRACE_SECONDS)
+
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            await _update_panel_safe()
+            return
 
         if self._vlc_advanced:
             self._vlc_advanced = False
@@ -688,7 +832,7 @@ class TVPlayer:
         except Exception as exc:
             log.warning("Could not post error message: %s", exc)
 
-        if self.episodes and self.current_index < len(self.episodes) - 1:
+        if self.current_media_kind != MEDIA_KIND_STREAM and self.episodes and self.current_index < len(self.episodes) - 1:
             await asyncio.sleep(1.0)
             async with player_lock:
                 self.next_episode()
@@ -727,6 +871,10 @@ class TVPlayer:
         if not self.episodes:
             return
 
+        self.current_media_kind = MEDIA_KIND_SHOW
+        self.current_stream_category = None
+        self.current_stream_name = None
+        self.current_stream_url = None
         self.last_error = None
         self.current_index = max(0, min(index, len(self.episodes) - 1))
         self._stamp_nav()
@@ -738,6 +886,13 @@ class TVPlayer:
             log.warning("load_show: empty list for '%s' — ignoring", show_name)
             return
 
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            self._recreate_player(stream_mode=False)
+
+        self.current_media_kind = MEDIA_KIND_SHOW
+        self.current_stream_category = None
+        self.current_stream_name = None
+        self.current_stream_url = None
         self.last_error = None
         self._vlc_advanced = False
 
@@ -771,7 +926,45 @@ class TVPlayer:
             self.last_error = str(e)
             log.error("load_show failed: %s", e)
 
+    def play_stream(self, category: str, stream_name: str, stream_url: str) -> None:
+        self.last_error = None
+        self._vlc_advanced = False
+
+        try:
+            self._recreate_player(stream_mode=True)
+
+            media = self.instance.media_new(stream_url)
+            media.add_option(":input-repeat=0")
+            media.add_option(":network-caching=8000")
+            media.add_option(":live-caching=8000")
+            media.add_option(":file-caching=3000")
+            media.add_option(":avcodec-hw=none")
+            media.add_option(":no-avcodec-dr")
+            media.add_option(":no-spu")
+            media.add_option(":no-sub-autodetect-file")
+            media.add_option(":clock-jitter=0")
+            media.add_option(":clock-synchro=0")
+
+            self.player.set_media(media)
+            self.current_media_kind = MEDIA_KIND_STREAM
+            self.current_show = f"Stream · {category}"
+            self.current_stream_category = category
+            self.current_stream_name = stream_name
+            self.current_stream_url = stream_url
+            self.episodes = []
+            self.current_index = 0
+            self._stamp_nav()
+            self.player.play()
+
+            log.info("Playing stream: %s / %s", category, stream_name)
+            save_state(self)
+        except Exception as e:
+            self.last_error = str(e)
+            log.error("play_stream failed: %s", e)
+
     def restore_position(self, position_ms: int) -> None:
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            return
         if position_ms < POSITION_MIN_RESTORE_MS:
             return
 
@@ -791,6 +984,8 @@ class TVPlayer:
         asyncio.create_task(_do())
 
     def next_episode(self) -> None:
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            return
         if not self.episodes:
             return
         if self.current_index < len(self.episodes) - 1:
@@ -799,6 +994,8 @@ class TVPlayer:
             self.play_index(0)
 
     def prev_episode(self) -> None:
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            return
         if self.current_index > 0:
             self.play_index(self.current_index - 1)
 
@@ -830,9 +1027,13 @@ class TVPlayer:
         return self.player.get_state() == vlc.State.Paused
 
     def get_current_ep_index(self) -> int:
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            return 0
         return self.current_index
 
     def get_current_ep_name(self) -> Optional[str]:
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            return self.current_stream_name
         if not self.episodes or self.current_index >= len(self.episodes):
             return None
         return self.episodes[self.current_index].stem
@@ -844,6 +1045,8 @@ class TVPlayer:
         return self.player.get_length()
 
     def get_actual_ep_index(self) -> int:
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            return -1
         if not self.episodes:
             return -1
 
