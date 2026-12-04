@@ -1376,6 +1376,10 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
             await inter.response.send_message("Please enter a show name.", ephemeral=True)
             return
 
+        # A channel send plus two reaction requests can exceed Discord's short
+        # interaction acknowledgement window. Acknowledge first, then do the work.
+        await inter.response.defer(ephemeral=True)
+
         suggestions = core.load_suggestions()
         entry = {
             "show_name": name,
@@ -1384,8 +1388,9 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
             "message_id": None,
         }
         suggestions.append(entry)
-        core.save_suggestions(suggestions)
+        await asyncio.to_thread(core.save_suggestions, suggestions)
 
+        posted = False
         try:
             if get_tv_channel is None:
                 raise RuntimeError("get_tv_channel callback is not wired")
@@ -1400,15 +1405,21 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
             )
             await msg.add_reaction("✅")
             await msg.add_reaction("❌")
-            suggestions[-1]["message_id"] = msg.id
-            core.save_suggestions(suggestions)
+            entry["message_id"] = msg.id
+            await asyncio.to_thread(core.save_suggestions, suggestions)
+            posted = True
         except Exception as e:
             core.log.warning("Could not post suggestion: %s", e)
 
-        await inter.response.send_message(
-            f"✅ **{name}** has been posted to chat for everyone to vote on!",
-            ephemeral=True,
-        )
+        if posted:
+            content = f"✅ **{name}** has been posted to chat for everyone to vote on!"
+        else:
+            content = (
+                f"⚠️ **{name}** was saved, but Discord would not let me post the "
+                "voting message. It will remain in the suggestions file."
+            )
+
+        await inter.edit_original_response(content=content)
 
 
 class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):

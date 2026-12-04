@@ -6,11 +6,12 @@ import logging
 import os
 import random
 import re
+import shutil
 import time
 import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeAlias
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
 
 import discord
 import vlc
@@ -54,6 +55,105 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 log = logging.getLogger("tv_bot")
+
+
+_JSON_LOCKS_GUARD = threading.Lock()
+_JSON_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _json_lock_for(path: str | Path) -> threading.RLock:
+    """Return one re-entrant lock per JSON file inside this process."""
+    key = os.path.normcase(os.path.abspath(os.fspath(path)))
+    with _JSON_LOCKS_GUARD:
+        lock = _JSON_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _JSON_LOCKS[key] = lock
+        return lock
+
+
+def _read_json_file(path: str | Path, default: Any) -> Any:
+    """Read JSON, falling back to the last valid backup when possible."""
+    target = Path(path)
+    backup = target.with_name(target.name + ".bak")
+    lock = _json_lock_for(target)
+
+    with lock:
+        try:
+            with open(target, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning("Could not read JSON file '%s': %s", target, e)
+
+        try:
+            with open(backup, encoding="utf-8") as f:
+                data = json.load(f)
+            log.warning("Recovered JSON data for '%s' from backup '%s'", target, backup)
+            return data
+        except FileNotFoundError:
+            return default
+        except Exception as e:
+            log.warning("Could not read JSON backup '%s': %s", backup, e)
+            return default
+
+
+def _atomic_write_json(path: str | Path, data: Any, *, indent: int = 2) -> None:
+    """Write JSON atomically with a process-local lock and last-good backup."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = target.with_name(target.name + ".bak")
+    unique = f"{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
+    temp = target.with_name(f".{target.name}.{unique}.tmp")
+    backup_temp = target.with_name(f".{target.name}.{unique}.bak.tmp")
+    lock = _json_lock_for(target)
+
+    with lock:
+        try:
+            with open(temp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, indent=indent, ensure_ascii=False)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+
+            if target.exists():
+                try:
+                    with open(target, encoding="utf-8") as existing:
+                        json.load(existing)
+                    shutil.copy2(target, backup_temp)
+                    os.replace(backup_temp, backup)
+                except Exception:
+                    # Do not overwrite a known-good backup with corrupt data.
+                    pass
+
+            os.replace(temp, target)
+        finally:
+            for leftover in (temp, backup_temp):
+                try:
+                    if leftover.exists():
+                        leftover.unlink()
+                except Exception:
+                    pass
+
+
+def _log_background_result(future: Any, label: str) -> None:
+    try:
+        future.result()
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        # run_coroutine_threadsafe uses concurrent.futures.CancelledError.
+        if e.__class__.__name__ == "CancelledError":
+            return
+        log.error(
+            "Background task '%s' failed: %s",
+            label,
+            e,
+            exc_info=(type(e), e, e.__traceback__),
+        )
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -115,6 +215,14 @@ VLC_END_GRACE_SECONDS = 1.0
 STREAM_END_IGNORE_SECONDS = 4.0
 STREAM_STARTUP_WATCHDOG_SECONDS = 18.0
 STREAM_END_MIN_PROGRESS_MS = 3_000
+# Local-show VLC recovery is deliberately bounded. A failed episode gets one
+# retry, then the bot moves on. This keeps a bad/missing file from freezing the
+# channel without restoring the old recursive error -> skip -> error loop.
+LOCAL_PLAYBACK_ERROR_MAX_RETRIES = max(0, int(_env_float("TV_LOCAL_ERROR_MAX_RETRIES", 1)))
+LOCAL_PLAYBACK_ERROR_RETRY_DELAY_SECONDS = max(0.25, _env_float("TV_LOCAL_ERROR_RETRY_DELAY_SECONDS", 2.0))
+LOCAL_PLAYBACK_ERROR_SKIP_DELAY_SECONDS = max(0.0, _env_float("TV_LOCAL_ERROR_SKIP_DELAY_SECONDS", 1.0))
+LOCAL_PLAYBACK_ERROR_MEMORY_SECONDS = max(60.0, _env_float("TV_LOCAL_ERROR_MEMORY_SECONDS", 1800.0))
+LOCAL_PLAYBACK_ERROR_STABLE_RESET_SECONDS = max(5.0, _env_float("TV_LOCAL_ERROR_STABLE_RESET_SECONDS", 30.0))
 PANEL_EMBED_TITLE_PREFIX = "📺"
 SHUFFLE_OFF = "off"
 SHUFFLE_EPISODES = "episodes"
@@ -196,6 +304,7 @@ TRIGGER_LABELS: Dict[str, str] = {
     "auto:ended": "auto-played",
     "auto:shuffle": "shuffled to",
     "auto:queue": "from queue",
+    "auto:error": "recovered from playback error",
     "restore": "restored",
     "history:selected": "picked from history",
     "stream:selected": "played stream",
@@ -254,20 +363,15 @@ def save_state(player: "TVPlayer") -> None:
         "resume_shuffle_mode": player.resume_shuffle_mode if player.resume_shuffle_mode in VALID_SHUFFLE_MODES else SHUFFLE_OFF,
     }
     player._last_saved_position_ms = pos_ms
-    tmp = STATE_FILE + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-        os.replace(tmp, STATE_FILE)
+        _atomic_write_json(STATE_FILE, state)
     except Exception as e:
         log.warning("Could not save state: %s", e)
 
 
 def load_state() -> dict:
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            raw = json.load(f)
-    except Exception:
+    raw = _read_json_file(STATE_FILE, {})
+    if not isinstance(raw, dict):
         return {}
 
     state: dict = {}
@@ -349,20 +453,13 @@ def load_state() -> dict:
 
 
 def load_suggestions() -> List[Dict]:
-    try:
-        with open(SUGGESTIONS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    data = _read_json_file(SUGGESTIONS_FILE, [])
+    return data if isinstance(data, list) else []
 
 
 def save_suggestions(suggestions: List[Dict]) -> None:
-    tmp = SUGGESTIONS_FILE + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(suggestions, f, indent=2)
-        os.replace(tmp, SUGGESTIONS_FILE)
+        _atomic_write_json(SUGGESTIONS_FILE, suggestions)
     except Exception as e:
         log.warning("Could not save suggestions: %s", e)
 
@@ -390,20 +487,13 @@ def build_suggestions_embed() -> discord.Embed:
 
 
 def load_history() -> List[Dict]:
-    try:
-        with open(HISTORY_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    data = _read_json_file(HISTORY_FILE, [])
+    return data if isinstance(data, list) else []
 
 
 def _save_history(history: List[Dict]) -> None:
-    tmp = HISTORY_FILE + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(history[-HISTORY_MAX_DISK:], f, indent=2)
-        os.replace(tmp, HISTORY_FILE)
+        _atomic_write_json(HISTORY_FILE, history[-HISTORY_MAX_DISK:])
     except Exception as e:
         log.warning("Could not save history: %s", e)
 
@@ -446,9 +536,10 @@ def log_history(
     if stream_uploader:
         entry["stream_uploader"] = stream_uploader
 
-    history = load_history()
-    history.append(entry)
-    _save_history(history)
+    with _json_lock_for(HISTORY_FILE):
+        history = load_history()
+        history.append(entry)
+        _save_history(history)
     log.debug("[History] %s — %s (%s by %s)", show, ep_name, trigger, user)
 
 
@@ -486,8 +577,7 @@ play_queue: List[Dict] = []
 def load_queue() -> None:
     global play_queue
     try:
-        with open(QUEUE_FILE, encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_json_file(QUEUE_FILE, [])
         play_queue = data if isinstance(data, list) else []
         changed = False
         for item in play_queue:
@@ -523,11 +613,8 @@ def load_queue() -> None:
 
 
 def save_queue() -> None:
-    tmp = QUEUE_FILE + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(play_queue, f, indent=2)
-        os.replace(tmp, QUEUE_FILE)
+        _atomic_write_json(QUEUE_FILE, play_queue)
     except Exception as e:
         log.warning("Could not save TV queue: %s", e)
 
@@ -1229,11 +1316,7 @@ def add_youtube_playlist_to_streams(name: str, url: str, added_by: str) -> bool:
     )
 
     try:
-        stream_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = stream_file.with_suffix(stream_file.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(raw, f, indent=2)
-        os.replace(tmp, stream_file)
+        _atomic_write_json(stream_file, raw)
     except Exception as e:
         log.warning("Could not save YouTube playlist to streams file '%s': %s", stream_file, e)
         raise
@@ -3088,6 +3171,11 @@ class TVPlayer:
         self._panel_progress_task: Optional[Any] = None
         self._panel_progress_token: int = 0
         self._started_playback: bool = False
+        self._playback_token: int = 0
+        self._last_error_handled_token: int = -1
+        self._local_error_attempts: Dict[str, Tuple[int, float]] = {}
+        self._local_failed_until: Dict[str, float] = {}
+        self._local_error_stable_task: Optional[Any] = None
         self._restore_task: Optional[asyncio.Task] = None
         self._stream_started_at: float = 0.0
         self._ignore_stream_end_until: float = 0.0
@@ -3140,6 +3228,232 @@ class TVPlayer:
                 except Exception:
                     pass
             setattr(self, task_name, None)
+
+    def _cancel_local_error_stable_reset(self) -> None:
+        task = self._local_error_stable_task
+        self._local_error_stable_task = None
+        if task is not None:
+            try:
+                if hasattr(task, "done") and not task.done():
+                    task.cancel()
+                elif hasattr(task, "cancel"):
+                    task.cancel()
+            except Exception:
+                pass
+
+    def _begin_playback_attempt(self) -> int:
+        """Start a new media attempt and invalidate stale VLC error callbacks."""
+        self._cancel_local_error_stable_reset()
+        self._playback_token += 1
+        self._last_error_handled_token = -1
+        self._started_playback = False
+        return self._playback_token
+
+    def _current_local_episode_key(self) -> str:
+        if self.current_media_kind != MEDIA_KIND_SHOW:
+            return ""
+        if not self.episodes or self.current_index < 0 or self.current_index >= len(self.episodes):
+            return ""
+        try:
+            return os.path.normcase(os.path.abspath(os.fspath(self.episodes[self.current_index])))
+        except Exception:
+            return str(self.episodes[self.current_index])
+
+    @staticmethod
+    def _episode_error_key(episode: Path) -> str:
+        try:
+            return os.path.normcase(os.path.abspath(os.fspath(episode)))
+        except Exception:
+            return str(episode)
+
+    def _prune_local_error_memory(self) -> None:
+        now = time.monotonic()
+        self._local_error_attempts = {
+            key: value
+            for key, value in self._local_error_attempts.items()
+            if now - float(value[1]) < LOCAL_PLAYBACK_ERROR_MEMORY_SECONDS
+        }
+        self._local_failed_until = {
+            key: until
+            for key, until in self._local_failed_until.items()
+            if float(until) > now
+        }
+
+    def _schedule_local_error_stable_reset(self) -> None:
+        """Forget a transient error after the retried episode plays stably."""
+        if self.current_media_kind != MEDIA_KIND_SHOW:
+            return
+
+        episode_key = self._current_local_episode_key()
+        if not episode_key:
+            return
+
+        token = self._playback_token
+        self._cancel_local_error_stable_reset()
+
+        async def _reset_after_stable_playback() -> None:
+            await asyncio.sleep(LOCAL_PLAYBACK_ERROR_STABLE_RESET_SECONDS)
+            if token != self._playback_token:
+                return
+            if episode_key != self._current_local_episode_key():
+                return
+            if not self._started_playback:
+                return
+            try:
+                if self.get_time_ms() < 5_000:
+                    return
+            except Exception:
+                return
+
+            self._local_error_attempts.pop(episode_key, None)
+            self._local_failed_until.pop(episode_key, None)
+            log.info(
+                "[VLC Recovery] Episode remained stable for %.0fs; cleared its error memory: %s",
+                LOCAL_PLAYBACK_ERROR_STABLE_RESET_SECONDS,
+                self.get_current_ep_name() or episode_key,
+            )
+
+        coro = _reset_after_stable_playback()
+        if self._loop and self._loop.is_running():
+            self._local_error_stable_task = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._local_error_stable_task = loop.create_task(coro)
+        except RuntimeError:
+            coro.close()
+
+    def _episode_recently_failed(self, episode: Path) -> bool:
+        self._prune_local_error_memory()
+        return self._local_failed_until.get(self._episode_error_key(episode), 0.0) > time.monotonic()
+
+    def _pick_recovery_episode_index(
+        self,
+        episodes: List[Path],
+        failed_path: Path,
+        failed_index: int,
+        *,
+        random_pick: bool,
+    ) -> Optional[int]:
+        if not episodes:
+            return None
+
+        failed_key = self._episode_error_key(failed_path)
+        candidates = [
+            idx
+            for idx, episode in enumerate(episodes)
+            if self._episode_error_key(episode) != failed_key
+            and not self._episode_recently_failed(episode)
+        ]
+
+        # If every alternative has a recent failure, allow one of those instead
+        # of returning to the file that just failed.
+        if not candidates:
+            candidates = [
+                idx
+                for idx, episode in enumerate(episodes)
+                if self._episode_error_key(episode) != failed_key
+            ]
+
+        if not candidates:
+            return None
+
+        if random_pick:
+            return random.choice(candidates)
+
+        # Normal mode keeps sequence order. If the failed path disappeared from
+        # the refreshed cache, the item now at the old index is the next episode.
+        try:
+            current_in_fresh = episodes.index(failed_path)
+            desired_start = current_in_fresh + 1
+        except ValueError:
+            desired_start = max(0, min(int(failed_index), len(episodes) - 1))
+
+        for offset in range(len(episodes)):
+            idx = (desired_start + offset) % len(episodes)
+            if idx in candidates:
+                return idx
+        return candidates[0]
+
+    async def _recover_from_local_playback_error(
+        self,
+        *,
+        failed_show: str,
+        failed_path: Path,
+        failed_index: int,
+        failed_token: int,
+    ) -> None:
+        if failed_token != self._playback_token:
+            return
+        if self._current_local_episode_key() != self._episode_error_key(failed_path):
+            return
+
+        shows = get_shows()
+
+        if self.shuffle_mode == SHUFFLE_SHOWS:
+            show_names = [name for name, episodes in shows.items() if episodes]
+            if len(show_names) > 1:
+                show_names = [name for name in show_names if name != failed_show]
+            random.shuffle(show_names)
+
+            for show_name in show_names:
+                episodes = list(shows.get(show_name, []))
+                candidates = [
+                    idx for idx, episode in enumerate(episodes)
+                    if not self._episode_recently_failed(episode)
+                ]
+                if not candidates:
+                    candidates = list(range(len(episodes)))
+                if not candidates:
+                    continue
+
+                next_index = random.choice(candidates)
+                async with player_lock:
+                    self.load_show(show_name, episodes, start_index=next_index)
+                log.info(
+                    "[VLC Recovery] Random mode moved from failed %s ep %d to %s ep %d",
+                    failed_show,
+                    failed_index + 1,
+                    show_name,
+                    next_index + 1,
+                )
+                log_history(show_name, episodes[next_index].stem, next_index, "auto:error", user="Auto")
+                channel = await _get_tv_channel_safe()
+                await _repost_panel_safe(channel)
+                return
+
+        episodes = list(shows.get(failed_show, []))
+        next_index = self._pick_recovery_episode_index(
+            episodes,
+            failed_path,
+            failed_index,
+            random_pick=self.shuffle_mode == SHUFFLE_EPISODES,
+        )
+
+        if next_index is None:
+            self.last_error = (
+                f"VLC could not play {failed_path.stem}. "
+                "No different episode is currently available, so playback was stopped."
+            )
+            log.warning("[VLC Recovery] No alternate episode available after failure: %s", failed_path)
+            await _update_panel_safe()
+            return
+
+        async with player_lock:
+            self.load_show(failed_show, episodes, start_index=next_index)
+
+        mode_label = "random episode" if self.shuffle_mode == SHUFFLE_EPISODES else "next episode"
+        log.info(
+            "[VLC Recovery] Skipped failed %s ep %d and loaded %s ep %d",
+            failed_show,
+            failed_index + 1,
+            mode_label,
+            next_index + 1,
+        )
+        log_history(failed_show, episodes[next_index].stem, next_index, "auto:error", user="Auto")
+        channel = await _get_tv_channel_safe()
+        await _repost_panel_safe(channel)
 
     async def _panel_progress_loop(self, token: int) -> None:
         while token == self._panel_progress_token:
@@ -3417,6 +3731,7 @@ class TVPlayer:
         self._cancel_stream_start_watchdog()
         self._cancel_panel_progress_updates()
         self._cancel_introdb_skip_monitor()
+        self._cancel_local_error_stable_reset()
         self._spotify_duration_ms = 0
         self._spotify_started_at = 0.0
         self._pending_spotify_audio_start_url = ""
@@ -3695,6 +4010,7 @@ class TVPlayer:
 
             self._vlc_advanced = False
             self._started_playback = False
+            self._cancel_local_error_stable_reset()
             log.debug("VLC instance released")
 
     def _ensure_vlc(self, stream_mode: bool = False) -> None:
@@ -3702,9 +4018,36 @@ class TVPlayer:
             return
         self._recreate_player(stream_mode=stream_mode)
 
-    def _dispatch(self, coro) -> None:
-        if self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(coro, self._loop)
+    def _dispatch(self, coro, label: str = "TVPlayer callback") -> None:
+        """Schedule a coroutine from either VLC worker threads or the Discord loop."""
+        if coro is None:
+            return
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        try:
+            if self._loop and self._loop.is_running():
+                if running_loop is self._loop:
+                    task = self._loop.create_task(coro)
+                    task.add_done_callback(lambda done: _log_background_result(done, label))
+                else:
+                    future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+                    future.add_done_callback(lambda done: _log_background_result(done, label))
+                return
+
+            if running_loop is not None:
+                task = running_loop.create_task(coro)
+                task.add_done_callback(lambda done: _log_background_result(done, label))
+                return
+        except Exception as e:
+            log.warning("Could not schedule %s: %s", label, e)
+
+        if inspect.iscoroutine(coro):
+            coro.close()
+        log.debug("Dropped %s because no running event loop was available", label)
 
     def _apply_target_volume(self, reason: str = "", force: bool = False) -> bool:
         """Re-apply the bot-controlled VLC volume if libVLC drifts from it."""
@@ -3753,7 +4096,7 @@ class TVPlayer:
         self._dispatch(self._handle_end_reached())
 
     def _on_vlc_error(self, event) -> None:
-        self._dispatch(self._handle_error())
+        self._dispatch(self._handle_error(self._playback_token))
 
     def _on_vlc_length_changed(self, event) -> None:
         self._dispatch(_update_panel_safe())
@@ -3775,6 +4118,7 @@ class TVPlayer:
     def _on_vlc_playing(self, event) -> None:
         self._started_playback = True
         self._cancel_stream_start_watchdog()
+        self._schedule_local_error_stable_reset()
         now = time.monotonic()
         if now - self._last_playing_evt_time >= 2.0:
             self._last_playing_evt_time = now
@@ -4224,19 +4568,107 @@ class TVPlayer:
         channel = await _get_tv_channel_safe()
         await _repost_panel_safe(channel)
 
-    async def _handle_error(self) -> None:
+    async def _handle_error(self, playback_token: int) -> None:
+        # Ignore delayed errors from media that the user already skipped away
+        # from, and collapse duplicate VLC error events for the same attempt.
+        if playback_token != self._playback_token:
+            return
+        if self._last_error_handled_token == playback_token:
+            log.debug("[VLC Event] Ignoring duplicate playback error for token %d", playback_token)
+            return
+        self._last_error_handled_token = playback_token
+
         ep_name = self.get_current_ep_name() or "unknown file"
-        self.last_error = f"VLC error on: {ep_name}"
+        try:
+            current_ms = max(0, self.get_time_ms())
+        except Exception:
+            current_ms = 0
+        started = bool(self._started_playback or current_ms >= STREAM_END_MIN_PROGRESS_MS)
 
         log.warning(
-            "[VLC Event] Playback error on %s (show=%s, index=%d, started=%s)",
+            "[VLC Event] Playback error on %s (show=%s, index=%d, started=%s, position=%s)",
             ep_name,
             self.current_show,
             self.current_index,
-            self._started_playback,
+            started,
+            format_ms(current_ms),
         )
 
+        # Streams keep their existing startup watchdog/queue behavior. This
+        # bounded retry/skip path is only for local-show episodes.
+        if self.current_media_kind != MEDIA_KIND_SHOW or not self.episodes:
+            self.last_error = f"VLC error on: {ep_name}"
+            await _update_panel_safe()
+            return
+
+        failed_show = str(self.current_show or "Unknown Show")
+        failed_index = max(0, min(self.current_index, len(self.episodes) - 1))
+        failed_path = Path(self.episodes[failed_index])
+        failed_key = self._episode_error_key(failed_path)
+
+        self._prune_local_error_memory()
+        previous_count, previous_at = self._local_error_attempts.get(failed_key, (0, 0.0))
+        if time.monotonic() - float(previous_at) >= LOCAL_PLAYBACK_ERROR_MEMORY_SECONDS:
+            previous_count = 0
+        attempt_count = int(previous_count) + 1
+        self._local_error_attempts[failed_key] = (attempt_count, time.monotonic())
+
+        current_shows = get_shows()
+        fresh_episodes = list(current_shows.get(failed_show, []))
+        file_still_in_cache = failed_show in current_shows and failed_path in fresh_episodes
+        should_retry = (
+            not started
+            and file_still_in_cache
+            and attempt_count <= LOCAL_PLAYBACK_ERROR_MAX_RETRIES
+        )
+
+        if should_retry:
+            self.last_error = f"VLC could not start {failed_path.stem}. Retrying once…"
+            log.warning(
+                "[VLC Recovery] Retrying failed episode once in %.1fs: %s",
+                LOCAL_PLAYBACK_ERROR_RETRY_DELAY_SECONDS,
+                failed_path,
+            )
+            await _update_panel_safe()
+            await asyncio.sleep(LOCAL_PLAYBACK_ERROR_RETRY_DELAY_SECONDS)
+
+            if playback_token != self._playback_token:
+                return
+            if failed_key != self._current_local_episode_key():
+                return
+            if self._started_playback:
+                self.last_error = None
+                await _update_panel_safe()
+                return
+
+            async with player_lock:
+                self.play_index(failed_index)
+            return
+
+        self._local_failed_until[failed_key] = time.monotonic() + LOCAL_PLAYBACK_ERROR_MEMORY_SECONDS
+
+        reason = "failed after playback began" if started else "failed again during startup"
+        if not file_still_in_cache:
+            reason = "is no longer present in the refreshed library cache"
+
+        self.last_error = f"VLC error on {failed_path.stem}; skipping this episode."
+        log.warning(
+            "[VLC Recovery] Episode %s; skipping after %.1fs: %s",
+            reason,
+            LOCAL_PLAYBACK_ERROR_SKIP_DELAY_SECONDS,
+            failed_path,
+        )
         await _update_panel_safe()
+
+        if LOCAL_PLAYBACK_ERROR_SKIP_DELAY_SECONDS > 0:
+            await asyncio.sleep(LOCAL_PLAYBACK_ERROR_SKIP_DELAY_SECONDS)
+
+        await self._recover_from_local_playback_error(
+            failed_show=failed_show,
+            failed_path=failed_path,
+            failed_index=failed_index,
+            failed_token=playback_token,
+        )
 
     async def _handle_time_changed(self) -> None:
         now = time.monotonic()
@@ -4321,9 +4753,9 @@ class TVPlayer:
         self._stream_started_at = 0.0
         self._ignore_stream_end_until = 0.0
         self.last_error = None
-        self._started_playback = False
         self.current_index = max(0, min(index, len(self.episodes) - 1))
         self._stamp_nav()
+        self._begin_playback_attempt()
         self.list_player.play_item_at_index(self.current_index)
         self._set_fullscreen()
         self._restart_introdb_skip_monitor()
@@ -4380,6 +4812,7 @@ class TVPlayer:
             self.episodes = episodes
             self.current_index = max(0, min(start_index, len(episodes) - 1))
             self._stamp_nav()
+            self._begin_playback_attempt()
             self.list_player.play_item_at_index(self.current_index)
             self._set_fullscreen()
             self._restart_introdb_skip_monitor()
@@ -4495,7 +4928,21 @@ class TVPlayer:
         save_state(self)
 
     def _on_spotify_audio_started(self, original_url: str, started_at_monotonic: float) -> None:
-        """Thread-safe callback target used by sptfy/lyrics.py."""
+        """Forward Spotify audio detection onto the Discord asyncio loop safely."""
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(
+                    self._apply_spotify_audio_started,
+                    original_url,
+                    started_at_monotonic,
+                )
+                return
+            except RuntimeError as e:
+                log.debug("Could not forward Spotify audio-start callback to event loop: %s", e)
+
+        # Startup/tests may not have wired a loop yet. In normal bot operation this
+        # branch is not used.
         self._apply_spotify_audio_started(original_url, started_at_monotonic)
 
     def _schedule_spotify_auto_stop(self, original_url: str, duration_ms: int) -> None:
@@ -4777,6 +5224,7 @@ class TVPlayer:
             self.episodes = []
             self.current_index = 0
             self._stamp_nav()
+            self._begin_playback_attempt()
             self.player.play()
             self._set_fullscreen()
 
@@ -4922,6 +5370,31 @@ class TVPlayer:
             except Exception:
                 return vlc.State.Stopped
 
+    async def shutdown(self) -> None:
+        """Persist playback and release browser, karaoke, task, and VLC resources."""
+        try:
+            save_state(self)
+        except Exception as e:
+            log.warning("Could not save final playback state during shutdown: %s", e)
+
+        self._cancel_pending_ui_tasks()
+        self._cancel_panel_progress_updates()
+        self._cancel_introdb_skip_monitor()
+        self._cancel_stream_start_watchdog()
+        self._cancel_spotify_end_task()
+
+        try:
+            spotify_tools.close_current_karaoke(invalidate_pending=True)
+        except Exception as e:
+            log.debug("Could not close karaoke during shutdown: %s", e)
+
+        try:
+            await asyncio.to_thread(self._release_vlc)
+        except Exception as e:
+            log.warning("Could not release VLC cleanly during shutdown: %s", e)
+        finally:
+            self._loop = None
+
     def is_paused(self) -> bool:
         with self._vlc_lock:
             if self.player is None:
@@ -4977,6 +5450,38 @@ class TVPlayer:
             except Exception:
                 return 0
 
+    @staticmethod
+    def _normalize_media_location(value: Any) -> str:
+        raw = unquote(str(value or "").strip())
+        if not raw:
+            return ""
+
+        try:
+            parsed = urlparse(raw)
+        except Exception:
+            parsed = None
+
+        if parsed is not None and parsed.scheme.lower() in {"http", "https"}:
+            normalized = parsed._replace(
+                scheme=parsed.scheme.lower(),
+                netloc=parsed.netloc.lower(),
+            )
+            return urlunparse(normalized)
+
+        if parsed is not None and parsed.scheme.lower() == "file":
+            path_text = parsed.path
+            if parsed.netloc and parsed.netloc.lower() not in {"", "localhost"}:
+                path_text = f"//{parsed.netloc}{path_text}"
+            return "file:" + os.path.normcase(os.path.normpath(path_text))
+
+        if parsed is not None and parsed.scheme:
+            return raw
+
+        try:
+            return "path:" + os.path.normcase(os.path.abspath(os.path.expanduser(raw)))
+        except Exception:
+            return raw
+
     def get_actual_ep_index(self) -> int:
         if self.current_media_kind == MEDIA_KIND_STREAM:
             return -1
@@ -4985,17 +5490,31 @@ class TVPlayer:
         if self.player is None:
             return -1
 
-        media = self.player.get_media()
+        try:
+            media = self.player.get_media()
+        except Exception:
+            media = None
         if not media:
             return -1
 
         try:
-            mrl = media.get_mrl()
-            for i, ep in enumerate(self.episodes):
-                if ep.as_uri() == mrl:
-                    return i
+            current_mrl = self._normalize_media_location(media.get_mrl())
         except Exception:
-            pass
+            return -1
+
+        for i, ep in enumerate(self.episodes):
+            candidates = [get_episode_playback_mrl(ep), str(ep)]
+            try:
+                candidates.append(ep.as_uri())
+            except Exception:
+                pass
+
+            if any(
+                self._normalize_media_location(candidate) == current_mrl
+                for candidate in candidates
+                if candidate
+            ):
+                return i
 
         return -1
 

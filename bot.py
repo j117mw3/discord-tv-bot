@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Optional
+from typing import Any, Coroutine, Optional
 
 import discord
 
@@ -11,13 +11,25 @@ import ui
 
 intents = discord.Intents.default()
 intents.messages = True
-bot = discord.Client(intents=intents)
+
+
+class TVBotClient(discord.Client):
+    async def close(self) -> None:
+        await _shutdown_runtime()
+        await super().close()
+
+
+bot = TVBotClient(intents=intents)
 
 panel_message: Optional[discord.Message] = None
 _panel_view: Optional[ui.MainControlView] = None
 _watchdog_task: Optional[asyncio.Task] = None
 _library_watchdog_task: Optional[asyncio.Task] = None
+_panel_repost_debounce_task: Optional[asyncio.Task] = None
+_background_tasks: set[asyncio.Task] = set()
 _ready_called = False
+_ready_initializing = False
+_shutdown_started = False
 repost_lock: Optional[asyncio.Lock] = None
 _tv_channel_cache: Optional[discord.abc.GuildChannel] = None
 _last_panel_state_signature: Optional[tuple] = None
@@ -36,6 +48,54 @@ _PANEL_CONTROL_IDS = {
     "tv_skip",
     "shows_menu",
 }
+
+
+def _background_task_done(task: asyncio.Task, label: str) -> None:
+    _background_tasks.discard(task)
+    if task.cancelled():
+        return
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        return
+    if error is not None:
+        core.log.error("Background task '%s' failed: %s", label, error, exc_info=(type(error), error, error.__traceback__))
+
+
+def _create_background_task(coro: Coroutine[Any, Any, Any], label: str) -> asyncio.Task:
+    task = asyncio.create_task(coro, name=label)
+    _background_tasks.add(task)
+    task.add_done_callback(lambda done: _background_task_done(done, label))
+    return task
+
+
+async def _shutdown_runtime() -> None:
+    global _shutdown_started, _watchdog_task, _library_watchdog_task, _panel_repost_debounce_task
+
+    if _shutdown_started:
+        return
+    _shutdown_started = True
+    core.log.info("Shutting down TV bot cleanly")
+
+    current = asyncio.current_task()
+    tasks = [
+        task
+        for task in list(_background_tasks)
+        if task is not current and not task.done()
+    ]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    _watchdog_task = None
+    _library_watchdog_task = None
+    _panel_repost_debounce_task = None
+
+    try:
+        await core.tv.shutdown()
+    except Exception as e:
+        core.log.warning("TV player shutdown failed: %s", e, exc_info=True)
 
 
 def _is_retryable_discord_http(error: discord.HTTPException) -> bool:
@@ -246,14 +306,11 @@ async def repost_panel(channel) -> None:
     if repost_lock is None:
         return
 
+    old: Optional[discord.Message] = None
+    new_message: Optional[discord.Message] = None
+
     async with repost_lock:
         old = panel_message
-        panel_message = None
-        _panel_view = None
-        _last_panel_state_signature = None
-
-        await delete_panel_message(old)
-
         view = ui.MainControlView().sync_state()
 
         try:
@@ -264,17 +321,26 @@ async def repost_panel(channel) -> None:
                     silent=True,
                 )
 
-            panel_message = await _with_discord_retries("send TV panel", send_panel)
+            new_message = await _with_discord_retries("send TV panel", send_panel)
         except discord.HTTPException as e:
-            core.log.warning("Could not send TV panel after retries. Discord may be temporarily unavailable: %s", e)
+            # Keep the existing panel alive if Discord refuses the replacement.
+            core.log.warning(
+                "Could not send replacement TV panel after retries; keeping the current panel: %s",
+                e,
+            )
             return
 
+        panel_message = new_message
         _panel_view = view
         _last_panel_state_signature = _build_panel_state_signature()
         _last_panel_edit_at = time.monotonic()
 
+    if old is not None and new_message is not None and old.id != new_message.id:
+        await delete_panel_message(old)
+
+    if new_message is not None:
         try:
-            await cleanup_old_panels(channel, keep_message_id=panel_message.id, limit=25)
+            await cleanup_old_panels(channel, keep_message_id=new_message.id, limit=25)
         except discord.HTTPException as e:
             core.log.warning("Could not clean up old panels after repost: %s", e)
 
@@ -287,26 +353,36 @@ async def update_panel() -> None:
 
     need_repost = False
 
-    async with repost_lock:
-        if panel_message is None:
-            need_repost = True
-        else:
-            if _panel_view is None:
-                _panel_view = ui.MainControlView()
+    while True:
+        async with repost_lock:
+            if panel_message is None:
+                need_repost = True
+                break
 
             next_signature = _build_panel_state_signature()
             if next_signature == _last_panel_state_signature:
                 return
 
             remaining = PANEL_EDIT_MIN_INTERVAL_SECONDS - (time.monotonic() - _last_panel_edit_at)
-            if remaining > 0:
-                await asyncio.sleep(remaining)
+
+        # Do not hold the repost lock while throttling. Other state changes or a
+        # panel replacement can continue, and the signature is checked again.
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+            continue
+
+        async with repost_lock:
+            if panel_message is None:
+                need_repost = True
+                break
+
+            next_signature = _build_panel_state_signature()
+            if next_signature == _last_panel_state_signature:
+                return
 
             try:
-                # Rebuild the view on every panel edit instead of reusing the old
-                # instance. The button layout changes between show mode and stream
-                # mode (seek buttons vs Add button), and a reused View can keep
-                # half of the old layout after Spotify/YouTube returns to shows.
+                # Rebuild the view on every panel edit because the layout changes
+                # between show mode and stream mode.
                 _panel_view = ui.MainControlView().sync_state()
                 synced_view = _panel_view
 
@@ -337,6 +413,7 @@ async def update_panel() -> None:
                 _panel_view = None
                 _last_panel_state_signature = None
                 need_repost = True
+                break
             except discord.HTTPException as e:
                 core.log.warning("update_panel HTTP error: %s", e)
                 return
@@ -406,7 +483,13 @@ async def _restore_stream_state(state: dict) -> None:
 
     if restore_name and restore_url:
         async with core.player_lock:
-            core.tv.play_stream(restore_category, restore_name, restore_url, restore_source_type)
+            await asyncio.to_thread(
+                core.tv.play_stream,
+                restore_category,
+                restore_name,
+                restore_url,
+                restore_source_type,
+            )
             core.tv.set_volume(saved_volume)
         core.log_history(
             f"Stream · {restore_category}",
@@ -455,77 +538,97 @@ async def _restore_show_state(state: dict, shows: dict) -> None:
 
 @bot.event
 async def on_ready() -> None:
-    global repost_lock, _ready_called, _watchdog_task, _library_watchdog_task
+    global repost_lock, _ready_called, _ready_initializing
+    global _watchdog_task, _library_watchdog_task
 
-    if _ready_called:
+    if _ready_called or _ready_initializing:
         return
-    _ready_called = True
 
-    repost_lock = asyncio.Lock()
-
-    core.log.info("Logged in as %s (%s)", bot.user, bot.user.id)
-
-    wire_modules()
-
-    core.tv._loop = asyncio.get_running_loop()
-
-    core.log.info("Loading TV libraries off the Discord event loop")
-    await asyncio.to_thread(core.load_shows_cache)
-    await asyncio.to_thread(core.load_streams_cache)
-    await asyncio.to_thread(core.load_queue)
-    core.schedule_prefetch_for_existing_queue()
-
-    channel = None
+    _ready_initializing = True
     try:
-        channel = await get_tv_channel()
-    except discord.HTTPException as e:
-        core.log.warning("TV channel is not available yet. Panel will retry from watchdog: %s", e)
+        repost_lock = asyncio.Lock()
 
-    if channel is not None:
+        core.log.info("Logged in as %s (%s)", bot.user, bot.user.id)
+
+        wire_modules()
+        core.tv._loop = asyncio.get_running_loop()
+
+        core.log.info("Loading TV libraries off the Discord event loop")
+        await asyncio.to_thread(core.load_shows_cache)
+        await asyncio.to_thread(core.load_streams_cache)
+        await asyncio.to_thread(core.load_queue)
+        core.schedule_prefetch_for_existing_queue()
+
+        channel = None
         try:
-            await cleanup_old_panels(channel)
+            channel = await get_tv_channel()
         except discord.HTTPException as e:
-            core.log.warning("Could not clean up old panels during startup: %s", e)
+            core.log.warning("TV channel is not available yet. Panel will retry from watchdog: %s", e)
 
-    state = core.load_state()
-    shows = core.get_shows()
+        state = core.load_state()
+        shows = core.get_shows()
 
-    core.PANEL_HIDDEN = state.get("panel_hidden", False)
-    if hasattr(core, "apply_introdb_skip_state"):
-        core.apply_introdb_skip_state(state)
-    elif "introdb_skip_enabled" in state:
-        core.set_introdb_skip_enabled(bool(state.get("introdb_skip_enabled")))
+        core.PANEL_HIDDEN = state.get("panel_hidden", False)
+        if hasattr(core, "apply_introdb_skip_state"):
+            core.apply_introdb_skip_state(state)
+        elif "introdb_skip_enabled" in state:
+            core.set_introdb_skip_enabled(bool(state.get("introdb_skip_enabled")))
 
-    if state.get("media_kind", core.MEDIA_KIND_SHOW) == core.MEDIA_KIND_STREAM:
-        await _restore_stream_state(state)
-    else:
-        await _restore_show_state(state, shows)
+        try:
+            if state.get("media_kind", core.MEDIA_KIND_SHOW) == core.MEDIA_KIND_STREAM:
+                await _restore_stream_state(state)
+            else:
+                await _restore_show_state(state, shows)
+        except Exception as e:
+            core.tv.last_error = f"Startup restore failed: {e}"
+            core.log.error("Could not restore saved playback state: %s", e, exc_info=True)
 
-    if channel is not None:
+        if channel is not None:
+            await repost_panel(channel)
+
+        if _watchdog_task is None or _watchdog_task.done():
+            _watchdog_task = _create_background_task(playback_watchdog(), "playback-watchdog")
+
+        if (
+            bool(getattr(core, "LIBRARY_AUTO_REFRESH_ENABLED", True))
+            and (_library_watchdog_task is None or _library_watchdog_task.done())
+        ):
+            _library_watchdog_task = _create_background_task(library_watchdog(), "library-watchdog")
+
+        _ready_called = True
+    except Exception:
+        core.log.exception("TV bot startup failed; a later Discord ready event may retry initialization")
+        raise
+    finally:
+        _ready_initializing = False
+
+
+async def _debounced_panel_repost(channel) -> None:
+    await asyncio.sleep(0.75)
+    try:
         await repost_panel(channel)
-
-    if _watchdog_task is None or _watchdog_task.done():
-        _watchdog_task = asyncio.create_task(playback_watchdog())
-
-    if (
-        bool(getattr(core, "LIBRARY_AUTO_REFRESH_ENABLED", True))
-        and (_library_watchdog_task is None or _library_watchdog_task.done())
-    ):
-        _library_watchdog_task = asyncio.create_task(library_watchdog())
+        core.log.info("Panel reposted successfully")
+    except Exception as e:
+        core.log.error("Could not repost panel after chat message: %s", e, exc_info=True)
 
 
 @bot.event
 async def on_message(message: discord.Message) -> None:
+    global _panel_repost_debounce_task
+
     if bot.user is not None and message.author.id == bot.user.id:
         return
 
     if message.channel.id == core.TV_CHANNEL_ID:
-        core.log.info("Message in TV channel from %s, reposting panel", message.author.name)
-        try:
-            await repost_panel(message.channel)
-            core.log.info("Panel reposted successfully")
-        except Exception as e:
-            core.log.error("Could not repost panel after chat message: %s", e, exc_info=True)
+        core.log.info("Message in TV channel from %s, scheduling panel repost", message.author.name)
+
+        if _panel_repost_debounce_task is not None and not _panel_repost_debounce_task.done():
+            _panel_repost_debounce_task.cancel()
+
+        _panel_repost_debounce_task = _create_background_task(
+            _debounced_panel_repost(message.channel),
+            "panel-repost-debounce",
+        )
 
 
 @bot.event
