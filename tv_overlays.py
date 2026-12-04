@@ -22,6 +22,9 @@ SHARE_ID = re.compile(r"/live/([0-9a-f]{32})\.m3u8")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 TEXT_LIMIT = 240
 CHAT_RETENTION = 150
+COMMENT_DISPLAY_MS = 4000
+COMMENT_LIMIT = 10
+COMMENT_TIMESTAMP = re.compile(r"(?<![\w:])(?:\d{1,3}:[0-5]\d:[0-5]\d|\d{1,4}:[0-5]\d)(?![\w:])")
 
 
 def youtube_id(url):
@@ -68,10 +71,52 @@ def source_for(url, metadata, settings):
     return None
 
 
-def comment_at(comments, time_ms, duration):
-    index = (time_ms - 3000) // 4000
-    count = min(10, len(comments), max(0, math.floor((duration - 3) / 4)))
-    return comments[index] if 0 <= index < count else None
+def schedule_comments(comments, duration):
+    end_ms = int(duration * 1000)
+    schedule = {}
+    untimed = []
+    for name, text, original_text in comments:
+        comment = (name, text)
+        for match in COMMENT_TIMESTAMP.finditer(original_text):
+            seconds = 0
+            for part in match.group().split(":"):
+                seconds = seconds * 60 + int(part)
+            start = seconds * 1000
+            if start < end_ms:
+                if len(schedule) < COMMENT_LIMIT:
+                    schedule.setdefault(start, comment)
+                break
+        else:
+            untimed.append(comment)
+
+    # Untimed comments use the open parts of the timeline between fixed cues.
+    display_ms = min(COMMENT_DISPLAY_MS, end_ms)
+    if not display_ms:
+        return ()
+    count = min(len(untimed), COMMENT_LIMIT - len(schedule))
+    first = min(3000, end_ms - display_ms)
+    last = end_ms - display_ms
+    for index, comment in enumerate(untimed[:count]):
+        target = first + (last - first) * (index + 1) // (count + 1)
+        gaps = []
+        start = first
+        for cue in sorted(schedule):
+            if start <= cue - display_ms:
+                gaps.append((start, cue - display_ms))
+            start = max(start, cue + COMMENT_DISPLAY_MS)
+        if start <= last:
+            gaps.append((start, last))
+        if gaps:
+            positions = (min(high, max(low, target)) for low, high in gaps)
+            schedule[min(positions, key=lambda position: abs(position - target))] = comment
+    return tuple(sorted(schedule.items()))
+
+
+def comment_at(schedule, time_ms):
+    for start, comment in reversed(schedule):
+        if start <= time_ms:
+            return comment if time_ms < start + COMMENT_DISPLAY_MS else None
+    return None
 
 
 def safe_text(text, limit=TEXT_LIMIT):
@@ -234,7 +279,7 @@ class Overlays:
                     if key:
                         source = key[1]
                         if source[0] == "comments":
-                            comment = comment_at(self.comments, playback_ms, source[2])
+                            comment = comment_at(self.comments, playback_ms)
                             if comment:
                                 frame = {"comment": comment, "aspect": source[3] / source[4], "playback": key[0]}
                         else:
@@ -260,11 +305,11 @@ class Overlays:
 
     async def _receive(self, session, source, playback_token):
         if source[0] == "comments":
-            await self._receive_comments(session, source[1], playback_token)
+            await self._receive_comments(session, source[1], source[2], playback_token)
         elif self.endpoint:
             await self._receive_chat(session, source[1])
 
-    async def _receive_comments(self, session, video, playback_token=None):
+    async def _receive_comments(self, session, video, duration, playback_token=None):
         async def report(message):
             if self.status is not None:
                 await self.status("Comments", playback_token, message)
@@ -272,7 +317,7 @@ class Overlays:
         await report("Loading")
         cached = self.comment_cache.get(video)
         if cached and time.monotonic() < cached[0]:
-            self.comments = cached[1]
+            self.comments = schedule_comments(cached[1], duration)
         else:
             try:
                 try:
@@ -281,10 +326,14 @@ class Overlays:
                     records = None
                 if records is None:
                     records = await features.comments(video)
-                sanitized = [(safe_text(record.get("name"), 32), safe_text(record.get("text"), 170))
-                             for record in records if isinstance(record, dict)]
-                self.comments = [(name, text) for name, text in sanitized if text][:10]
-                self.comment_cache[video] = (time.monotonic() + 300, self.comments)
+                sanitized = []
+                for record in records[:30]:
+                    if isinstance(record, dict):
+                        original = safe_text(record.get("text"), 1000)
+                        if original:
+                            sanitized.append((safe_text(record.get("name"), 32), original[:170], original))
+                self.comments = schedule_comments(sanitized, duration)
+                self.comment_cache[video] = (time.monotonic() + 300, sanitized)
                 self.comment_cache.move_to_end(video)
                 if len(self.comment_cache) > 128:
                     self.comment_cache.popitem(last=False)

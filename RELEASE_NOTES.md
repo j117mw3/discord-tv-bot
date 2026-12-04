@@ -1,8 +1,8 @@
-# 9.0.14 - YouTube diagnostics and VOD controls
+# 9.0.15 - YouTube comment timing
 
-### Added
+### Changed
 
-- Adds YouTube playback diagnostics and video-on-demand controls.
+- Refines the timing used to display YouTube comments during playback.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.
