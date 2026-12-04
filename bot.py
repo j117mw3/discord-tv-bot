@@ -42,9 +42,8 @@ DISCORD_RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0)
 
 _PANEL_CONTROL_IDS = {
     "tv_prev",
-    "tv_seekback",
     "tv_pause",
-    "tv_seekfwd",
+    "tv_seek",
     "tv_skip",
     "shows_menu",
 }
@@ -482,15 +481,25 @@ async def _restore_stream_state(state: dict) -> None:
     restore_source_type = stream_source_type or (stream.get("source_type", "") if stream else "")
 
     if restore_name and restore_url:
-        async with core.player_lock:
-            await asyncio.to_thread(
-                core.tv.play_stream,
-                restore_category,
-                restore_name,
-                restore_url,
-                restore_source_type,
-            )
-            core.tv.set_volume(saved_volume)
+        try:
+            async with core.player_lock:
+                await asyncio.to_thread(
+                    core.tv.play_stream,
+                    restore_category,
+                    restore_name,
+                    restore_url,
+                    restore_source_type,
+                )
+                core.tv.set_volume(saved_volume)
+        except Exception as e:
+            if restore_source_type == core.STREAM_SOURCE_YOUTUBE and core.is_youtube_auth_error(e):
+                core.tv.last_error = None
+                core.log.warning(
+                    "YouTube startup restore skipped: authentication / PO Token required"
+                )
+                return
+            raise
+
         core.log_history(
             f"Stream · {restore_category}",
             restore_name,
@@ -559,6 +568,16 @@ async def on_ready() -> None:
         await asyncio.to_thread(core.load_queue)
         core.schedule_prefetch_for_existing_queue()
 
+        try:
+            ytdlp_status = core.get_ytdlp_runtime_status()
+            core.log.info(
+                "yt-dlp runtime: %s · bgutil POT provider package: %s",
+                ytdlp_status.get("version", "unknown"),
+                ytdlp_status.get("pot_provider_version", "not-detected"),
+            )
+        except Exception as e:
+            core.log.debug("Could not read yt-dlp runtime/provider status: %s", e)
+
         channel = None
         try:
             channel = await get_tv_channel()
@@ -581,7 +600,7 @@ async def on_ready() -> None:
                 await _restore_show_state(state, shows)
         except Exception as e:
             core.tv.last_error = f"Startup restore failed: {e}"
-            core.log.error("Could not restore saved playback state: %s", e, exc_info=True)
+            core.log.error("Could not restore saved playback state: %s", e)
 
         if channel is not None:
             await repost_panel(channel)

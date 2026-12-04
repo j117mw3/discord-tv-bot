@@ -1,29 +1,30 @@
-# Discord TV Bot 9.0.2
+# Discord TV Bot 9.0.3
 
-## Playback recovery, clean shutdown, and resilient YouTube extraction
+## YouTube transport and library discovery hardening
 
-This patch hardens long-running installations: local playback can recover from bad files, Discord panel replacement is safer, shutdown releases resources, and yt-dlp work is bounded and observable.
+This release adds recovery paths for signed YouTube media URLs that yt-dlp can resolve but VLC cannot open directly, while making large and irregular show libraries easier to scan reliably.
 
 ### Highlights
 
-- Retry a failed local episode once, then skip it without entering an error loop.
-- Ignore duplicate or stale VLC callbacks from media the user already left.
-- Save state and close browser, karaoke, background tasks, and VLC cleanly at shutdown.
-- Keep the current Discord panel until its replacement has been sent successfully.
-- Debounce panel reposts and load library/stream caches without blocking startup.
-- Serialize yt-dlp processes, add bounded metadata caching, report auth status, and try private cookie fallback after Android VR failures.
-- Restore stream state more safely and recover JSON data from backups when possible.
+- Pass yt-dlp's User-Agent and referrer context to VLC for signed media requests.
+- Remux split YouTube video/audio with FFmpeg and expose the combined stream to VLC through a temporary localhost bridge.
+- Fall back to an yt-dlp-managed stdout bridge when GoogleVideo URLs return 403 or direct remux fails.
+- Retry one fresh YouTube resolve when playback fails before it actually starts.
+- Detect YouTube authentication/PO-token failures during startup restore and continue booting instead of blocking the bot.
+- Improve show-name canonicalization, generic container-folder discovery, episode deduplication, and ordering across multiple libraries.
+- Keep stream volume stable and expose more useful yt-dlp/runtime diagnostics.
 
 ### Upgrade notes
 
-- This earlier snapshot was corrected from the old local name `9.0.3` to `9.0.2`; a later, distinct build now uses 9.0.3.
-- No Discord token, cookies, personal state, or compiled Python cache is included.
-- If YouTube requires authentication, create your own private `yt/cookies.txt`. Rotate it if it has ever been published.
-- Back up JSON state/config files before replacing an older installation.
+- This is the current release and follows 9.0.2 without renumbering.
+- FFmpeg must be installed and available on `PATH` for split-format remuxing and the strongest YouTube fallback path.
+- No Discord token, cookie file, personal stream catalog, library configuration, state, or Python cache is included.
+- Copy `libraries.example.json` to `libraries.json` and `Streams.example.json` to `Streams.json` only when starting a new configuration.
+- If YouTube requires authentication, create your own private Netscape-format `yt/cookies.txt`; never upload it.
 
 ### Install and run
 
-1. Install Python 3.11, VLC/libVLC, and the platform packages documented for your OS.
+1. Install Python 3.11, VLC/libVLC, FFmpeg, and the platform packages required by your OS.
 2. Run `python -m pip install -r requirements.txt`.
-3. Configure `libraries.json` if present, then set `TV_BOT_TOKEN`, `TV_CHANNEL_ID`, and optional integration variables.
+3. Configure the optional example JSON files, then set `TV_BOT_TOKEN`, `TV_CHANNEL_ID`, and optional integration variables.
 4. Run `run_bot.bat` on Windows or `run_bot.sh` on Linux.

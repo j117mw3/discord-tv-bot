@@ -7,8 +7,11 @@ import os
 import random
 import re
 import shutil
+import socket
+import subprocess
 import time
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeAlias
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
@@ -156,6 +159,26 @@ def _log_background_result(future: Any, label: str) -> None:
         )
 
 
+def is_youtube_auth_error(value: Any) -> bool:
+    """Public YouTube auth/bot-check classifier used by startup restore."""
+    try:
+        checker = getattr(yt_tools, "is_youtube_auth_error", None)
+        if callable(checker):
+            return bool(checker(value))
+    except Exception:
+        pass
+
+    text = str(value or "").lower()
+    return (
+        "sign in to confirm" in text
+        or "not a bot" in text
+        or "cookies-from-browser" in text
+        or "use --cookies" in text
+        or "authentication" in text
+        or "po token" in text
+    )
+
+
 def _env_flag(name: str, default: bool = False) -> bool:
     value = os.getenv(name)
     if value is None:
@@ -214,6 +237,7 @@ NAV_GUARD_SECONDS = 6
 VLC_END_GRACE_SECONDS = 1.0
 STREAM_END_IGNORE_SECONDS = 4.0
 STREAM_STARTUP_WATCHDOG_SECONDS = 18.0
+YOUTUBE_STARTUP_RETRY_MAX = 1
 STREAM_END_MIN_PROGRESS_MS = 3_000
 # Local-show VLC recovery is deliberately bounded. A failed episode gets one
 # retry, then the bot moves on. This keeps a bad/missing file from freezing the
@@ -1548,7 +1572,12 @@ def _merge_youtube_metadata(
         for key, value in resolved_metadata.items():
             value_text = str(value or "").strip()
             if value_text:
-                merged[str(key)] = value_text[:500]
+                key_text = str(key)
+                # The selected-format HTTP context is JSON-encoded and may be
+                # longer than normal title/uploader metadata. Do not truncate it
+                # to the Discord-display metadata limit.
+                limit = 8000 if key_text.startswith("_video_http_headers_") or key_text.startswith("_audio_http_headers_") else 500
+                merged[key_text] = value_text[:limit]
 
     return merged
 
@@ -2813,6 +2842,65 @@ def _resolve_youtube_stream_url_with_metadata(
     return resolved_url, resolved_source_type, resolved_audio_url, merged_metadata
 
 
+def _apply_youtube_http_headers_to_vlc_media(media: Any, stream_metadata: Optional[Dict[str, str]]) -> None:
+    """Apply yt-dlp's selected-format HTTP request context to VLC.
+
+    VLC exposes dedicated inherited options for User-Agent and referrer.  yt.py
+    preserves the complete selected-format header dictionaries in metadata; this
+    helper applies the parts VLC can safely inherit for both the primary video
+    request and the input-slave audio request.
+    """
+    if media is None or not isinstance(stream_metadata, dict):
+        return
+
+    extractor = getattr(yt_tools, "extract_playback_http_headers", None)
+    if not callable(extractor):
+        return
+
+    try:
+        video_headers, audio_headers = extractor(stream_metadata)
+    except Exception as e:
+        log.debug("Could not decode yt-dlp playback headers: %s", e)
+        return
+
+    def header(headers: Dict[str, str], name: str) -> str:
+        wanted = name.lower()
+        for key, value in (headers or {}).items():
+            if str(key).strip().lower() == wanted:
+                return str(value or "").strip()
+        return ""
+
+    user_agent = header(video_headers, "User-Agent") or header(audio_headers, "User-Agent")
+    referrer = (
+        header(video_headers, "Referer")
+        or header(video_headers, "Referrer")
+        or header(audio_headers, "Referer")
+        or header(audio_headers, "Referrer")
+    )
+
+    if user_agent:
+        media.add_option(f":http-user-agent={user_agent}")
+    if referrer:
+        media.add_option(f":http-referrer={referrer}")
+
+    if video_headers or audio_headers:
+        log.info(
+            "Applied yt-dlp HTTP context to VLC%s%s",
+            " (User-Agent)" if user_agent else "",
+            " (Referrer)" if referrer else "",
+        )
+
+    # VLC's input-slave inherits the media HTTP settings rather than accepting a
+    # second independent header dictionary. Warn only when the selected formats
+    # disagree on the two headers VLC can directly consume.
+    video_ua = header(video_headers, "User-Agent")
+    audio_ua = header(audio_headers, "User-Agent")
+    video_ref = header(video_headers, "Referer") or header(video_headers, "Referrer")
+    audio_ref = header(audio_headers, "Referer") or header(audio_headers, "Referrer")
+    if (video_ua and audio_ua and video_ua != audio_ua) or (video_ref and audio_ref and video_ref != audio_ref):
+        log.warning("YouTube video/audio formats returned different VLC HTTP context; primary video headers will be used")
+
+
 async def _resolve_youtube_queue_prefetch_throttled(
     original_url: str,
     source_type: str,
@@ -3131,6 +3219,43 @@ def schedule_prefetch_for_existing_queue() -> None:
         schedule_queue_stream_prefetch(first_item)
 
 
+_YOUTUBE_LOCAL_IPV4_CACHE: Optional[str] = None
+
+
+def _get_local_ipv4_for_youtube() -> str:
+    """Return the IPv4 address FFmpeg should bind for YouTube HTTP inputs.
+
+    yt-dlp is forced to IPv4 so YouTube signs the GoogleVideo URL for the
+    machine's IPv4 egress. Binding FFmpeg's nested TCP connection to an IPv4
+    local address keeps the follow-up media request on the same address family.
+    """
+    global _YOUTUBE_LOCAL_IPV4_CACHE
+
+    cached = str(_YOUTUBE_LOCAL_IPV4_CACHE or "").strip()
+    if cached:
+        return cached
+
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # UDP connect chooses the outbound interface without sending traffic.
+        sock.connect(("8.8.8.8", 53))
+        value = str(sock.getsockname()[0] or "").strip()
+        if value and value != "0.0.0.0":
+            _YOUTUBE_LOCAL_IPV4_CACHE = value
+            return value
+    except Exception:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    return ""
+
+
 player_lock = asyncio.Lock()
 
 
@@ -3180,6 +3305,13 @@ class TVPlayer:
         self._stream_started_at: float = 0.0
         self._ignore_stream_end_until: float = 0.0
         self._stream_start_watchdog_task: Optional[Any] = None
+        self._youtube_startup_retry_count: int = 0
+        self._youtube_startup_retry_url: str = ""
+        self._youtube_remux_process: Optional[subprocess.Popen] = None
+        self._youtube_remux_server: Optional[ThreadingHTTPServer] = None
+        self._youtube_remux_server_thread: Optional[threading.Thread] = None
+        self._youtube_remux_stderr_thread: Optional[threading.Thread] = None
+        self._youtube_remux_url: str = ""
         self._spotify_browser_info = None
         self._spotify_end_task: Optional[Any] = None
         self._spotify_duration_ms: int = 0
@@ -3748,6 +3880,7 @@ class TVPlayer:
         self._cancel_spotify_end_task()
         self._cancel_stream_start_watchdog()
         self._cancel_panel_progress_updates()
+        self._stop_youtube_remux_bridge()
         self._stop_spotify_browser()
         spotify_tools.close_current_karaoke()
         self._cancel_pending_ui_tasks()
@@ -4118,6 +4251,9 @@ class TVPlayer:
     def _on_vlc_playing(self, event) -> None:
         self._started_playback = True
         self._cancel_stream_start_watchdog()
+        if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
+            self._youtube_startup_retry_count = 0
+            self._youtube_startup_retry_url = ""
         self._schedule_local_error_stable_reset()
         now = time.monotonic()
         if now - self._last_playing_evt_time >= 2.0:
@@ -4321,6 +4457,7 @@ class TVPlayer:
 
         self._cancel_spotify_end_task()
         self._cancel_stream_start_watchdog()
+        self._stop_youtube_remux_bridge()
         self._stop_spotify_browser()
         spotify_tools.close_current_karaoke(invalidate_pending=True)
 
@@ -4594,9 +4731,23 @@ class TVPlayer:
             format_ms(current_ms),
         )
 
-        # Streams keep their existing startup watchdog/queue behavior. This
-        # bounded retry/skip path is only for local-show episodes.
-        if self.current_media_kind != MEDIA_KIND_SHOW or not self.episodes:
+        # A YouTube direct URL can be freshly resolved by yt-dlp but still fail
+        # when VLC opens the signed googlevideo request.  Before falling back to
+        # the normal stream watchdog/queue behavior, do one fresh resolve and one
+        # fresh VLC attempt when playback never actually started.
+        if self.current_media_kind == MEDIA_KIND_STREAM:
+            if (
+                self.current_stream_source_type == STREAM_SOURCE_YOUTUBE
+                and not started
+                and await self._retry_youtube_startup_once("VLC playback error")
+            ):
+                return
+            self.last_error = f"VLC error on: {ep_name}"
+            await _update_panel_safe()
+            return
+
+        # The bounded retry/skip path below is only for local-show episodes.
+        if not self.episodes:
             self.last_error = f"VLC error on: {ep_name}"
             await _update_panel_safe()
             return
@@ -4763,6 +4914,7 @@ class TVPlayer:
         save_state(self)
 
     def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> None:
+        self._stop_youtube_remux_bridge()
         self._stop_spotify_browser()
         if not episodes:
             log.warning("load_show: empty list for '%s' — ignoring", show_name)
@@ -4829,6 +4981,482 @@ class TVPlayer:
         except Exception as e:
             self.last_error = str(e)
             log.error("load_show failed: %s", e)
+
+    def _stop_youtube_remux_bridge(self) -> None:
+        """Stop the temporary FFmpeg -> localhost bridge used for split YouTube formats."""
+        server = self._youtube_remux_server
+        process = self._youtube_remux_process
+
+        self._youtube_remux_server = None
+        self._youtube_remux_process = None
+        self._youtube_remux_server_thread = None
+        self._youtube_remux_stderr_thread = None
+        self._youtube_remux_url = ""
+
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=1.0)
+            except Exception:
+                pass
+            for stream in (getattr(process, "stdout", None), getattr(process, "stderr", None)):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _ffmpeg_http_headers_arg(headers: Dict[str, str]) -> str:
+        """Turn yt-dlp's selected-format headers into FFmpeg's HTTP -headers value."""
+        if not isinstance(headers, dict):
+            return ""
+
+        # FFmpeg manages these transport headers itself. Passing them through can
+        # break byte-range/reconnect behavior or cause duplicate header warnings.
+        blocked = {"host", "content-length", "range", "connection", "accept-encoding"}
+        lines: List[str] = []
+        for key, value in headers.items():
+            name = str(key or "").strip()
+            header_value = str(value or "").strip()
+            if not name or not header_value or name.lower() in blocked:
+                continue
+            lines.append(f"{name}: {header_value}")
+        return "\r\n".join(lines) + ("\r\n" if lines else "")
+
+    def _start_youtube_ytdlp_stdout_bridge(self, original_url: str) -> str:
+        """Let yt-dlp own the YouTube download and forward stdout to VLC.
+
+        This avoids handing raw signed GoogleVideo URLs to our own FFmpeg process.
+        yt-dlp controls the request headers, cookies, PO-token-aware extraction,
+        retries and external FFmpeg downloader.  The bot only exposes yt-dlp's
+        stdout as a tiny localhost HTTP stream for VLC.
+        """
+        self._stop_youtube_remux_bridge()
+
+        command_builder = getattr(yt_tools, "get_youtube_stdout_stream_commands", None)
+        if not callable(command_builder):
+            raise RuntimeError("yt_core.py does not provide the yt-dlp stdout bridge commands")
+
+        attempts = command_builder(original_url)
+        if not attempts:
+            raise RuntimeError("No yt-dlp stdout bridge command could be built")
+
+        last_error = "yt-dlp stdout bridge failed"
+
+        for label, cmd in attempts:
+            log.warning("[YouTube yt-dlp Bridge] Starting %s", label)
+
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            self._youtube_remux_process = process
+
+            stderr_lines: List[str] = []
+            stderr_lock = threading.Lock()
+
+            def drain_stderr() -> None:
+                stderr = process.stderr
+                if stderr is None:
+                    return
+                try:
+                    for raw_line in iter(stderr.readline, b""):
+                        line = raw_line.decode("utf-8", "replace").strip()
+                        if not line:
+                            continue
+                        with stderr_lock:
+                            stderr_lines.append(line)
+                            if len(stderr_lines) > 40:
+                                del stderr_lines[:-40]
+                        log.warning("[YouTube yt-dlp Bridge] %s", line)
+                except Exception:
+                    pass
+
+            stderr_thread = threading.Thread(
+                target=drain_stderr,
+                name="YouTubeYTDLPStderr",
+                daemon=True,
+            )
+            self._youtube_remux_stderr_thread = stderr_thread
+            stderr_thread.start()
+
+            # Preflight by reading and preserving the beginning of stdout.
+            first_chunk_box: Dict[str, bytes] = {"data": b""}
+            first_chunk_ready = threading.Event()
+
+            def read_first_chunk() -> None:
+                try:
+                    stdout = process.stdout
+                    if stdout is not None:
+                        first_chunk_box["data"] = stdout.read(65536) or b""
+                except Exception:
+                    first_chunk_box["data"] = b""
+                finally:
+                    first_chunk_ready.set()
+
+            first_chunk_thread = threading.Thread(
+                target=read_first_chunk,
+                name="YouTubeYTDLPPreflight",
+                daemon=True,
+            )
+            first_chunk_thread.start()
+
+            preflight_timeout = 15.0
+            if not first_chunk_ready.wait(timeout=preflight_timeout):
+                last_error = f"{label} timed out before producing media"
+                self._stop_youtube_remux_bridge()
+                continue
+
+            first_chunk = first_chunk_box.get("data") or b""
+            if not first_chunk:
+                code = process.poll()
+                with stderr_lock:
+                    detail = " | ".join(stderr_lines[-6:])
+                last_error = (
+                    f"{label} produced no media"
+                    + (f" (exit {code})" if code is not None else "")
+                    + (f": {detail}" if detail else "")
+                )
+                self._stop_youtube_remux_bridge()
+                continue
+
+            owner = self
+            first_chunk_lock = threading.Lock()
+            first_chunk_pending = {"value": first_chunk}
+
+            class YTDLPBridgeHandler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    proc = owner._youtube_remux_process
+                    if proc is None or proc.stdout is None:
+                        self.send_error(503, "YouTube yt-dlp bridge is not ready")
+                        return
+
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+
+                        with first_chunk_lock:
+                            prefix = first_chunk_pending.get("value", b"")
+                            first_chunk_pending["value"] = b""
+
+                        if prefix:
+                            self.wfile.write(prefix)
+                            self.wfile.flush()
+
+                        reader = proc.stdout
+                        while True:
+                            if proc.poll() is not None:
+                                chunk = reader.read(65536)
+                            else:
+                                read1 = getattr(reader, "read1", None)
+                                chunk = read1(65536) if callable(read1) else reader.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+
+            class YTDLPHTTPServer(ThreadingHTTPServer):
+                daemon_threads = True
+                allow_reuse_address = True
+
+            server = YTDLPHTTPServer(("127.0.0.1", 0), YTDLPBridgeHandler)
+            port = int(server.server_address[1])
+            bridge_url = f"http://127.0.0.1:{port}/youtube-stream"
+            self._youtube_remux_server = server
+            self._youtube_remux_url = bridge_url
+
+            server_thread = threading.Thread(
+                target=server.serve_forever,
+                name="YouTubeYTDLPHTTP",
+                daemon=True,
+            )
+            self._youtube_remux_server_thread = server_thread
+            server_thread.start()
+
+            log.info(
+                "[YouTube yt-dlp Bridge] %s produced media successfully; VLC will read %s",
+                label,
+                bridge_url,
+            )
+            return bridge_url
+
+        raise RuntimeError(last_error)
+
+
+    def _start_youtube_remux_bridge(
+        self,
+        video_url: str,
+        audio_url: str,
+        stream_metadata: Optional[Dict[str, str]],
+    ) -> str:
+        """Remux split YouTube video/audio with FFmpeg and expose one local stream to VLC.
+
+        No transcoding is performed: FFmpeg opens the two signed URLs with the
+        exact yt-dlp request headers, copies both codecs into a streaming Matroska
+        container, and a tiny localhost HTTP server forwards stdout to VLC.
+        """
+        self._stop_youtube_remux_bridge()
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError(
+                "YouTube returned separate video/audio, but ffmpeg is not installed or not on PATH"
+            )
+
+        extractor = getattr(yt_tools, "extract_playback_http_headers", None)
+        video_headers: Dict[str, str] = {}
+        audio_headers: Dict[str, str] = {}
+        if callable(extractor):
+            try:
+                video_headers, audio_headers = extractor(stream_metadata or {})
+            except Exception as e:
+                log.debug("Could not decode yt-dlp headers for FFmpeg bridge: %s", e)
+
+        cmd: List[str] = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-nostdin",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "2",
+        ]
+
+        video_header_arg = self._ffmpeg_http_headers_arg(video_headers)
+        if video_header_arg:
+            cmd += ["-headers", video_header_arg]
+        cmd += ["-i", video_url]
+
+        audio_header_arg = self._ffmpeg_http_headers_arg(audio_headers or video_headers)
+        if audio_header_arg:
+            cmd += ["-headers", audio_header_arg]
+        cmd += [
+            "-i", audio_url,
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "copy",
+            "-shortest",
+            "-max_interleave_delta", "0",
+            "-flush_packets", "1",
+            "-f", "matroska",
+            "pipe:1",
+        ]
+
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        self._youtube_remux_process = process
+
+        owner = self
+
+        class RemuxHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                proc = owner._youtube_remux_process
+                if proc is None or proc.stdout is None:
+                    self.send_error(503, "YouTube remux bridge is not ready")
+                    return
+
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/x-matroska")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    reader = proc.stdout
+                    while True:
+                        if proc.poll() is not None:
+                            chunk = reader.read(65536)
+                        else:
+                            read1 = getattr(reader, "read1", None)
+                            chunk = read1(65536) if callable(read1) else reader.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        class RemuxHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        server = RemuxHTTPServer(("127.0.0.1", 0), RemuxHandler)
+        port = int(server.server_address[1])
+        bridge_url = f"http://127.0.0.1:{port}/youtube.mkv"
+        self._youtube_remux_server = server
+        self._youtube_remux_url = bridge_url
+
+        server_thread = threading.Thread(
+            target=server.serve_forever,
+            name="YouTubeRemuxHTTP",
+            daemon=True,
+        )
+        self._youtube_remux_server_thread = server_thread
+        server_thread.start()
+
+        def drain_stderr() -> None:
+            stderr = process.stderr
+            if stderr is None:
+                return
+            try:
+                for raw_line in iter(stderr.readline, b""):
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if line:
+                        log.warning("[YouTube FFmpeg] %s", line)
+            except Exception:
+                pass
+
+        stderr_thread = threading.Thread(
+            target=drain_stderr,
+            name="YouTubeRemuxStderr",
+            daemon=True,
+        )
+        self._youtube_remux_stderr_thread = stderr_thread
+        stderr_thread.start()
+
+        # Preflight the FFmpeg inputs before VLC ever sees the localhost URL.
+        # Reading the first Matroska bytes proves FFmpeg successfully opened BOTH
+        # signed YouTube inputs and began muxing.  We preserve that first chunk and
+        # send it to VLC as the beginning of the HTTP response below.
+        first_chunk_box: Dict[str, bytes] = {"data": b""}
+        first_chunk_ready = threading.Event()
+
+        def read_first_chunk() -> None:
+            try:
+                stdout = process.stdout
+                if stdout is not None:
+                    first_chunk_box["data"] = stdout.read(65536) or b""
+            except Exception:
+                first_chunk_box["data"] = b""
+            finally:
+                first_chunk_ready.set()
+
+        first_chunk_thread = threading.Thread(
+            target=read_first_chunk,
+            name="YouTubeRemuxPreflight",
+            daemon=True,
+        )
+        first_chunk_thread.start()
+
+        preflight_timeout = 8.0
+        if not first_chunk_ready.wait(timeout=preflight_timeout):
+            self._stop_youtube_remux_bridge()
+            raise RuntimeError(
+                f"FFmpeg YouTube remux preflight timed out after {preflight_timeout:.0f}s before producing media"
+            )
+
+        first_chunk = first_chunk_box.get("data") or b""
+        if not first_chunk:
+            # By this point stderr has already been drained/logged.  A 403 from a
+            # stale/unusable GoogleVideo URL normally lands here immediately.
+            code = process.poll()
+            self._stop_youtube_remux_bridge()
+            if code is None:
+                raise RuntimeError("FFmpeg YouTube remux preflight produced no media")
+            raise RuntimeError(f"FFmpeg YouTube remux preflight failed with code {code}")
+
+        first_chunk_lock = threading.Lock()
+        first_chunk_pending = {"value": first_chunk}
+
+        # Replace the handler with one that prepends the preflight bytes exactly
+        # once, then continues streaming directly from FFmpeg stdout.
+        class ReadyRemuxHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                proc = owner._youtube_remux_process
+                if proc is None or proc.stdout is None:
+                    self.send_error(503, "YouTube remux bridge is not ready")
+                    return
+
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/x-matroska")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    with first_chunk_lock:
+                        prefix = first_chunk_pending.get("value", b"")
+                        first_chunk_pending["value"] = b""
+                    if prefix:
+                        self.wfile.write(prefix)
+                        self.wfile.flush()
+
+                    reader = proc.stdout
+                    while True:
+                        if proc.poll() is not None:
+                            chunk = reader.read(65536)
+                        else:
+                            read1 = getattr(reader, "read1", None)
+                            chunk = read1(65536) if callable(read1) else reader.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        # The provisional server was only needed to reserve a safe local port.
+        # Swap its request handler before VLC can connect.
+        try:
+            server.RequestHandlerClass = ReadyRemuxHandler
+        except Exception:
+            self._stop_youtube_remux_bridge()
+            raise
+
+        log.info(
+            "YouTube FFmpeg preflight ready; split formats produced media before VLC start: %s",
+            bridge_url,
+        )
+        log.info(
+            "YouTube split formats routed through FFmpeg live remux bridge (stream copy): %s",
+            bridge_url,
+        )
+        return bridge_url
 
     def _cancel_spotify_end_task(self) -> None:
         task = self._spotify_end_task
@@ -4959,6 +5587,64 @@ class TVPlayer:
         except RuntimeError:
             log.warning("Could not schedule Spotify auto-stop: no running event loop")
 
+    async def _retry_youtube_startup_once(self, reason: str) -> bool:
+        original_url = str(self.current_stream_original_url or "").strip()
+        if not original_url or self.current_stream_source_type != STREAM_SOURCE_YOUTUBE:
+            return False
+        if self._started_playback:
+            return False
+
+        if self._youtube_startup_retry_url != original_url:
+            self._youtube_startup_retry_url = original_url
+            self._youtube_startup_retry_count = 0
+
+        if self._youtube_startup_retry_count >= YOUTUBE_STARTUP_RETRY_MAX:
+            return False
+
+        self._youtube_startup_retry_count += 1
+        attempt = self._youtube_startup_retry_count
+        category = str(self.current_stream_category or self.current_stream_uploader or USER_STREAMS_CATEGORY)
+        stream_name = str(self.current_stream_title or self.current_stream_name or "YouTube Stream")
+        stored_metadata = {
+            "title": str(self.current_stream_title or self.current_stream_name or "").strip(),
+            "uploader": str(self.current_stream_uploader or self.current_stream_category or "").strip(),
+        }
+        stored_metadata = {key: value for key, value in stored_metadata.items() if value}
+
+        self._cancel_stream_start_watchdog()
+        try:
+            if self.player is not None:
+                self.player.stop()
+        except Exception:
+            pass
+
+        log.warning(
+            "[YouTube Recovery] %s before startup; refreshing signed URLs and retrying (%d/%d): %s",
+            reason,
+            attempt,
+            YOUTUBE_STARTUP_RETRY_MAX,
+            original_url,
+        )
+        self.last_error = None
+
+        try:
+            await asyncio.to_thread(
+                self.play_stream,
+                category,
+                stream_name,
+                original_url,
+                STREAM_SOURCE_YOUTUBE,
+                None,
+                None,
+                stored_metadata,
+                True,
+            )
+            return True
+        except Exception as e:
+            self.last_error = f"YouTube retry failed: {e}"
+            log.warning("[YouTube Recovery] Fresh resolve/retry failed: %s", e)
+            return False
+
     def _cancel_stream_start_watchdog(self) -> None:
         task = self._stream_start_watchdog_task
         if task is not None:
@@ -5003,6 +5689,15 @@ class TVPlayer:
             return
 
         log.warning("[Stream] Startup watchdog: stream did not start within %.1fs: %s", STREAM_STARTUP_WATCHDOG_SECONDS, original_url)
+
+        if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
+            # This coroutine is the watchdog currently stored in the slot. Clear
+            # the slot before play_stream() starts the replacement attempt so it
+            # does not cancel the coroutine that is performing the recovery.
+            self._stream_start_watchdog_task = None
+            if await self._retry_youtube_startup_once("startup watchdog timeout"):
+                return
+
         self.last_error = "Stream did not start. Trying the next queued item if available."
 
         try:
@@ -5074,6 +5769,7 @@ class TVPlayer:
         prefetched: Optional[Tuple[str, str, Optional[str], Dict[str, str]]] = None,
         spotify_prefetched: Optional[Dict[str, Any]] = None,
         youtube_metadata: Optional[Dict[str, str]] = None,
+        youtube_startup_retry: bool = False,
     ) -> None:
         if self.current_media_kind == MEDIA_KIND_SHOW:
             self._capture_resume_from_current_show()
@@ -5092,6 +5788,13 @@ class TVPlayer:
                     normalized_source_type = STREAM_SOURCE_YOUTUBE
                 else:
                     normalized_source_type = STREAM_SOURCE_DIRECT
+
+            if normalized_source_type == STREAM_SOURCE_YOUTUBE and not youtube_startup_retry:
+                self._youtube_startup_retry_count = 0
+                self._youtube_startup_retry_url = str(stream_url or "").strip()
+            elif normalized_source_type != STREAM_SOURCE_YOUTUBE:
+                self._youtube_startup_retry_count = 0
+                self._youtube_startup_retry_url = ""
 
             if normalized_source_type == STREAM_SOURCE_SPOTIFY:
                 self._release_vlc()
@@ -5187,7 +5890,75 @@ class TVPlayer:
             if self.instance is None or self.player is None:
                 raise RuntimeError("VLC is not available")
 
-            media = self.instance.media_new(resolved_url)
+            playback_url = resolved_url
+            using_youtube_remux = (
+                resolved_source_type == STREAM_SOURCE_YOUTUBE
+                and bool(resolved_audio_url)
+            )
+            if using_youtube_remux:
+                try:
+                    playback_url = self._start_youtube_remux_bridge(
+                        resolved_url,
+                        str(resolved_audio_url),
+                        stream_metadata,
+                    )
+                except Exception as bridge_error:
+                    # Current YouTube behavior can return perfectly valid-looking
+                    # split video/audio URLs that immediately 403 when FFmpeg opens
+                    # them.  The sustained transport test proved that forcing mweb
+                    # and letting yt-dlp download one combined A/V format itself is
+                    # reliable for the same failing video.  Switch transports here,
+                    # before VLC ever sees the bad signed URLs.
+                    original_youtube_url = str(stream_url or "").strip()
+                    if not (
+                        resolved_source_type == STREAM_SOURCE_YOUTUBE
+                        and original_youtube_url
+                    ):
+                        raise
+
+                    bridge_error_text = str(bridge_error or "")
+                    is_403_failure = "403" in bridge_error_text.lower() or "forbidden" in bridge_error_text.lower()
+                    if is_403_failure:
+                        log.warning(
+                            "[YouTube 403 Fallback] Split GoogleVideo transport was rejected; "
+                            "switching immediately to mweb + POT combined yt-dlp stdout: %s",
+                            bridge_error,
+                        )
+                    else:
+                        log.warning(
+                            "[YouTube Transport Fallback] Split YouTube remux failed; "
+                            "trying the mweb + POT combined yt-dlp stdout transport: %s",
+                            bridge_error,
+                        )
+
+                    try:
+                        playback_url = self._start_youtube_ytdlp_stdout_bridge(
+                            original_youtube_url
+                        )
+                        # The localhost bridge is now the playback source.  Mark it
+                        # as a bridge so VLC does not receive stale GoogleVideo HTTP
+                        # headers from the earlier split-format resolve.
+                        using_youtube_remux = True
+                        resolved_audio_url = None
+                        log.info(
+                            "[YouTube 403 Fallback] mweb + POT combined yt-dlp stdout "
+                            "produced media; starting VLC on localhost bridge"
+                        )
+                    except Exception as stdout_bridge_error:
+                        # Do not fall through to the old mweb direct-URL retry or
+                        # web_safari HLS ladder.  Those transports were specifically
+                        # disproven by the latest diagnostics and only add latency.
+                        log.error(
+                            "[YouTube 403 Fallback] mweb + POT combined yt-dlp stdout "
+                            "also failed: %s",
+                            stdout_bridge_error,
+                        )
+                        raise RuntimeError(
+                            "YouTube split playback failed and the mweb combined "
+                            f"stdout fallback also failed: {stdout_bridge_error}"
+                        ) from stdout_bridge_error
+
+            media = self.instance.media_new(playback_url)
             media.add_option(":input-repeat=0")
             media.add_option(":network-caching=8000")
             media.add_option(":live-caching=8000")
@@ -5197,12 +5968,11 @@ class TVPlayer:
             media.add_option(":no-spu")
             media.add_option(":no-sub-autodetect-file")
 
-            if resolved_audio_url:
-                # Keep separate YouTube audio only when yt-dlp returns it. This preserves
-                # current YouTube quality support. If dips continue only on YouTube after
-                # this VLC rollback, the next safe change is to make yt.py prefer a single
-                # combined stream before using input-slave.
-                media.add_option(f":input-slave={resolved_audio_url}")
+            # Combined YouTube formats still go directly to VLC and need yt-dlp's
+            # HTTP context. Split formats are fetched by FFmpeg instead, with the
+            # exact per-format headers, so VLC only sees localhost.
+            if resolved_source_type == STREAM_SOURCE_YOUTUBE and not using_youtube_remux:
+                _apply_youtube_http_headers_to_vlc_media(media, stream_metadata)
 
             self.player.set_media(media)
             self.current_media_kind = MEDIA_KIND_STREAM
@@ -5215,7 +5985,7 @@ class TVPlayer:
             self.current_stream_name = display_title
             self.current_stream_title = display_title
             self.current_stream_uploader = youtube_uploader or category
-            self.current_stream_url = resolved_url
+            self.current_stream_url = playback_url
             self.current_stream_original_url = stream_url
             self.current_stream_source_type = resolved_source_type
             self._stream_started_at = time.monotonic()
@@ -5233,7 +6003,7 @@ class TVPlayer:
                 self.current_stream_category,
                 self.current_stream_name,
                 resolved_source_type,
-                " + separate audio" if resolved_audio_url else "",
+                " + FFmpeg live remux" if using_youtube_remux else (" + separate audio" if resolved_audio_url else ""),
             )
             self._restart_panel_progress_updates()
             save_state(self)
@@ -5316,17 +6086,133 @@ class TVPlayer:
             self.player.pause()
         save_state(self)
 
-    def seek_relative(self, seconds: int) -> None:
-        if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
-            return
+    def get_seek_status(self) -> Dict[str, Any]:
+        """Return whether the current media can be seeked and why.
+
+        Local episodes are seekable once VLC reports a duration. Stream media
+        must also report itself as seekable, which allows YouTube videos, direct
+        files, and VOD playlists while rejecting true live streams. Spotify is
+        controlled by an external browser and therefore cannot be seeked here.
+        """
+        status: Dict[str, Any] = {
+            "available": False,
+            "reason": "Nothing is playing.",
+            "current_ms": 0,
+            "length_ms": 0,
+            "media_kind": self.current_media_kind,
+            "source_type": self.current_stream_source_type or "",
+        }
+
+        if not self.current_show:
+            return status
+
+        if (
+            self.current_media_kind == MEDIA_KIND_STREAM
+            and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
+        ):
+            status["current_ms"] = self.get_time_ms()
+            status["length_ms"] = self.get_length_ms()
+            status["reason"] = (
+                f"Spotify playback is controlled by {SPOTIFY_BROWSER_LABEL}, "
+                "so VLC cannot change its position."
+            )
+            return status
+
         with self._vlc_lock:
             if self.player is None:
-                return
-            cur = self.player.get_time()
-            dur = self.player.get_length()
-            if cur < 0 or dur <= 0:
-                return
-            self.player.set_time(max(0, min(dur - 1000, cur + seconds * 1000)))
+                status["reason"] = "The VLC player is not ready yet."
+                return status
+
+            try:
+                current_ms = max(0, int(self.player.get_time()))
+            except Exception:
+                current_ms = 0
+
+            try:
+                length_ms = max(0, int(self.player.get_length()))
+            except Exception:
+                length_ms = 0
+
+            status["current_ms"] = current_ms
+            status["length_ms"] = length_ms
+
+            if length_ms <= 0:
+                if (
+                    self.current_media_kind == MEDIA_KIND_STREAM
+                    and (
+                        self.current_stream_title == STREAM_LOADING_TITLE
+                        or self.current_stream_name == STREAM_LOADING_TITLE
+                    )
+                ):
+                    status["reason"] = "The stream is still loading. Try Seek again in a moment."
+                elif self.current_media_kind == MEDIA_KIND_STREAM:
+                    status["reason"] = (
+                        "This source is live or does not provide a seekable duration."
+                    )
+                else:
+                    status["reason"] = "VLC has not reported the video duration yet."
+                return status
+
+            # Local files are reliably seekable once their duration is known.
+            # Streams need VLC's seekable flag as well so true live sources are
+            # not presented as VOD merely because they expose a temporary length.
+            if self.current_media_kind == MEDIA_KIND_STREAM:
+                try:
+                    is_seekable = bool(self.player.is_seekable())
+                except Exception:
+                    is_seekable = False
+
+                if not is_seekable:
+                    status["reason"] = (
+                        "VLC reports that this stream is live or does not support seeking."
+                    )
+                    return status
+
+            status["available"] = True
+            status["reason"] = ""
+            return status
+
+    def seek_to_ms(self, target_ms: int) -> int:
+        """Seek to an absolute position and return the requested VLC position."""
+        status = self.get_seek_status()
+        if not bool(status.get("available")):
+            raise RuntimeError(str(status.get("reason") or "Seeking is unavailable."))
+
+        length_ms = max(0, int(status.get("length_ms") or 0))
+        if length_ms <= 0:
+            raise RuntimeError("The current media has no seekable duration.")
+
+        try:
+            requested_ms = int(target_ms)
+        except Exception as e:
+            raise ValueError("Seek position must be a number of milliseconds.") from e
+
+        # Keep a tiny margin before the exact end so VLC does not immediately
+        # interpret an intentional seek as an end-of-media event.
+        maximum_ms = max(0, length_ms - 1000)
+        clamped_ms = max(0, min(maximum_ms, requested_ms))
+
+        with self._vlc_lock:
+            if self.player is None:
+                raise RuntimeError("The VLC player is no longer available.")
+            result = self.player.set_time(clamped_ms)
+            if result == -1:
+                raise RuntimeError("VLC rejected the seek request for this source.")
+
+        return clamped_ms
+
+    def seek_relative(self, seconds: int) -> int:
+        """Seek relative to the current position and return the new position."""
+        status = self.get_seek_status()
+        if not bool(status.get("available")):
+            raise RuntimeError(str(status.get("reason") or "Seeking is unavailable."))
+
+        current_ms = max(0, int(status.get("current_ms") or 0))
+        try:
+            offset_ms = int(float(seconds) * 1000)
+        except Exception as e:
+            raise ValueError("Seek offset must be a number of seconds.") from e
+        return self.seek_to_ms(current_ms + offset_ms)
 
     def set_volume(self, pct: int) -> None:
         try:
@@ -5382,6 +6268,7 @@ class TVPlayer:
         self._cancel_introdb_skip_monitor()
         self._cancel_stream_start_watchdog()
         self._cancel_spotify_end_task()
+        self._stop_youtube_remux_bridge()
 
         try:
             spotify_tools.close_current_karaoke(invalidate_pending=True)

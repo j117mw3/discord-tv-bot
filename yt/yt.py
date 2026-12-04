@@ -19,6 +19,10 @@ log = logging.getLogger("tv_bot")
 
 STREAM_SOURCE_DIRECT = "direct"
 STREAM_SOURCE_YOUTUBE = "youtube"
+
+YTDLP_FORCE_IPV4 = str(os.getenv("TV_YTDLP_FORCE_IPV4", "1")).strip().lower() not in {
+    "0", "false", "no", "off", "disabled"
+}
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     try:
         value = int(str(os.getenv(name, default)).strip())
@@ -44,13 +48,17 @@ YOUTUBE_FALLBACK_HEIGHT = 720
 # One yt-dlp resolve call only. Prefer exact 1080p when it exists, never pick
 # video above 1080p, and fall back to the best available quality at/below 1080p.
 YOUTUBE_FORMAT_SELECTOR_1080 = (
-    f"bestvideo*[height={YOUTUBE_MAX_HEIGHT}]+bestaudio/"
-    f"best*[vcodec!=none][acodec!=none][height={YOUTUBE_MAX_HEIGHT}]/"
-    f"bestvideo*[height<={YOUTUBE_MAX_HEIGHT}]+bestaudio/"
-    f"best*[vcodec!=none][acodec!=none][height<={YOUTUBE_MAX_HEIGHT}]/"
-    f"best[height<={YOUTUBE_MAX_HEIGHT}]"
+    f"bv*[vcodec^=avc1][height<={YOUTUBE_MAX_HEIGHT}][protocol=https]+"
+    f"ba[acodec^=mp4a][protocol=https]/"
+    f"bv*[height<={YOUTUBE_MAX_HEIGHT}][protocol=https]+ba[protocol=https]/"
+    f"b[vcodec!=none][acodec!=none][height<={YOUTUBE_MAX_HEIGHT}][protocol=https]/"
+    f"b[height<={YOUTUBE_MAX_HEIGHT}]"
 )
-YOUTUBE_FORMAT_SORT_1080 = f"res:{YOUTUBE_MAX_HEIGHT},ext:mp4:m4a"
+YOUTUBE_STDOUT_FORMAT_SELECTOR = (
+    f"b[vcodec!=none][acodec!=none][height<={YOUTUBE_MAX_HEIGHT}][protocol=https]/"
+    f"b[vcodec!=none][acodec!=none][protocol=https]"
+)
+YOUTUBE_FORMAT_SORT_1080 = f"res:{YOUTUBE_MAX_HEIGHT},codec:avc1:m4a"
 
 LAST_YTDLP_AUTH_ERROR = ""
 LAST_YTDLP_COOKIE_SOURCE = ""
@@ -69,13 +77,6 @@ _YTDLP_VERSION_LOGGED = False
 # this dictionary forever. Cache values are (saved_monotonic, metadata).
 _YOUTUBE_METADATA_CACHE_LOCK = threading.RLock()
 _youtube_metadata_cache: "OrderedDict[str, Tuple[float, Dict[str, str]]]" = OrderedDict()
-
-# Android VR client configuration (no cookies needed).
-ANDROID_VR_EXTRACTOR_ARGS = [
-    "--extractor-args", "youtube:client=android_vr",
-    "--extractor-args", "youtube:player_client=android_vr",
-]
-
 
 
 def _short_error(value: Any, limit: int = YTDLP_ERROR_TEXT_LIMIT) -> str:
@@ -419,8 +420,13 @@ def get_youtube_playlist_items(
 
 
 
-def _yt_dlp_command_base(use_android_vr: bool = False) -> List[str]:
-    """Return the yt-dlp command, using the bot's current Python when possible."""
+def _yt_dlp_command_base() -> List[str]:
+    """Return the yt-dlp command without forcing a YouTube player client.
+
+    yt-dlp's own defaults choose/rotate clients. Keeping client selection out of
+    the bot lets yt-dlp updates adapt to YouTube extractor changes without this
+    project pinning itself to one client.
+    """
     global _YTDLP_VERSION_LOGGED
 
     if importlib.util.find_spec("yt_dlp") is not None:
@@ -434,19 +440,34 @@ def _yt_dlp_command_base(use_android_vr: bool = False) -> List[str]:
             )
         base = [yt_dlp_exe]
 
+    if YTDLP_FORCE_IPV4:
+        base.append("--force-ipv4")
+
+    base += ["--remote-components", "ejs:github"]
+
     with _YTDLP_STATUS_LOCK:
         if not _YTDLP_VERSION_LOGGED:
             log.info("yt-dlp runtime: %s", get_ytdlp_version())
             _YTDLP_VERSION_LOGGED = True
 
-    if use_android_vr:
-        base.extend(ANDROID_VR_EXTRACTOR_ARGS)
     return base
 
 
 def _is_youtube_signin_error(stderr: str) -> bool:
     value = (stderr or "").lower()
     return "sign in to confirm you're not a bot" in value or "use --cookies-from-browser or --cookies" in value
+
+
+def is_youtube_auth_error(value: Any) -> bool:
+    """Return True for YouTube authentication / bot-check style failures."""
+    text = str(value or "").lower()
+    return (
+        _is_youtube_signin_error(text)
+        or "not a bot" in text
+        or "cookies-from-browser" in text
+        or "authentication" in text
+        or "po token" in text
+    )
 
 
 
@@ -465,8 +486,19 @@ def get_ytdlp_runtime_status() -> Dict[str, Any]:
         active = _YTDLP_ACTIVE_REQUESTS
     with _YOUTUBE_METADATA_CACHE_LOCK:
         cache_entries = len(_youtube_metadata_cache)
+
+    pot_provider_version = "not-detected"
+    for package_name in ("bgutil-ytdlp-pot-provider", "bgutil_ytdlp_pot_provider"):
+        try:
+            pot_provider_version = importlib.metadata.version(package_name)
+            break
+        except Exception:
+            continue
+
     return {
         "version": get_ytdlp_version(),
+        "pot_provider_version": pot_provider_version,
+        "force_ipv4": bool(YTDLP_FORCE_IPV4),
         "active_requests": active,
         "max_concurrent": YTDLP_MAX_CONCURRENT,
         "metadata_cache_entries": cache_entries,
@@ -524,106 +556,140 @@ def _run_yt_dlp_with_cookie_fallback(
     require_output: bool = True,
     purpose: str = "yt-dlp request",
 ) -> Tuple[subprocess.CompletedProcess, str]:
-    """Run Android VR first, then cookies.txt for every kind of first-attempt failure.
+    """Run a bounded YouTube extraction ladder.
 
-    In particular, a timeout is a failed attempt—not a reason to skip the cookie
-    fallback. The semaphore covers the complete two-attempt sequence so bursts of
-    requests cannot spawn an unlimited number of extractor processes.
+    1. yt-dlp maintained default client selection, no cookies.
+    2. Recovery-only mweb client, no cookies. If bgutil POT is installed and
+       its HTTP server is reachable on 127.0.0.1:4416, yt-dlp obtains the GVS
+       PO token automatically.
+    3. cookies.txt with yt-dlp default client selection.
+    4. cookies.txt + recovery-only mweb client.
+
+    Normal playback remains on yt-dlp's maintained defaults. mweb is only a
+    recovery path after the normal extraction path has already failed.
     """
     _enter_ytdlp_request(purpose)
     try:
         _set_auth_status()
         failures: List[str] = []
 
-        cmd_vr = _yt_dlp_command_base(use_android_vr=True) + list(yt_dlp_args)
-        log.info("yt-dlp %s attempt 1: Android VR client (no cookies)", purpose)
-        try:
-            proc_vr = _run_ytdlp_process(
-                cmd_vr,
-                purpose=purpose,
-                method_label="Android VR",
-            )
-        except RuntimeError as exc:
-            failure = str(exc)
-            failures.append(failure)
-            _set_auth_status(error=failure)
-            log.warning("yt-dlp %s Android VR attempt failed: %s", purpose, _short_error(failure, 1200))
-        else:
-            stdout_vr = (proc_vr.stdout or "").strip()
-            stderr_vr = (proc_vr.stderr or "").strip()
-            if proc_vr.returncode == 0 and (stdout_vr or not require_output):
-                _set_auth_status(cookie_source="android_vr")
-                log.info("yt-dlp %s succeeded using Android VR", purpose)
-                return proc_vr, "android_vr"
+        def run_attempt(
+            cmd: List[str],
+            *,
+            attempt_no: int,
+            method_label: str,
+            log_label: str,
+            cookie_source: str = "",
+        ) -> Optional[Tuple[subprocess.CompletedProcess, str]]:
+            log.info("yt-dlp %s attempt %d: %s", purpose, attempt_no, log_label)
+            try:
+                proc = _run_ytdlp_process(
+                    cmd,
+                    purpose=purpose,
+                    method_label=method_label,
+                )
+            except RuntimeError as exc:
+                failure = str(exc)
+                failures.append(failure)
+                _set_auth_status(error=failure, cookie_source=cookie_source)
+                log.warning(
+                    "yt-dlp %s attempt %d failed: %s",
+                    purpose,
+                    attempt_no,
+                    _short_error(failure, 1200),
+                )
+                return None
 
-            failure = stderr_vr or (
-                f"Android VR exited with code {proc_vr.returncode}"
-                if proc_vr.returncode
-                else "Android VR returned no output"
+            stdout = (proc.stdout or "").strip()
+            stderr = (proc.stderr or "").strip()
+            if proc.returncode == 0 and (stdout or not require_output):
+                source = cookie_source or method_label
+                _set_auth_status(cookie_source=source)
+                log.info("yt-dlp %s succeeded using %s", purpose, method_label)
+                return proc, source
+
+            failure = stderr or (
+                f"{method_label} exited with code {proc.returncode}"
+                if proc.returncode
+                else f"{method_label} returned no output"
             )
             failures.append(failure)
             _set_auth_status(
                 error=failure,
-                auth_needed=_is_youtube_signin_error(failure),
+                cookie_source=cookie_source,
+                auth_needed=is_youtube_auth_error(failure),
             )
-            log.warning("yt-dlp %s Android VR attempt failed: %s", purpose, _short_error(failure, 1200))
+            log.warning(
+                "yt-dlp %s attempt %d failed: %s",
+                purpose,
+                attempt_no,
+                _short_error(failure, 1200),
+            )
+            return None
+
+        result = run_attempt(
+            _yt_dlp_command_base() + list(yt_dlp_args),
+            attempt_no=1,
+            method_label="yt-dlp-default",
+            log_label="yt-dlp default client selection (no cookies)",
+        )
+        if result is not None:
+            return result
+
+        result = run_attempt(
+            _yt_dlp_command_base()
+            + ["--extractor-args", "youtube:player_client=mweb"]
+            + list(yt_dlp_args),
+            attempt_no=2,
+            method_label="mweb + POT recovery",
+            log_label="mweb recovery client (no cookies; POT provider if available)",
+        )
+        if result is not None:
+            return result
 
         cookies_file = _find_cookies_txt_file()
         if not cookies_file:
-            details = _short_error(" | ".join(failures), 1800)
+            details = _short_error(" | ".join(failures), 2400)
             raise RuntimeError(
-                f"yt-dlp {purpose} failed using Android VR and no cookies.txt was found"
+                f"yt-dlp {purpose} failed after default and mweb recovery attempts; no cookies.txt was found"
                 + (f": {details}" if details else "")
             )
 
-        # Keep remote-components because current YouTube extraction may need the
-        # external EJS component, but avoid -v because verbose stderr can be huge.
-        cmd_cookie = (
-            _yt_dlp_command_base(use_android_vr=False)
-            + ["--remote-components", "ejs:github", "--cookies", cookies_file]
-            + list(yt_dlp_args)
-        )
         cookie_label = f"cookies.txt: {cookies_file}"
-        log.info("yt-dlp %s attempt 2: using %s", purpose, cookie_label)
 
-        try:
-            proc_cookie = _run_ytdlp_process(
-                cmd_cookie,
-                purpose=purpose,
-                method_label=cookie_label,
-            )
-        except RuntimeError as exc:
-            failure = str(exc)
-            failures.append(failure)
-            _set_auth_status(error=failure, cookie_source=cookies_file)
-            raise RuntimeError(_short_error(" | ".join(failures), 2400)) from exc
-
-        stdout_cookie = (proc_cookie.stdout or "").strip()
-        stderr_cookie = (proc_cookie.stderr or "").strip()
-        if proc_cookie.returncode == 0 and (stdout_cookie or not require_output):
-            _set_auth_status(cookie_source=cookies_file)
-            log.info("yt-dlp %s succeeded using %s", purpose, cookie_label)
-            return proc_cookie, cookies_file
-
-        failure = stderr_cookie or (
-            f"cookies fallback exited with code {proc_cookie.returncode}"
-            if proc_cookie.returncode
-            else "cookies fallback returned no output"
-        )
-        failures.append(failure)
-        _set_auth_status(
-            error=failure,
+        result = run_attempt(
+            _yt_dlp_command_base()
+            + ["--remote-components", "ejs:github", "--cookies", cookies_file]
+            + list(yt_dlp_args),
+            attempt_no=3,
+            method_label=cookie_label,
+            log_label=f"using {cookie_label} with yt-dlp default client selection",
             cookie_source=cookies_file,
-            auth_needed=_is_youtube_signin_error(failure),
         )
-        log.warning("yt-dlp %s cookies fallback failed: %s", purpose, _short_error(failure, 1200))
+        if result is not None:
+            return result
+
+        result = run_attempt(
+            _yt_dlp_command_base()
+            + [
+                "--remote-components", "ejs:github",
+                "--cookies", cookies_file,
+            ]
+            + list(yt_dlp_args),
+            attempt_no=4,
+            method_label=f"{cookie_label} + mweb + POT recovery",
+            log_label=f"using {cookie_label} with mweb recovery client (POT provider if available)",
+            cookie_source=cookies_file,
+        )
+        if result is not None:
+            return result
+
         raise RuntimeError(
-            f"yt-dlp {purpose} failed after Android VR and cookies.txt attempts: "
-            f"{_short_error(' | '.join(failures), 2400)}"
+            f"yt-dlp {purpose} failed after default, mweb recovery, cookies.txt, and cookies+mweb attempts: "
+            f"{_short_error(' | '.join(failures), 3000)}"
         )
     finally:
         _leave_ytdlp_request()
-
 
 
 def get_youtube_metadata(url: str) -> Dict[str, str]:
@@ -673,6 +739,64 @@ def _metadata_from_ytdlp_json(data: Dict[str, Any]) -> Dict[str, str]:
     }
 
 
+def _clean_http_headers(value: Any) -> Dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    result: Dict[str, str] = {}
+    for key, raw in value.items():
+        name = str(key or "").strip()
+        header_value = str(raw or "").strip()
+        if name and header_value:
+            result[name] = header_value
+    return result
+
+
+def _selected_format_context(data: Dict[str, Any]) -> Dict[str, str]:
+    """Preserve yt-dlp's HTTP headers for the exact selected formats.
+
+    Direct googlevideo URLs can require the request context yt-dlp selected for
+    them.  Keep the headers JSON-encoded inside the existing metadata dict so
+    older callers still receive the same 3/4-item tuple shapes.
+    """
+    requested_formats = data.get("requested_formats")
+    top_headers = _clean_http_headers(data.get("http_headers"))
+    video_headers: Dict[str, str] = {}
+    audio_headers: Dict[str, str] = {}
+
+    if isinstance(requested_formats, list):
+        for fmt in requested_formats:
+            if not isinstance(fmt, dict) or not _format_direct_url(fmt):
+                continue
+            headers = _clean_http_headers(fmt.get("http_headers")) or dict(top_headers)
+            vcodec = str(fmt.get("vcodec") or "").lower()
+            acodec = str(fmt.get("acodec") or "").lower()
+
+            if not video_headers and vcodec and vcodec != "none":
+                video_headers = headers
+            if (
+                not audio_headers
+                and acodec
+                and acodec != "none"
+                and (not vcodec or vcodec == "none")
+            ):
+                audio_headers = headers
+
+    if not video_headers:
+        video_headers = dict(top_headers)
+    if not audio_headers and video_headers:
+        # YouTube normally returns the same request context for both selected
+        # formats.  Keeping this fallback helps VLC's input-slave path when the
+        # audio format omits a duplicate http_headers field.
+        audio_headers = dict(video_headers)
+
+    context: Dict[str, str] = {}
+    if video_headers:
+        context["_video_http_headers_json"] = json.dumps(video_headers, ensure_ascii=False, separators=(",", ":"))
+    if audio_headers:
+        context["_audio_http_headers_json"] = json.dumps(audio_headers, ensure_ascii=False, separators=(",", ":"))
+    return context
+
+
 def _format_direct_url(fmt: Any) -> str:
     if not isinstance(fmt, dict):
         return ""
@@ -719,6 +843,224 @@ def _urls_from_ytdlp_json(data: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     raise RuntimeError("No playable URL found in yt-dlp response")
 
 
+
+def resolve_youtube_stream_pot_cookie_recovery(url: str) -> Tuple[str, Optional[str], Dict[str, str]]:
+    """Resolve a YouTube video specifically with cookies + mweb + POT.
+
+    This is intentionally NOT the normal resolver.  It is used only after
+    FFmpeg proves that an otherwise successful default/cookies extraction
+    returned unusable GoogleVideo URLs (typically HTTP 403).
+
+    The normal resolver still starts with yt-dlp's maintained default client
+    selection.  This recovery path deliberately changes both the client and
+    authentication context so the retry is materially different.
+    """
+    cookies_file = _find_cookies_txt_file()
+    if not cookies_file:
+        raise RuntimeError(
+            "YouTube FFmpeg recovery needs cookies.txt for the mweb + POT retry, but no cookies.txt was found"
+        )
+
+    yt_dlp_args = [
+        "--no-warnings",
+        "--no-playlist",
+        "--dump-single-json",
+        "--format",
+        YOUTUBE_FORMAT_SELECTOR_1080,
+        "--format-sort",
+        YOUTUBE_FORMAT_SORT_1080,
+        url,
+    ]
+
+    _enter_ytdlp_request("single stream POT/cookie recovery")
+    try:
+        cmd = (
+            _yt_dlp_command_base()
+            + [
+                "--remote-components", "ejs:github",
+                "--cookies", cookies_file,
+                "--extractor-args", "youtube:player_client=mweb",
+            ]
+            + yt_dlp_args
+        )
+        log.info(
+            "yt-dlp single stream recovery: using cookies.txt + yt-dlp default client selection after unusable direct media URLs"
+        )
+        proc = _run_ytdlp_process(
+            cmd,
+            purpose="single stream POT/cookie recovery",
+            method_label="cookies.txt + default-client recovery",
+        )
+
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode != 0 or not stdout:
+            failure = stderr or f"cookies.txt + default-client recovery exited with code {proc.returncode}"
+            _set_auth_status(
+                error=failure,
+                cookie_source=cookies_file,
+                auth_needed=is_youtube_auth_error(failure),
+            )
+            raise RuntimeError(_short_error(failure, 2400))
+
+        try:
+            data = json.loads(stdout)
+        except Exception as exc:
+            raise RuntimeError(f"Could not parse yt-dlp POT/cookie recovery JSON: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise RuntimeError("yt-dlp POT/cookie recovery returned an invalid stream response")
+
+        video_url, audio_url = _urls_from_ytdlp_json(data)
+        base_metadata = _metadata_from_ytdlp_json(data)
+        metadata = dict(base_metadata)
+        metadata.update(_selected_format_context(data))
+        metadata["_resolve_method"] = "cookies-default"
+        metadata["_cookies_file"] = cookies_file
+        _metadata_cache_put(url, base_metadata)
+        _set_auth_status(cookie_source=cookies_file)
+        log.info("yt-dlp single stream recovery succeeded using cookies.txt + default client selection")
+        return video_url, audio_url, metadata
+    finally:
+        _leave_ytdlp_request()
+
+
+
+
+def resolve_youtube_stream_hls_recovery(url: str) -> Tuple[str, Optional[str], Dict[str, str]]:
+    """Last-resort YouTube recovery using web_safari HLS formats.
+
+    Current yt-dlp guidance notes that web_safari exposes HLS (m3u8) formats
+    which do not currently require a GVS PO token.  This path is intentionally
+    used only after the normal split HTTPS URL and mweb+POT recovery URLs have
+    both been proven unusable by FFmpeg.
+
+    cookies.txt is included when available because some videos require an
+    authenticated session just to access the player response.
+    """
+    cookies_file = _find_cookies_txt_file()
+
+    hls_selector = (
+        f"bestvideo*[height<={YOUTUBE_MAX_HEIGHT}][protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
+        f"best*[height<={YOUTUBE_MAX_HEIGHT}][protocol*=m3u8]/"
+        f"best[protocol*=m3u8]"
+    )
+
+    yt_dlp_args = [
+        "--no-warnings",
+        "--no-playlist",
+        "--dump-single-json",
+        "--format",
+        hls_selector,
+        "--extractor-args",
+        "youtube:player_client=web_safari",
+        url,
+    ]
+
+    _enter_ytdlp_request("single stream HLS recovery")
+    try:
+        cmd = _yt_dlp_command_base()
+        if cookies_file:
+            cmd += ["--cookies", cookies_file]
+        cmd += yt_dlp_args
+
+        log.warning(
+            "yt-dlp single stream HLS recovery: using web_safari m3u8 formats%s",
+            " + cookies.txt" if cookies_file else "",
+        )
+
+        proc = _run_ytdlp_process(
+            cmd,
+            purpose="single stream HLS recovery",
+            method_label="web_safari HLS recovery",
+        )
+
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode != 0 or not stdout:
+            failure = stderr or f"web_safari HLS recovery exited with code {proc.returncode}"
+            _set_auth_status(
+                error=failure,
+                cookie_source=cookies_file or "",
+                auth_needed=is_youtube_auth_error(failure),
+            )
+            raise RuntimeError(_short_error(failure, 2400))
+
+        try:
+            data = json.loads(stdout)
+        except Exception as exc:
+            raise RuntimeError(f"Could not parse yt-dlp HLS recovery JSON: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise RuntimeError("yt-dlp HLS recovery returned an invalid stream response")
+
+        video_url, audio_url = _urls_from_ytdlp_json(data)
+        base_metadata = _metadata_from_ytdlp_json(data)
+        metadata = dict(base_metadata)
+        metadata.update(_selected_format_context(data))
+        metadata["_resolve_method"] = "web_safari_hls"
+        _metadata_cache_put(url, base_metadata)
+
+        log.info(
+            "yt-dlp single stream HLS recovery succeeded using web_safari%s",
+            " + cookies.txt" if cookies_file else "",
+        )
+        return video_url, audio_url, metadata
+    finally:
+        _leave_ytdlp_request()
+
+
+
+
+def get_youtube_stdout_stream_commands(url: str) -> List[Tuple[str, List[str]]]:
+    """Build the proven-safe YouTube 403 fallback commands.
+
+    The fallback deliberately forces the mweb client and a *single combined*
+    audio/video HTTPS format.  yt-dlp itself owns the GoogleVideo connection and
+    writes the media bytes to stdout; neither VLC nor the bot's FFmpeg remuxer is
+    allowed to open the signed CDN URL.
+
+    This matches the sustained diagnostic that successfully transferred the
+    complete test video with mweb + bgutil + Deno.  Split video/audio formats are
+    intentionally excluded because the same diagnostic reproduced HTTP 403 on
+    that path.
+    """
+    original_url = str(url or "").strip()
+    if not original_url:
+        return []
+
+    common = [
+        "--no-playlist",
+        "--no-progress",
+        "--no-warnings",
+        "--extractor-args", "youtube:player_client=mweb",
+        "--format", YOUTUBE_STDOUT_FORMAT_SELECTOR,
+        "--format-sort", YOUTUBE_FORMAT_SORT_1080,
+        "--output", "-",
+        original_url,
+    ]
+
+    commands: List[Tuple[str, List[str]]] = [
+        (
+            "mweb + POT native combined stdout",
+            _yt_dlp_command_base() + common,
+        )
+    ]
+
+    # Some restricted videos still need account cookies to obtain the player
+    # response.  Keep this as a second mweb attempt, but do not change transport:
+    # yt-dlp still owns the media download and still selects one combined format.
+    cookies_file = _find_cookies_txt_file()
+    if cookies_file:
+        commands.append((
+            "cookies.txt + mweb + POT native combined stdout",
+            _yt_dlp_command_base() + ["--cookies", cookies_file] + common,
+        ))
+
+    return commands
+
+
+
 def resolve_youtube_stream(url: str) -> Tuple[str, Optional[str], Dict[str, str]]:
     """Resolve a YouTube video in one yt-dlp request.
 
@@ -738,7 +1080,7 @@ def resolve_youtube_stream(url: str) -> Tuple[str, Optional[str], Dict[str, str]
     ]
 
     try:
-        proc, _ = _run_yt_dlp_with_cookie_fallback(
+        proc, resolve_method = _run_yt_dlp_with_cookie_fallback(
             yt_dlp_args,
             require_output=True,
             purpose="single stream resolve",
@@ -761,8 +1103,15 @@ def resolve_youtube_stream(url: str) -> Tuple[str, Optional[str], Dict[str, str]
         raise RuntimeError("yt-dlp returned an invalid stream response")
 
     video_url, audio_url = _urls_from_ytdlp_json(data)
-    metadata = _metadata_from_ytdlp_json(data)
-    _metadata_cache_put(url, metadata)
+    base_metadata = _metadata_from_ytdlp_json(data)
+    metadata = dict(base_metadata)
+    metadata.update(_selected_format_context(data))
+    metadata["_resolve_method"] = str(resolve_method or "")
+    if resolve_method and Path(str(resolve_method)).is_file():
+        metadata["_cookies_file"] = str(resolve_method)
+    # Cache only stable display metadata.  The direct-format request context is
+    # tied to the fresh resolve and should travel with that resolve only.
+    _metadata_cache_put(url, base_metadata)
     return video_url, audio_url, metadata
 
 

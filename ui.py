@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
@@ -2246,7 +2247,253 @@ class ShowsMenu(Select):
             return
 
 
+
+def _seek_media_name() -> str:
+    if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
+        return str(
+            getattr(core.tv, "current_stream_title", None)
+            or getattr(core.tv, "current_stream_name", None)
+            or "Current Stream"
+        ).strip()
+    return str(core.tv.get_current_ep_name() or core.tv.current_show or "Current Video").strip()
+
+
+def _seek_source_label(status: dict[str, Any]) -> str:
+    if status.get("media_kind") != getattr(core, "MEDIA_KIND_STREAM", "stream"):
+        return "Local video"
+
+    source_type = str(status.get("source_type") or "").strip().lower()
+    if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"):
+        return "YouTube video"
+    if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
+        return "Spotify"
+    return "Direct stream"
+
+
+def build_seek_embed(
+    *,
+    notice: str = "",
+    error: str = "",
+    position_override_ms: Optional[int] = None,
+) -> discord.Embed:
+    status = core.tv.get_seek_status()
+    available = bool(status.get("available"))
+    current_ms = max(0, int(status.get("current_ms") or 0))
+    length_ms = max(0, int(status.get("length_ms") or 0))
+    if position_override_ms is not None and length_ms > 0:
+        current_ms = max(0, min(length_ms, int(position_override_ms)))
+    media_name = _truncate_filename(_seek_media_name(), 70)
+    source_label = _seek_source_label(status)
+
+    if available and length_ms > 0:
+        bar = core.progress_bar(current_ms, length_ms)
+        description = (
+            f"**{media_name}**\n"
+            f"{source_label}\n\n"
+            f"`{core.format_ms(current_ms)}` {bar} `{core.format_ms(length_ms)}`"
+        )
+        if notice:
+            description += f"\n\n✅ {notice}"
+        if error:
+            description += f"\n\n⚠️ {error}"
+        color = COLOR_QUEUE if notice and not error else COLOR_BROWSE
+    else:
+        reason = str(status.get("reason") or "Seeking is unavailable for this source.")
+        description = f"**{media_name}**\n{source_label}\n\n⚠️ {reason}"
+        if error:
+            description += f"\n\n{error}"
+        color = COLOR_ERROR if error else COLOR_INFO
+
+    return discord.Embed(
+        title="⏱  Seek",
+        description=description,
+        color=color,
+    ).set_footer(
+        text="Go To accepts 12:30, 1:05:20, 50%, +2m, -30s, start, or end"
+    )
+
+
+def _parse_seek_clock(value: str) -> int:
+    parts = [part.strip() for part in value.split(":")]
+    if len(parts) not in {2, 3} or any(not part.isdigit() for part in parts):
+        raise ValueError("Use M:SS or H:MM:SS for a timestamp.")
+
+    numbers = [int(part) for part in parts]
+    if len(numbers) == 2:
+        minutes, seconds = numbers
+        if seconds >= 60:
+            raise ValueError("Seconds must be between 00 and 59.")
+        total_seconds = minutes * 60 + seconds
+    else:
+        hours, minutes, seconds = numbers
+        if minutes >= 60 or seconds >= 60:
+            raise ValueError("Minutes and seconds must be between 00 and 59.")
+        total_seconds = hours * 3600 + minutes * 60 + seconds
+
+    return total_seconds * 1000
+
+
+def _parse_seek_target(value: str, current_ms: int, length_ms: int) -> int:
+    text = str(value or "").strip().lower().replace(" ", "")
+    if not text:
+        raise ValueError("Enter a timestamp, percentage, or relative jump.")
+
+    if text in {"start", "beginning", "begin"}:
+        return 0
+    if text in {"end", "ending"}:
+        return max(0, length_ms - 1000)
+
+    percent_match = re.fullmatch(r"(\d+(?:\.\d+)?)%", text)
+    if percent_match:
+        percent = float(percent_match.group(1))
+        if not 0 <= percent <= 100:
+            raise ValueError("Percentage must be between 0% and 100%.")
+        return int(length_ms * (percent / 100.0))
+
+    relative_match = re.fullmatch(r"([+-])(\d+(?:\.\d+)?)([hms]?)", text)
+    if relative_match:
+        sign, amount_text, unit = relative_match.groups()
+        multiplier = {"h": 3600.0, "m": 60.0, "s": 1.0, "": 1.0}[unit]
+        offset_ms = int(float(amount_text) * multiplier * 1000)
+        return current_ms + (offset_ms if sign == "+" else -offset_ms)
+
+    unit_match = re.fullmatch(r"(\d+(?:\.\d+)?)([hms])", text)
+    if unit_match:
+        amount_text, unit = unit_match.groups()
+        multiplier = {"h": 3600.0, "m": 60.0, "s": 1.0}[unit]
+        return int(float(amount_text) * multiplier * 1000)
+
+    if ":" in text:
+        return _parse_seek_clock(text)
+
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return int(float(text) * 1000)
+
+    raise ValueError("Use a value like 12:30, 50%, +2m, -30s, start, or end.")
+
+
+class SeekToModal(discord.ui.Modal, title="Go To Position"):
+    position = discord.ui.TextInput(
+        label="Position",
+        placeholder="12:30, 50%, +2m, -30s, start, or end",
+        min_length=1,
+        max_length=20,
+    )
+
+    def __init__(self, owner_id: int) -> None:
+        super().__init__()
+        self.owner_id = int(owner_id)
+
+    async def on_submit(self, inter: discord.Interaction) -> None:
+        if inter.user.id != self.owner_id:
+            await inter.response.send_message("Open your own Seek controller first.", ephemeral=True)
+            return
+
+        status = core.tv.get_seek_status()
+        if not bool(status.get("available")):
+            await inter.response.edit_message(
+                embed=build_seek_embed(),
+                view=SeekControlView(self.owner_id),
+                attachments=[],
+            )
+            return
+
+        try:
+            target_ms = _parse_seek_target(
+                self.position.value,
+                max(0, int(status.get("current_ms") or 0)),
+                max(0, int(status.get("length_ms") or 0)),
+            )
+        except ValueError as e:
+            await inter.response.send_message(str(e), ephemeral=True)
+            return
+
+        try:
+            async with core.player_lock:
+                new_position = core.tv.seek_to_ms(target_ms)
+        except Exception as e:
+            await inter.response.edit_message(
+                embed=build_seek_embed(error=str(e)),
+                view=SeekControlView(self.owner_id),
+                attachments=[],
+            )
+            return
+
+        await inter.response.edit_message(
+            embed=build_seek_embed(
+                notice=f"Moved to {core.format_ms(new_position)}.",
+                position_override_ms=new_position,
+            ),
+            view=SeekControlView(self.owner_id),
+            attachments=[],
+        )
+
+        if update_panel is not None:
+            await update_panel()
+
+
+class SeekControlView(View):
+    def __init__(self, owner_id: int) -> None:
+        super().__init__(timeout=180.0)
+        self.owner_id = int(owner_id)
+
+        available = bool(core.tv.get_seek_status().get("available"))
+        for item in self.children:
+            if isinstance(item, Button):
+                item.disabled = not available
+
+    async def interaction_check(self, inter: discord.Interaction) -> bool:
+        if inter.user.id == self.owner_id:
+            return True
+        await inter.response.send_message("Open your own Seek controller from the TV panel.", ephemeral=True)
+        return False
+
+    async def _seek_relative(self, inter: discord.Interaction, seconds: int) -> None:
+        await inter.response.defer()
+        try:
+            async with core.player_lock:
+                new_position = core.tv.seek_relative(seconds)
+            notice = f"Moved to {core.format_ms(new_position)}."
+            embed = build_seek_embed(notice=notice, position_override_ms=new_position)
+        except Exception as e:
+            embed = build_seek_embed(error=str(e))
+
+        refreshed_view = SeekControlView(self.owner_id)
+        await inter.edit_original_response(embed=embed, view=refreshed_view, attachments=[])
+
+        if update_panel is not None:
+            await update_panel()
+
+    @discord.ui.button(label="⏪ 1m", style=discord.ButtonStyle.secondary, custom_id="seek_minus_60", row=0)
+    async def seek_minus_60(self, inter: discord.Interaction, btn: Button) -> None:
+        await self._seek_relative(inter, -60)
+
+    @discord.ui.button(label="◀ 15s", style=discord.ButtonStyle.secondary, custom_id="seek_minus_15", row=0)
+    async def seek_minus_15(self, inter: discord.Interaction, btn: Button) -> None:
+        await self._seek_relative(inter, -15)
+
+    @discord.ui.button(label="🎯", style=discord.ButtonStyle.primary, custom_id="seek_go_to", row=0)
+    async def seek_go_to(self, inter: discord.Interaction, btn: Button) -> None:
+        await inter.response.send_modal(SeekToModal(self.owner_id))
+
+    @discord.ui.button(label="15s ▶", style=discord.ButtonStyle.secondary, custom_id="seek_plus_15", row=0)
+    async def seek_plus_15(self, inter: discord.Interaction, btn: Button) -> None:
+        await self._seek_relative(inter, 15)
+
+    @discord.ui.button(label="1m ⏩", style=discord.ButtonStyle.secondary, custom_id="seek_plus_60", row=0)
+    async def seek_plus_60(self, inter: discord.Interaction, btn: Button) -> None:
+        await self._seek_relative(inter, 60)
+
+
 class MainControlView(View):
+    TRANSPORT_ORDER = {
+        "tv_prev": 0,
+        "tv_pause": 1,
+        "tv_skip": 2,
+        "tv_seek": 3,
+        "tv_add_stream": 4,
+    }
+
     def __init__(self) -> None:
         super().__init__(timeout=None)
 
@@ -2255,12 +2502,8 @@ class MainControlView(View):
         show_add_button = is_stream or not has_media
 
         if show_add_button:
-            for item in list(self.children):
-                if getattr(item, "custom_id", None) in {"tv_seekback", "tv_seekfwd"}:
-                    self.remove_item(item)
-
             add_button = Button(
-                label="➕ Add",
+                label="➕",
                 style=discord.ButtonStyle.success,
                 custom_id="tv_add_stream",
                 row=0,
@@ -2269,6 +2512,16 @@ class MainControlView(View):
             self.add_item(add_button)
 
         self.add_item(ShowsMenu())
+        self._arrange_controls()
+
+    def _arrange_controls(self) -> None:
+        """Keep transport buttons in a natural left-to-right order."""
+        self.children.sort(
+            key=lambda item: (
+                getattr(item, "row", None) if getattr(item, "row", None) is not None else 99,
+                self.TRANSPORT_ORDER.get(getattr(item, "custom_id", None), 99),
+            )
+        )
 
     def sync_state(self) -> "MainControlView":
         is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
@@ -2279,36 +2532,31 @@ class MainControlView(View):
             cid = getattr(item, "custom_id", None)
 
             if cid == "tv_prev":
-                item.label = "⏹ Stop" if is_stream else "⏮"
+                item.label = "⏹" if is_stream else "⏮"
                 item.style = discord.ButtonStyle.danger if is_stream else discord.ButtonStyle.secondary
                 item.disabled = not bool(core.tv.current_show)
 
-            elif cid == "tv_seekback":
-                item.label = "◀ 15s"
+            elif cid == "tv_seek":
+                item.label = "⏱"
                 item.style = discord.ButtonStyle.secondary
                 item.disabled = not bool(core.tv.current_show)
 
             elif cid == "tv_pause":
                 if core.tv.is_paused():
-                    item.label = "▶ Play" if is_stream else "▶"
+                    item.label = "▶"
                     item.style = discord.ButtonStyle.success
                 else:
-                    item.label = "⏸ Pause" if is_stream else "⏸"
+                    item.label = "⏸"
                     item.style = discord.ButtonStyle.primary
                 item.disabled = not bool(core.tv.current_show)
 
-            elif cid == "tv_seekfwd":
-                item.label = "15s ▶"
-                item.style = discord.ButtonStyle.secondary
-                item.disabled = not bool(core.tv.current_show)
-
             elif cid == "tv_skip":
-                item.label = "⏭ Next" if is_stream else "⏭"
+                item.label = "⏭"
                 item.style = discord.ButtonStyle.success if is_stream else discord.ButtonStyle.secondary
                 item.disabled = (not bool(core.tv.current_show)) or (is_stream and STREAM_SKIP_IN_PROGRESS)
 
             elif cid == "tv_add_stream":
-                item.label = "➕ Add"
+                item.label = "➕"
                 item.style = discord.ButtonStyle.success
                 item.disabled = False
 
@@ -2378,6 +2626,7 @@ class MainControlView(View):
                     ),
                 ]
 
+        self._arrange_controls()
         return self
 
 
@@ -2440,8 +2689,14 @@ class MainControlView(View):
             await inter.response.send_message("Already on episode 1.", ephemeral=True)
             return
 
+        # libVLC media-list navigation can block for a long time on a bad/stale
+        # mount or while VLC tears down the previous item. Never run that native
+        # call on Discord's asyncio loop or heartbeats will stall.
+        if not await _defer_component_interaction_safely(inter, "local previous"):
+            return
+
         async with core.player_lock:
-            core.tv.prev_episode()
+            await asyncio.to_thread(core.tv.prev_episode)
 
         await asyncio.sleep(core.PANEL_REFRESH_DELAY)
         core.log_history(
@@ -2451,37 +2706,10 @@ class MainControlView(View):
             "prev",
             user=inter.user.display_name,
         )
-        await inter.response.edit_message(embed=main_panel_embed_or_none(), view=self.sync_state())
+        await inter.edit_original_response(embed=main_panel_embed_or_none(), view=self.sync_state())
 
     @discord.ui.button(
-        label="◀ 15s",
-        style=discord.ButtonStyle.secondary,
-        custom_id="tv_seekback",
-        row=0,
-    )
-    async def seek_back(self, inter: discord.Interaction, btn: Button) -> None:
-        if not await ensure_live_panel(inter):
-            return
-
-        if not core.tv.current_show:
-            await inter.response.send_message("Nothing is playing.", ephemeral=True)
-            return
-        if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
-            await inter.response.send_message("Seeking is not available for live streams.", ephemeral=True)
-            return
-
-        # Acknowledge the button immediately. Discord interaction tokens can
-        # expire while the panel updater is throttling/retrying during 503s, so
-        # do not use inter.response.edit_message() after the seek work.
-        await _defer_component_interaction_safely(inter, "seek back")
-
-        core.tv.seek_relative(-core.SEEK_SECONDS)
-
-        if update_panel is not None:
-            await update_panel()
-
-    @discord.ui.button(
-        label="⏸  Pause",
+        label="⏸",
         style=discord.ButtonStyle.primary,
         custom_id="tv_pause",
         row=0,
@@ -2500,31 +2728,24 @@ class MainControlView(View):
         await inter.response.edit_message(embed=main_panel_embed_or_none(), view=self.sync_state())
 
     @discord.ui.button(
-        label="15s ▶",
+        label="⏱",
         style=discord.ButtonStyle.secondary,
-        custom_id="tv_seekfwd",
+        custom_id="tv_seek",
         row=0,
     )
-    async def seek_fwd(self, inter: discord.Interaction, btn: Button) -> None:
+    async def seek(self, inter: discord.Interaction, btn: Button) -> None:
         if not await ensure_live_panel(inter):
             return
 
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
-        if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
-            await inter.response.send_message("Seeking is not available for live streams.", ephemeral=True)
-            return
 
-        # Acknowledge the button immediately. Discord interaction tokens can
-        # expire while the panel updater is throttling/retrying during 503s, so
-        # do not use inter.response.edit_message() after the seek work.
-        await _defer_component_interaction_safely(inter, "seek forward")
-
-        core.tv.seek_relative(core.SEEK_SECONDS)
-
-        if update_panel is not None:
-            await update_panel()
+        await inter.response.send_message(
+            embed=build_seek_embed(),
+            view=SeekControlView(inter.user.id),
+            ephemeral=True,
+        )
 
     @discord.ui.button(
         label="⏭",
@@ -2582,11 +2803,23 @@ class MainControlView(View):
                         pass
             return
 
+        # Acknowledge local navigation before touching libVLC.
+        # play_item_at_index() is a native blocking call and can hang for minutes
+        # (for example on a stale network-backed file). Running it directly here
+        # blocks Discord heartbeats and makes the whole bot appear disconnected.
+        if not await _defer_component_interaction_safely(inter, "local next"):
+            return
+
         if core.tv.shuffle_mode == core.SHUFFLE_EPISODES:
             async with core.player_lock:
                 episodes = core.get_shows().get(core.tv.current_show or "", core.tv.episodes)
                 ep_index = core.tv.pick_random_episode_in_current_show()
-                core.tv.load_show(core.tv.current_show, episodes, start_index=ep_index)
+                await asyncio.to_thread(
+                    core.tv.load_show,
+                    core.tv.current_show,
+                    episodes,
+                    ep_index,
+                )
                 core.log_history(
                     core.tv.current_show,
                     episodes[ep_index].stem,
@@ -2600,7 +2833,7 @@ class MainControlView(View):
                 if show_name:
                     episodes = core.get_shows()[show_name]
                     ep_index = random.randint(0, len(episodes) - 1)
-                    core.tv.load_show(show_name, episodes, start_index=ep_index)
+                    await asyncio.to_thread(core.tv.load_show, show_name, episodes, ep_index)
                     core.log_history(
                         show_name,
                         episodes[ep_index].stem,
@@ -2610,7 +2843,7 @@ class MainControlView(View):
                     )
         else:
             async with core.player_lock:
-                core.tv.next_episode()
+                await asyncio.to_thread(core.tv.next_episode)
             await asyncio.sleep(core.PANEL_REFRESH_DELAY)
             core.log_history(
                 core.tv.current_show,
@@ -2620,7 +2853,7 @@ class MainControlView(View):
                 user=inter.user.display_name,
             )
 
-        await inter.response.edit_message(embed=main_panel_embed_or_none(), view=self.sync_state())
+        await inter.edit_original_response(embed=main_panel_embed_or_none(), view=self.sync_state())
 
 
 def show_browser_embed(

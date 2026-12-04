@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -56,6 +57,14 @@ def get_ytdlp_version() -> str:
     return yt.get_ytdlp_version()
 
 
+def get_youtube_stdout_stream_commands(url: str) -> List[Tuple[str, List[str]]]:
+    return yt.get_youtube_stdout_stream_commands(url)
+
+
+def is_youtube_auth_error(value: Any) -> bool:
+    return yt.is_youtube_auth_error(value)
+
+
 def clear_youtube_metadata_cache() -> None:
     yt.clear_youtube_metadata_cache()
 
@@ -101,10 +110,57 @@ def _merge_metadata(
     return metadata
 
 
+def resolve_stream_url_hls_recovery(
+    url: str,
+    existing_metadata: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str, Optional[str], Dict[str, str]]:
+    """Last-resort web_safari HLS recovery after direct GoogleVideo 403s."""
+    video_url, audio_url, resolved_metadata = yt.resolve_youtube_stream_hls_recovery(url)
+    metadata = _merge_metadata(existing_metadata, resolved_metadata)
+    return video_url, STREAM_SOURCE_YOUTUBE, audio_url, metadata
+
+
+def resolve_stream_url_pot_cookie_recovery(
+    url: str,
+    existing_metadata: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str, Optional[str], Dict[str, str]]:
+    """Targeted YouTube recovery used only after FFmpeg rejects resolved URLs."""
+    video_url, audio_url, resolved_metadata = yt.resolve_youtube_stream_pot_cookie_recovery(url)
+    metadata = _merge_metadata(existing_metadata, resolved_metadata)
+    return video_url, STREAM_SOURCE_YOUTUBE, audio_url, metadata
+
+
 def resolve_youtube_stream_url(url: str) -> Tuple[str, Optional[str]]:
     """Resolve one YouTube video using yt.py's single 1080p-capped request."""
     video_url, audio_url, _metadata = yt.resolve_youtube_stream(url)
     return video_url, audio_url
+
+
+def extract_playback_http_headers(metadata: Optional[Dict[str, str]]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Decode the selected-format request headers carried by yt.py metadata."""
+    metadata = metadata if isinstance(metadata, dict) else {}
+
+    def decode(key: str) -> Dict[str, str]:
+        raw = str(metadata.get(key) or "").strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        return {
+            str(name): str(value)
+            for name, value in parsed.items()
+            if str(name or "").strip() and str(value or "").strip()
+        }
+
+    video_headers = decode("_video_http_headers_json")
+    audio_headers = decode("_audio_http_headers_json")
+    if not audio_headers and video_headers:
+        audio_headers = dict(video_headers)
+    return video_headers, audio_headers
 
 
 def resolve_stream_url(
