@@ -202,9 +202,8 @@ TV_LIBRARY_ROOTS = platform_runtime.get_tv_library_roots()
 TV_SHOWS_PATH = TV_LIBRARY_ROOTS[0]["path"] if TV_LIBRARY_ROOTS else platform_runtime.get_default_shows_path()
 SPOTIFY_BROWSER_LABEL = platform_runtime.SPOTIFY_BROWSER_LABEL
 BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
-GUILD_ID = int(os.getenv("TV_GUILD_ID", "0") or "0")
-TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID", "0") or "0")
-
+GUILD_ID = int(os.getenv("TV_GUILD_ID") or "0")
+TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID") or "0")
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".webm"}
 EPISODES_PER_PAGE = 25
 SHOWS_PER_PAGE = 25

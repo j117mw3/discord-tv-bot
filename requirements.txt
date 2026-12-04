@@ -1,15 +1,17 @@
+# Install Python dependencies with: python -m pip install -r requirements.txt
+# Deno is a separate runtime used by some YouTube extraction paths. Install it from:
+# https://docs.deno.com/runtime/getting_started/installation/
 discord.py
 python-vlc
 yt-dlp
-requests
-beautifulsoup4
-Pillow
+PyAudio
 numpy
-scipy
 syncedlyrics
-sounddevice
-pyaudio
+pygetwindow
 spotifyscraper
 matplotlib
+scipy
 pygame
-PyNaCl
+uiautomation
+Pillow
+requests

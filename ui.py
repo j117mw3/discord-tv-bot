@@ -1423,6 +1423,15 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
         await inter.edit_original_response(content=content)
 
 
+class SuggestionsView(View):
+    def __init__(self) -> None:
+        super().__init__(timeout=120)
+
+    @discord.ui.button(label="➕  Suggest a Show", style=discord.ButtonStyle.primary, row=0)
+    async def add_suggestion(self, inter: discord.Interaction, btn: Button) -> None:
+        await inter.response.send_modal(SuggestionModal())
+
+
 class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
     stream_url = discord.ui.TextInput(
         label="YouTube or Stream URL",
@@ -2489,27 +2498,22 @@ class MainControlView(View):
     TRANSPORT_ORDER = {
         "tv_prev": 0,
         "tv_pause": 1,
-        "tv_skip": 2,
-        "tv_seek": 3,
+        "tv_seek": 2,
+        "tv_skip": 3,
         "tv_add_stream": 4,
     }
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
 
-        is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
-        has_media = bool(core.tv.current_show)
-        show_add_button = is_stream or not has_media
-
-        if show_add_button:
-            add_button = Button(
-                label="➕",
-                style=discord.ButtonStyle.success,
-                custom_id="tv_add_stream",
-                row=0,
-            )
-            add_button.callback = self.add_stream
-            self.add_item(add_button)
+        add_button = Button(
+            label="➕",
+            style=discord.ButtonStyle.success,
+            custom_id="tv_add_stream",
+            row=0,
+        )
+        add_button.callback = self.add_stream
+        self.add_item(add_button)
 
         self.add_item(ShowsMenu())
         self._arrange_controls()
@@ -2525,8 +2529,6 @@ class MainControlView(View):
 
     def sync_state(self) -> "MainControlView":
         is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
-        has_media = bool(core.tv.current_show)
-        show_add_button = is_stream or not has_media
 
         for item in self.children:
             cid = getattr(item, "custom_id", None)
@@ -3626,7 +3628,7 @@ def stream_category_browser_embed(page: int) -> discord.Embed:
         lines.append(f"`{i:>2}.` **{category}**  ·  {stream_count} stream{'s' if stream_count != 1 else ''}")
 
     if not lines:
-        lines.append("No saved stream categories found.\n\nUse **Play Stream** below to open a temporary stream.")
+        lines.append("No saved stream categories found.\n\nUse **➕ Add Streams** on the TV panel to submit a stream.")
 
     e = discord.Embed(
         title=f"📡  Stream Categories  ·  Page {page + 1} of {total_pg}",
@@ -3652,7 +3654,7 @@ def stream_browser_embed(category: str, page: int) -> discord.Embed:
         lines.append(f"`{i:>2}.` {marker}**{stream.get('name', 'Unknown')}**{source_badge}")
 
     if not lines:
-        lines.append("No streams found in this category.\n\nUse **Play Stream** below to open a temporary stream.")
+        lines.append("No streams found in this category.\n\nUse **➕ Add Streams** on the TV panel to submit a stream.")
 
     e = discord.Embed(
         title=f"📡  {category}  ·  Page {page + 1} of {total_pg}",
@@ -3691,7 +3693,7 @@ class StreamCategorySelect(Select):
                 discord.SelectOption(
                     label="No Categories Yet",
                     value="__none__",
-                    description="Use Play Stream below",
+                    description="Use Add Streams on the TV panel",
                     emoji="➕",
                 )
             ],
@@ -3727,10 +3729,6 @@ class StreamCategoryBrowserView(View):
         start = page * core.SHOWS_PER_PAGE
         end = min(start + core.SHOWS_PER_PAGE, len(categories))
 
-        add_btn = Button(label="▶ Play Stream", style=discord.ButtonStyle.primary, row=1)
-        add_btn.callback = self._open_add_stream
-        self.add_item(add_btn)
-
         if page > 0:
             prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=1)
             prev_btn.callback = self._make_page_cb(page - 1)
@@ -3740,9 +3738,6 @@ class StreamCategoryBrowserView(View):
             next_btn = Button(label="➡", style=discord.ButtonStyle.secondary, row=1)
             next_btn.callback = self._make_page_cb(page + 1)
             self.add_item(next_btn)
-
-    async def _open_add_stream(self, inter: discord.Interaction) -> None:
-        await inter.response.send_modal(StreamSubmitModal(close_source_on_submit=True, source_message=inter.message))
 
     def _make_page_cb(self, new_page: int):
         async def cb(inter: discord.Interaction) -> None:
@@ -3793,7 +3788,7 @@ class StreamSelect(Select):
                 discord.SelectOption(
                     label="No Streams",
                     value="__none__",
-                    description="Use Play Stream below",
+                    description="Use Add Streams on the TV panel",
                     emoji="➕",
                 )
             ],
@@ -4096,10 +4091,6 @@ class StreamBrowserView(View):
         start = page * core.SHOWS_PER_PAGE
         end = min(start + core.SHOWS_PER_PAGE, len(streams))
 
-        add_btn = Button(label="▶ Play Stream", style=discord.ButtonStyle.primary, row=1)
-        add_btn.callback = self._open_add_stream
-        self.add_item(add_btn)
-
         if page > 0:
             prev_btn = Button(label="⬅", style=discord.ButtonStyle.secondary, row=1)
             prev_btn.callback = self._make_page_cb(page - 1)
@@ -4113,9 +4104,6 @@ class StreamBrowserView(View):
         back_btn = Button(label="🔙 Categories", style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._back_to_categories
         self.add_item(back_btn)
-
-    async def _open_add_stream(self, inter: discord.Interaction) -> None:
-        await inter.response.send_modal(StreamSubmitModal(close_source_on_submit=True, source_message=inter.message))
 
     def _make_page_cb(self, new_page: int):
         category = self.category

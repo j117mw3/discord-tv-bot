@@ -1,0 +1,67 @@
+Linux Mint setup for GOONFLIX / Discord TV Bot
+=============================================
+
+1) Install the Linux equivalents of the Windows pieces
+------------------------------------------------------
+Run this first:
+
+sudo apt update
+sudo apt install -y \
+  python3 python3-venv python3-pip python3-dev build-essential \
+  vlc libvlc-dev ffmpeg firefox \
+  python3-tk portaudio19-dev libasound2-dev alsa-utils \
+  pipewire pipewire-pulse pulseaudio-utils \
+  wmctrl xdotool mesa-va-drivers vainfo
+
+What those replace:
+- VLC on Windows          -> vlc + libvlc-dev
+- Edge Spotify window     -> firefox with a dedicated Spotify profile
+- VB-CABLE audio detect   -> PipeWire/PulseAudio monitor source
+- Windows fullscreen fix  -> wmctrl/xdotool best-effort Linux focus
+- Tkinter lyrics window   -> python3-tk
+- PyAudio/sounddevice     -> portaudio19-dev + libasound2-dev
+
+2) Create/use the venv
+----------------------
+From the bot folder:
+
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -U pip setuptools wheel
+python -m pip install -r requirements.txt
+
+If PyAudio ever fails on Python 3.12, use:
+
+python -m pip install --no-build-isolation PyAudio==0.2.14
+
+3) Set your Discord bot token and Shows folder
+----------------------------------------------
+Your shows are in your user's Videos folder, so run_bot.sh now defaults to:
+
+TV_SHOWS_PATH="$HOME/Videos"
+Set the token in your shell environment before starting the bot.
+export TV_BOT_TOKEN="YOUR_DISCORD_BOT_TOKEN"
+
+Do not paste your token in Discord or chat.
+
+4) Linux Spotify / lyrics audio sync
+------------------------------------
+This update no longer hardcodes CABLE Output on Linux. It automatically tries:
+- your default PipeWire/PulseAudio monitor source
+- any input device containing monitor, pipewire, pulse, or default
+- fallback timing if no real audio input exists
+
+Optional manual override:
+
+pactl list short sources
+export SPOTIFY_AUDIO_DEVICE="part of the monitor source name"
+
+Example:
+export SPOTIFY_AUDIO_DEVICE="monitor"
+
+5) Run
+------
+
+chmod +x run_bot.sh
+./run_bot.sh
+
