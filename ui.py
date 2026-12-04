@@ -9,12 +9,17 @@ import discord
 from discord.ui import Button, Select, View
 
 import core
+from yt import yt as yt_tools
+from sptfy import sp as spotify_tools
 
 get_tv_channel: Optional[Callable] = None
 repost_panel: Optional[Callable] = None
 update_panel: Optional[Callable] = None
 is_current_panel_message: Optional[Callable[[int], bool]] = None
 STREAM_SKIP_IN_PROGRESS = False
+STREAM_START_IN_PROGRESS = False
+_STREAM_SUBMIT_LOCK: Optional[asyncio.Lock] = None
+STREAM_EPHEMERAL_TIMEOUT_SECONDS = 3.0
 
 
 async def ensure_live_panel(inter: discord.Interaction) -> bool:
@@ -52,6 +57,207 @@ COLOR_QUEUE = 0x57F287
 COLOR_PAUSED = 0xF0A500
 COLOR_ERROR = 0xE74C3C
 COLOR_INFO = 0x2B2D31
+
+
+def _stream_source_label(source_type: str) -> str:
+    value = str(source_type or "").strip().lower()
+    if value == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
+        return "Spotify"
+    if value == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"):
+        return "YouTube"
+    return "Direct Stream"
+
+
+def _stream_source_badge(source_type: str) -> str:
+    value = str(source_type or "").strip().lower()
+    if value == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
+        return "  🎵 Spotify"
+    if value == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"):
+        return "  🎬 YouTube"
+    return "  📡 Stream"
+
+
+def _get_stream_submit_lock() -> asyncio.Lock:
+    global _STREAM_SUBMIT_LOCK
+    if _STREAM_SUBMIT_LOCK is None:
+        _STREAM_SUBMIT_LOCK = asyncio.Lock()
+    return _STREAM_SUBMIT_LOCK
+
+
+def _is_stream_or_show_busy() -> bool:
+    if STREAM_START_IN_PROGRESS:
+        return True
+
+    tv = getattr(core, "tv", None)
+    if tv is None:
+        return False
+
+    if bool(getattr(tv, "current_show", None)):
+        return True
+
+    if getattr(tv, "current_media_kind", None) == getattr(core, "MEDIA_KIND_STREAM", "stream"):
+        if bool(getattr(tv, "current_stream_name", None)):
+            return True
+        if bool(getattr(tv, "current_stream_title", None)):
+            return True
+        if bool(getattr(tv, "current_stream_original_url", None)):
+            return True
+
+    return False
+
+
+def _is_stream_busy() -> bool:
+    if STREAM_START_IN_PROGRESS:
+        return True
+
+    tv = getattr(core, "tv", None)
+    if tv is None:
+        return False
+
+    if getattr(tv, "current_media_kind", None) != getattr(core, "MEDIA_KIND_STREAM", "stream"):
+        return False
+
+    return any(
+        bool(getattr(tv, attr, None))
+        for attr in (
+            "current_stream_name",
+            "current_stream_title",
+            "current_stream_original_url",
+            "current_stream_url",
+        )
+    )
+
+
+async def _reserve_stream_start(force_queue: bool = False) -> tuple[bool, bool]:
+    global STREAM_START_IN_PROGRESS
+
+    async with _get_stream_submit_lock():
+        if force_queue or _is_stream_busy():
+            return False, False
+
+        STREAM_START_IN_PROGRESS = True
+        return True, True
+
+
+async def _release_stream_start_reservation() -> None:
+    global STREAM_START_IN_PROGRESS
+
+    async with _get_stream_submit_lock():
+        STREAM_START_IN_PROGRESS = False
+
+
+def _queue_stream_for_later(
+    stream_name: str,
+    stream_url: str,
+    user_name: str,
+    stream_category: str,
+    source_type: str,
+) -> Any:
+    queued_item = core.add_stream_to_queue(
+        stream_name,
+        stream_url,
+        user_name,
+        stream_category,
+        source_type,
+    )
+
+    if queued_item is None and getattr(core, "play_queue", None):
+        try:
+            queued_item = core.play_queue[-1]
+        except Exception:
+            queued_item = None
+
+    prefetch = getattr(core, "schedule_queue_stream_prefetch", None)
+    if callable(prefetch) and queued_item is not None:
+        try:
+            prefetch(queued_item)
+        except Exception as e:
+            try:
+                core.log.warning("Could not prefetch queued stream: %s", e)
+            except Exception:
+                pass
+
+    return queued_item
+
+
+def _interaction_is_current_main_panel(inter: discord.Interaction) -> bool:
+    if is_current_panel_message is None:
+        return False
+
+    msg = getattr(inter, "message", None)
+    if msg is None:
+        return False
+
+    try:
+        return bool(is_current_panel_message(msg.id))
+    except Exception:
+        return False
+
+
+async def _delete_original_response_later(
+    inter: discord.Interaction,
+    delay: float = STREAM_EPHEMERAL_TIMEOUT_SECONDS,
+) -> None:
+    if _interaction_is_current_main_panel(inter):
+        return
+
+    await asyncio.sleep(delay)
+
+    if _interaction_is_current_main_panel(inter):
+        return
+
+    try:
+        await inter.delete_original_response()
+    except Exception:
+        pass
+
+
+async def _delete_message_later(
+    message: Any,
+    delay: float = STREAM_EPHEMERAL_TIMEOUT_SECONDS,
+) -> None:
+    await asyncio.sleep(delay)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def _send_ephemeral_stream_notice(
+    inter: discord.Interaction,
+    embed: discord.Embed,
+    delete_after: float = STREAM_EPHEMERAL_TIMEOUT_SECONDS,
+) -> None:
+    try:
+        msg = await inter.followup.send(embed=embed, ephemeral=True, wait=True)
+        if delete_after and delete_after > 0:
+            asyncio.create_task(_delete_message_later(msg, delete_after))
+    except Exception:
+        try:
+            if not inter.response.is_done():
+                await inter.response.send_message(embed=embed, ephemeral=True)
+        except Exception:
+            pass
+
+
+async def _edit_original_stream_notice(
+    inter: discord.Interaction,
+    embed: discord.Embed,
+    view: Optional[View] = None,
+    delete_after: float = STREAM_EPHEMERAL_TIMEOUT_SECONDS,
+) -> None:
+    if _interaction_is_current_main_panel(inter):
+        await _send_ephemeral_stream_notice(inter, embed, delete_after)
+        return
+
+    await inter.edit_original_response(
+        embed=embed,
+        view=view if view is not None else View(),
+        attachments=[],
+    )
+
+    if delete_after and delete_after > 0:
+        asyncio.create_task(_delete_original_response_later(inter, delete_after))
 
 
 async def _play_stream_async(
@@ -196,7 +402,7 @@ def history_browser_embed(page: int = 0) -> discord.Embed:
 
         if stream_url:
             source_type = _history_entry_stream_source_type(entry)
-            source_badge = "  🎬 YouTube" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "  📡 Stream"
+            source_badge = _stream_source_badge(source_type)
             lines.append(
                 f"`{idx}.` **{show_name}** — {ep_name[:70]}{source_badge}\n"
                 f"      *{action}*"
@@ -223,42 +429,90 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
     if stream_url:
         stream_category = _history_entry_stream_category(entry)
         stream_source_type = _history_entry_stream_source_type(entry)
+        play_now, reserved = await _reserve_stream_start(False)
 
         await inter.response.defer()
 
-        await _play_stream_async(
-            stream_category,
-            ep_name,
-            stream_url,
-            stream_source_type,
-        )
+        try:
+            if not play_now:
+                _queue_stream_for_later(
+                    ep_name,
+                    stream_url,
+                    inter.user.display_name,
+                    stream_category,
+                    stream_source_type,
+                )
 
-        core.log_history(
-            f"Stream · {stream_category}",
-            ep_name,
-            0,
-            "stream:history",
-            user=inter.user.display_name,
-            stream_url=stream_url,
-            stream_original_url=stream_url,
-            stream_source_type=stream_source_type,
-            stream_category=stream_category,
-        )
+                if update_panel is not None:
+                    await update_panel()
 
-        await inter.edit_original_response(
-            embed=discord.Embed(
-                title="▶  Replaying Stream from History",
-                description=f"**{ep_name}**\nCategory: **{stream_category}**",
-                color=COLOR_QUEUE,
-            ),
-            view=None,
-            attachments=[],
-        )
+                await inter.edit_original_response(
+                    embed=discord.Embed(
+                        title="📑  Stream Queued from History",
+                        description=(
+                            f"**{ep_name}**\n"
+                            f"Category: **{stream_category}**\n"
+                            f"Type: **{_stream_source_label(stream_source_type)}**\n\n"
+                            f"Something is already playing, so this will wait its turn."
+                        ),
+                        color=COLOR_QUEUE,
+                    ),
+                    view=View(),
+                    attachments=[],
+                )
+                return
 
-        if get_tv_channel is not None and repost_panel is not None:
-            channel = await get_tv_channel()
-            await repost_panel(channel)
-        return
+            async with core.player_lock:
+                core.tv.begin_stream_loading(
+                    stream_category,
+                    ep_name,
+                    stream_url,
+                    stream_source_type,
+                )
+
+            await _release_stream_start_reservation()
+            reserved = False
+
+            if update_panel is not None:
+                await update_panel()
+
+            await _play_stream_async(
+                stream_category,
+                ep_name,
+                stream_url,
+                stream_source_type,
+            )
+
+            core.log_history(
+                f"Stream · {stream_category}",
+                ep_name,
+                0,
+                "stream:history",
+                user=inter.user.display_name,
+                stream_url=stream_url,
+                stream_original_url=stream_url,
+                stream_source_type=stream_source_type,
+                stream_category=stream_category,
+            )
+
+            await inter.edit_original_response(
+                embed=discord.Embed(
+                    title="▶  Replaying Stream from History",
+                    description=f"**{ep_name}**\nCategory: **{stream_category}**",
+                    color=COLOR_QUEUE,
+                ),
+                view=View(),
+                attachments=[],
+            )
+
+            if get_tv_channel is not None and repost_panel is not None:
+                channel = await get_tv_channel()
+                await repost_panel(channel)
+            return
+        except Exception:
+            if reserved:
+                await _release_stream_start_reservation()
+            raise
 
     show_name = _history_entry_show_name(entry)
     ep_index = _history_entry_episode_index(entry)
@@ -280,15 +534,42 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
         return
 
     ep_index = max(0, min(ep_index, len(full_show_episodes) - 1))
+    ep_name = full_show_episodes[ep_index].stem if ep_index < len(full_show_episodes) else ep_name
 
     await inter.response.defer()
+
+    if _is_stream_or_show_busy():
+        core.add_to_queue(
+            show_name,
+            ep_index,
+            ep_name,
+            inter.user.display_name,
+        )
+
+        if update_panel is not None:
+            await update_panel()
+
+        await inter.edit_original_response(
+            embed=discord.Embed(
+                title="📑  Added History Episode to Queue",
+                description=(
+                    f"**{show_name}**\n"
+                    f"Ep {ep_index + 1}: {ep_name}\n\n"
+                    f"Something is already playing, so this will wait its turn."
+                ),
+                color=COLOR_QUEUE,
+            ),
+            view=View(),
+            attachments=[],
+        )
+        return
 
     async with core.player_lock:
         core.tv.load_show(show_name, full_show_episodes, start_index=ep_index)
 
     core.log_history(
         show_name,
-        full_show_episodes[ep_index].stem if ep_index < len(full_show_episodes) else ep_name,
+        ep_name,
         ep_index,
         "history:selected",
         user=inter.user.display_name,
@@ -297,10 +578,10 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
     await inter.edit_original_response(
         embed=discord.Embed(
             title="▶  Playing from History",
-            description=f"**{show_name}**\nEp {ep_index + 1}: {full_show_episodes[ep_index].stem}",
+            description=f"**{show_name}**\nEp {ep_index + 1}: {ep_name}",
             color=COLOR_QUEUE,
         ),
-        view=None,
+        view=View(),
         attachments=[],
     )
 
@@ -428,8 +709,14 @@ def build_embed() -> discord.Embed:
 
     e.add_field(name="Status", value=status, inline=True)
     if is_stream:
-        e.add_field(name="Category", value=core.tv.current_stream_category or "Unknown", inline=True)
-        e.add_field(name="Mode", value="Resolving Stream" if status.startswith("⏳") else "Live Stream", inline=True)
+        source_type = getattr(core.tv, "current_stream_source_type", "")
+        category_name = "Artist" if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify") else "Category"
+        if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
+            mode_text = "Spotify Track"
+        else:
+            mode_text = "Resolving Stream" if status.startswith("⏳") else "Live Stream"
+        e.add_field(name=category_name, value=core.tv.current_stream_category or "Unknown", inline=True)
+        e.add_field(name="Mode", value=mode_text, inline=True)
         e.add_field(name="Now Playing", value=f"**{ep_name}**", inline=False)
     else:
         e.add_field(name="Episode", value=f"{ep_idx + 1} of {ep_tot}", inline=True)
@@ -443,7 +730,7 @@ def build_embed() -> discord.Embed:
         qty = f"+{len(core.play_queue) - 1} more" if len(core.play_queue) > 1 else "only item"
         if q.get("media_kind") == core.MEDIA_KIND_STREAM:
             source_type = str(q.get("stream_source_type") or "").lower()
-            source_label = "YouTube" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "Direct Stream"
+            source_label = _stream_source_label(source_type)
             queue_value = (
                 f"**{str(q.get('stream_name') or 'Queued Stream')[:40]}** — {source_label}\n"
                 f"{str(q.get('stream_category') or core.USER_STREAMS_CATEGORY)}\n({qty} in queue)"
@@ -468,7 +755,10 @@ def build_embed() -> discord.Embed:
     elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS and not is_stream:
         footer += "  ·  Random show + random episode"
     elif is_stream:
-        footer += "  ·  Stream loaded from Streams.json"
+        if getattr(core.tv, "current_stream_source_type", "") == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
+            footer += "  ·  Spotify metadata from Web API · playback opened in Edge"
+        else:
+            footer += "  ·  Stream loaded from Streams.json"
     e.set_footer(text=footer)
     return e
 
@@ -543,53 +833,67 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
 
         await inter.response.defer(ephemeral=True)
 
-        source_type = (
-            core.STREAM_SOURCE_YOUTUBE
-            if core.is_youtube_url(url)
-            else core.STREAM_SOURCE_DIRECT
-        )
+        if spotify_tools.is_spotify_url(url):
+            source_type = core.STREAM_SOURCE_SPOTIFY
+        elif yt_tools.is_youtube_url(url):
+            source_type = core.STREAM_SOURCE_YOUTUBE
+        else:
+            source_type = core.STREAM_SOURCE_DIRECT
+
+        play_now, reserved = await _reserve_stream_start(self.force_queue)
 
         derived_name = url
         try:
-            if source_type == core.STREAM_SOURCE_YOUTUBE:
+            if source_type == core.STREAM_SOURCE_SPOTIFY:
+                meta = await asyncio.to_thread(spotify_tools.prepare_spotify_track_metadata, url)
+                derived_name = meta.get("display_title") or "Spotify Track"
+            elif source_type == core.STREAM_SOURCE_YOUTUBE:
                 derived_name = "YouTube Stream"
             else:
                 from urllib.parse import urlparse
                 parsed = urlparse(url)
                 derived_name = parsed.netloc or parsed.path or "Network Stream"
         except Exception:
-            derived_name = "YouTube Stream" if source_type == core.STREAM_SOURCE_YOUTUBE else "Network Stream"
+            if source_type == core.STREAM_SOURCE_SPOTIFY:
+                derived_name = "Spotify Track"
+            elif source_type == core.STREAM_SOURCE_YOUTUBE:
+                derived_name = "YouTube Stream"
+            else:
+                derived_name = "Network Stream"
 
-        derived_name = (derived_name or "").strip()[:100] or (
-            "YouTube Stream" if source_type == core.STREAM_SOURCE_YOUTUBE else "Network Stream"
-        )
+        if source_type == core.STREAM_SOURCE_SPOTIFY:
+            fallback_name = "Spotify Track"
+        elif source_type == core.STREAM_SOURCE_YOUTUBE:
+            fallback_name = "YouTube Stream"
+        else:
+            fallback_name = "Network Stream"
+
+        derived_name = (derived_name or "").strip()[:100] or fallback_name
 
         try:
-            queue_stream = self.force_queue or (
-                core.tv.current_media_kind == core.MEDIA_KIND_STREAM and bool(core.tv.current_show)
-            )
-
-            if queue_stream:
-                queued_item = core.add_stream_to_queue(
+            if not play_now:
+                _queue_stream_for_later(
                     derived_name,
                     url,
                     inter.user.display_name,
                     core.USER_STREAMS_CATEGORY,
                     source_type,
                 )
-                core.schedule_queue_stream_prefetch(queued_item)
 
                 if update_panel is not None:
                     await update_panel()
 
-                pretty_source = "YouTube" if source_type == core.STREAM_SOURCE_YOUTUBE else "Direct Stream"
-                queue_note = (
-                    "yt-dlp is resolving it in the background now so it should be ready when its turn comes."
-                    if source_type == core.STREAM_SOURCE_YOUTUBE
-                    else "It will play automatically after the current stream ends."
-                )
-                await inter.followup.send(
-                    embed=discord.Embed(
+                pretty_source = _stream_source_label(source_type)
+                if source_type == core.STREAM_SOURCE_YOUTUBE:
+                    queue_note = "yt-dlp is resolving it in the background now so it should be ready when its turn comes."
+                elif source_type == core.STREAM_SOURCE_SPOTIFY:
+                    queue_note = "Spotify metadata is saved now. It will open in Edge when its turn comes."
+                else:
+                    queue_note = "It will play automatically after the current stream ends."
+
+                await _send_ephemeral_stream_notice(
+                    inter,
+                    discord.Embed(
                         title="📑  Stream Queued",
                         description=(
                             f"**{derived_name}**\n"
@@ -598,7 +902,6 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                         ),
                         color=COLOR_QUEUE,
                     ),
-                    ephemeral=True,
                 )
                 return
 
@@ -609,6 +912,9 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     url,
                     source_type,
                 )
+
+            await _release_stream_start_reservation()
+            reserved = False
 
             if update_panel is not None:
                 await update_panel()
@@ -645,10 +951,11 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
             elif update_panel is not None:
                 await update_panel()
 
-            pretty_source = "YouTube" if played_source_type == core.STREAM_SOURCE_YOUTUBE else "Direct Stream"
+            pretty_source = _stream_source_label(played_source_type)
 
-            await inter.followup.send(
-                embed=discord.Embed(
+            await _send_ephemeral_stream_notice(
+                inter,
+                discord.Embed(
                     title="📡  Playing Stream",
                     description=(
                         f"Type: **{pretty_source}**\n\n"
@@ -656,17 +963,18 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     ),
                     color=COLOR_QUEUE,
                 ),
-                ephemeral=True,
             )
         except Exception as e:
+            if reserved:
+                await _release_stream_start_reservation()
             core.log.warning("Could not play submitted stream: %s", e)
-            await inter.followup.send(
-                embed=discord.Embed(
+            await _send_ephemeral_stream_notice(
+                inter,
+                discord.Embed(
                     title="⚠️  Could Not Play Stream",
                     description=str(e),
                     color=COLOR_ERROR,
                 ),
-                ephemeral=True,
             )
 
 
@@ -815,7 +1123,7 @@ class QueueView(View):
                 description=desc,
                 color=COLOR_QUEUE,
             ),
-            view=None,
+            view=View(),
             attachments=[],
         )
 
@@ -1075,8 +1383,10 @@ class MainControlView(View):
         super().__init__(timeout=None)
 
         is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
+        has_media = bool(core.tv.current_show)
+        show_add_button = is_stream or not has_media
 
-        if is_stream:
+        if show_add_button:
             for item in list(self.children):
                 if getattr(item, "custom_id", None) in {"tv_seekback", "tv_seekfwd"}:
                     self.remove_item(item)
@@ -1094,6 +1404,8 @@ class MainControlView(View):
 
     def sync_state(self) -> "MainControlView":
         is_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM
+        has_media = bool(core.tv.current_show)
+        show_add_button = is_stream or not has_media
 
         for item in self.children:
             cid = getattr(item, "custom_id", None)
@@ -1130,7 +1442,7 @@ class MainControlView(View):
             elif cid == "tv_add_stream":
                 item.label = "➕ Add"
                 item.style = discord.ButtonStyle.success
-                item.disabled = not is_stream
+                item.disabled = False
 
             elif cid == "shows_menu":
                 mode_label = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
@@ -1205,7 +1517,7 @@ class MainControlView(View):
         if not await ensure_live_panel(inter):
             return
 
-        await inter.response.send_modal(StreamSubmitModal(force_queue=True))
+        await inter.response.send_modal(StreamSubmitModal(force_queue=False))
 
     @discord.ui.button(
         label="⏮",
@@ -1222,11 +1534,22 @@ class MainControlView(View):
             return
 
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
+            global STREAM_SKIP_IN_PROGRESS, STREAM_START_IN_PROGRESS
+
             await inter.response.defer()
-            await core.tv.stop_stream()
+            STREAM_SKIP_IN_PROGRESS = False
+            STREAM_START_IN_PROGRESS = False
+
+            await core.tv.stop_everything(clear_queue_items=True)
+
             if update_panel is not None:
                 await update_panel()
-            await inter.edit_original_response(embed=build_embed(), view=MainControlView().sync_state())
+
+            await inter.edit_original_response(
+                embed=build_embed(),
+                view=MainControlView().sync_state(),
+                attachments=[],
+            )
             return
 
         if core.tv.current_index == 0:
@@ -1328,7 +1651,7 @@ class MainControlView(View):
             await inter.response.edit_message(embed=build_embed(), view=MainControlView().sync_state())
 
             try:
-                played_next = await core.tv._play_next_queue_item(resume_previous=False)
+                played_next = await core.tv.skip_stream_to_next_queued()
             finally:
                 STREAM_SKIP_IN_PROGRESS = False
 
@@ -1850,7 +2173,7 @@ class EpisodeSelect(Select):
                     ),
                     color=COLOR_QUEUE,
                 ),
-                view=None,
+                view=View(),
                 attachments=[],
             )
             return
@@ -1877,7 +2200,7 @@ class EpisodeSelect(Select):
                 ),
                 color=COLOR_QUEUE,
             ),
-            view=None,
+            view=View(),
             attachments=[],
         )
 
@@ -2036,7 +2359,7 @@ def stream_browser_embed(category: str, page: int) -> discord.Embed:
     for i, stream in enumerate(streams[start:end], start=1):
         marker = "▶ " if current_name == stream.get("name") and core.tv.current_stream_category == category else ""
         source_type = str(stream.get("source_type", "")).lower()
-        source_badge = "  🎬" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else ""
+        source_badge = "  🎵" if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify") else ("  🎬" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "")
         lines.append(f"`{i:>2}.` {marker}**{stream.get('name', 'Unknown')}**{source_badge}")
 
     if not lines:
@@ -2152,14 +2475,16 @@ class StreamSelect(Select):
             name = stream.get("name", "Unknown")
             source_type = str(stream.get("source_type", "")).lower()
             desc = "Play this live stream"
-            if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"):
+            if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
+                desc = "Open Spotify in Edge and show metadata"
+            elif source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"):
                 desc = "Resolve via yt-dlp then play in VLC"
             options.append(
                 discord.SelectOption(
                     label=name[:100],
                     value=name,
                     description=desc[:100],
-                    emoji="🎬" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "📡",
+                    emoji="🎵" if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify") else ("🎬" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "📡"),
                 )
             )
 
@@ -2192,94 +2517,100 @@ class StreamSelect(Select):
 
         await inter.response.defer()
 
-        queue_stream = core.tv.current_media_kind == core.MEDIA_KIND_STREAM and bool(core.tv.current_show)
+        source_type = str(stream.get("source_type", "")).lower()
+        play_now, reserved = await _reserve_stream_start(False)
 
-        if queue_stream:
-            core.add_stream_to_queue(
+        try:
+            if not play_now:
+                _queue_stream_for_later(
+                    stream_name,
+                    stream["url"],
+                    inter.user.display_name,
+                    self.category,
+                    source_type,
+                )
+
+                if update_panel is not None:
+                    await update_panel()
+
+                source_label = _stream_source_label(source_type)
+
+                await _edit_original_stream_notice(
+                    inter,
+                    discord.Embed(
+                        title="📑  Stream Queued",
+                        description=(
+                            f"**{stream_name}**\n"
+                            f"Category: **{self.category}**\n"
+                            f"Type: **{source_label}**\n\n"
+                            f"It will play automatically after the current stream ends."
+                        ),
+                        color=COLOR_QUEUE,
+                    ),
+                )
+                return
+
+            async with core.player_lock:
+                core.tv.begin_stream_loading(
+                    self.category,
+                    stream_name,
+                    stream["url"],
+                    source_type,
+                )
+
+            await _release_stream_start_reservation()
+            reserved = False
+
+            if update_panel is not None:
+                await update_panel()
+
+            await _play_stream_async(
+                self.category,
                 stream_name,
                 stream["url"],
-                inter.user.display_name,
-                self.category,
-                stream.get("source_type", ""),
+                source_type,
+            )
+
+            played_name = core.tv.current_stream_title or core.tv.current_stream_name or stream_name
+            played_category = core.tv.current_stream_category or self.category
+            played_source_type = core.tv.current_stream_source_type or source_type
+            played_url = core.tv.current_stream_original_url or stream["url"]
+
+            core.log_history(
+                f"Stream · {played_category}",
+                played_name,
+                0,
+                "stream:selected",
+                user=inter.user.display_name,
+                stream_url=played_url,
+                stream_original_url=played_url,
+                stream_source_type=played_source_type,
+                stream_category=played_category,
+                stream_title=core.tv.current_stream_title or played_name,
+                stream_uploader=core.tv.current_stream_uploader or played_category,
             )
 
             if update_panel is not None:
                 await update_panel()
 
-            source_type = str(stream.get("source_type", "")).lower()
-            source_label = "YouTube" if source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "Direct Stream"
+            source_label = _stream_source_label(played_source_type)
 
-            await inter.edit_original_response(
-                embed=discord.Embed(
-                    title="📑  Stream Queued",
+            await _edit_original_stream_notice(
+                inter,
+                discord.Embed(
+                    title="📡  Loading Stream",
                     description=(
-                        f"**{stream_name}**\n"
-                        f"Category: **{self.category}**\n"
-                        f"Type: **{source_label}**\n\n"
-                        f"It will play automatically after the current stream ends."
+                        f"**{played_name}**\n"
+                        f"Category: **{played_category}**\n"
+                        f"Type: **{source_label}**"
                     ),
                     color=COLOR_QUEUE,
                 ),
-                view=None,
-                attachments=[],
             )
-            return
-
-        async with core.player_lock:
-            core.tv.begin_stream_loading(
-                self.category,
-                stream_name,
-                stream["url"],
-                stream.get("source_type", ""),
-            )
-
-        if update_panel is not None:
-            await update_panel()
-
-        await _play_stream_async(
-            self.category,
-            stream_name,
-            stream["url"],
-            stream.get("source_type", ""),
-        )
-
-        played_name = core.tv.current_stream_title or core.tv.current_stream_name or stream_name
-        played_category = core.tv.current_stream_category or self.category
-        played_source_type = core.tv.current_stream_source_type or str(stream.get("source_type", "")).lower()
-        played_url = core.tv.current_stream_original_url or stream["url"]
-
-        core.log_history(
-            f"Stream · {played_category}",
-            played_name,
-            0,
-            "stream:selected",
-            user=inter.user.display_name,
-            stream_url=played_url,
-            stream_original_url=played_url,
-            stream_source_type=played_source_type,
-            stream_category=played_category,
-            stream_title=core.tv.current_stream_title or played_name,
-            stream_uploader=core.tv.current_stream_uploader or played_category,
-        )
-
-        if update_panel is not None:
-            await update_panel()
-
-        source_label = "YouTube" if played_source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube") else "Direct Stream"
-
-        await inter.edit_original_response(
-            embed=discord.Embed(
-                title="📡  Loading Stream",
-                description=(
-                    f"**{played_name}**\n"
-                    f"Category: **{played_category}**\n"
-                    f"Type: **{source_label}**"
-                ),
-                color=COLOR_QUEUE,
-            ),
-            view=None,
-            attachments=[],
-        )
+        except Exception:
+            if reserved:
+                await _release_stream_start_reservation()
+            raise
 
 
 class StreamBrowserView(View):

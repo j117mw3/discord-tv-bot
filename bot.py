@@ -24,6 +24,8 @@ _last_panel_edit_at: float = 0.0
 
 PANEL_EDIT_MIN_INTERVAL_SECONDS = 1.5
 PANEL_PROGRESS_BUCKET_MS = 15_000
+DISCORD_RETRY_ATTEMPTS = 5
+DISCORD_RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0)
 
 _PANEL_CONTROL_IDS = {
     "tv_prev",
@@ -35,13 +37,54 @@ _PANEL_CONTROL_IDS = {
 }
 
 
+def _is_retryable_discord_http(error: discord.HTTPException) -> bool:
+    status = getattr(error, "status", None)
+    if status is None:
+        return True
+    return int(status) in {500, 502, 503, 504}
+
+
+async def _with_discord_retries(label: str, operation):
+    last_error: Optional[Exception] = None
+
+    for attempt in range(1, DISCORD_RETRY_ATTEMPTS + 1):
+        try:
+            return await operation()
+        except (discord.NotFound, discord.Forbidden):
+            raise
+        except discord.HTTPException as e:
+            last_error = e
+            if not _is_retryable_discord_http(e) or attempt >= DISCORD_RETRY_ATTEMPTS:
+                raise
+
+            delay = DISCORD_RETRY_DELAYS[min(attempt - 1, len(DISCORD_RETRY_DELAYS) - 1)]
+            core.log.warning(
+                "%s failed because Discord returned HTTP %s. Retrying in %.1fs (%d/%d): %s",
+                label,
+                getattr(e, "status", "unknown"),
+                delay,
+                attempt,
+                DISCORD_RETRY_ATTEMPTS,
+                e,
+            )
+            await asyncio.sleep(delay)
+
+    if last_error is not None:
+        raise last_error
+
+    raise RuntimeError(f"{label} failed before it could run")
+
+
 async def get_tv_channel():
     global _tv_channel_cache
 
     if _tv_channel_cache is None:
         _tv_channel_cache = bot.get_channel(core.TV_CHANNEL_ID)
         if _tv_channel_cache is None:
-            _tv_channel_cache = await bot.fetch_channel(core.TV_CHANNEL_ID)
+            async def fetch_channel():
+                return await bot.fetch_channel(core.TV_CHANNEL_ID)
+
+            _tv_channel_cache = await _with_discord_retries("fetch TV channel", fetch_channel)
 
     return _tv_channel_cache
 
@@ -67,8 +110,11 @@ def is_panel_control_message(message: discord.Message) -> bool:
 
 async def _safe_delete_message(message: discord.Message) -> bool:
     try:
-        await message.delete()
-        return True
+        async def delete_message():
+            await message.delete()
+            return True
+
+        return await _with_discord_retries("delete old panel message", delete_message)
     except (discord.NotFound, discord.Forbidden):
         return False
     except discord.HTTPException as e:
@@ -154,6 +200,9 @@ def _build_panel_state_signature() -> tuple:
 async def repost_panel(channel) -> None:
     global panel_message, _panel_view, _last_panel_state_signature, _last_panel_edit_at
 
+    if repost_lock is None:
+        return
+
     async with repost_lock:
         old = panel_message
         panel_message = None
@@ -163,16 +212,28 @@ async def repost_panel(channel) -> None:
         await delete_panel_message(old)
 
         view = ui.MainControlView().sync_state()
-        panel_message = await channel.send(
-            view=view,
-            embed=None if core.PANEL_HIDDEN else ui.build_embed(),
-            silent=True,
-        )
+
+        try:
+            async def send_panel():
+                return await channel.send(
+                    view=view,
+                    embed=None if core.PANEL_HIDDEN else ui.build_embed(),
+                    silent=True,
+                )
+
+            panel_message = await _with_discord_retries("send TV panel", send_panel)
+        except discord.HTTPException as e:
+            core.log.warning("Could not send TV panel after retries. Discord may be temporarily unavailable: %s", e)
+            return
+
         _panel_view = view
         _last_panel_state_signature = _build_panel_state_signature()
         _last_panel_edit_at = time.monotonic()
 
-        await cleanup_old_panels(channel, keep_message_id=panel_message.id, limit=25)
+        try:
+            await cleanup_old_panels(channel, keep_message_id=panel_message.id, limit=25)
+        except discord.HTTPException as e:
+            core.log.warning("Could not clean up old panels after repost: %s", e)
 
 
 async def update_panel() -> None:
@@ -200,17 +261,25 @@ async def update_panel() -> None:
 
             try:
                 synced_view = _panel_view.sync_state()
+
                 if core.PANEL_HIDDEN:
-                    await panel_message.edit(
-                        view=synced_view,
-                        embed=None,
-                        attachments=[],
-                    )
+                    async def edit_hidden_panel():
+                        await panel_message.edit(
+                            view=synced_view,
+                            embed=None,
+                            attachments=[],
+                        )
+
+                    await _with_discord_retries("edit hidden TV panel", edit_hidden_panel)
                 else:
-                    await panel_message.edit(
-                        view=synced_view,
-                        embed=ui.build_embed(),
-                    )
+                    async def edit_visible_panel():
+                        await panel_message.edit(
+                            view=synced_view,
+                            embed=ui.build_embed(),
+                        )
+
+                    await _with_discord_retries("edit TV panel", edit_visible_panel)
+
                 _last_panel_state_signature = next_signature
                 _last_panel_edit_at = time.monotonic()
                 return
@@ -341,8 +410,17 @@ async def on_ready() -> None:
     core.load_queue()
     core.schedule_prefetch_for_existing_queue()
 
-    channel = await get_tv_channel()
-    await cleanup_old_panels(channel)
+    channel = None
+    try:
+        channel = await get_tv_channel()
+    except discord.HTTPException as e:
+        core.log.warning("TV channel is not available yet. Panel will retry from watchdog: %s", e)
+
+    if channel is not None:
+        try:
+            await cleanup_old_panels(channel)
+        except discord.HTTPException as e:
+            core.log.warning("Could not clean up old panels during startup: %s", e)
 
     state = core.load_state()
     shows = core.get_shows()
@@ -354,7 +432,8 @@ async def on_ready() -> None:
     else:
         await _restore_show_state(state, shows)
 
-    await repost_panel(channel)
+    if channel is not None:
+        await repost_panel(channel)
 
     if _watchdog_task is None or _watchdog_task.done():
         _watchdog_task = asyncio.create_task(playback_watchdog())

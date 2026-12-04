@@ -5,7 +5,6 @@ title TV Bot
 :: ── Optional: pin to a specific Python if you have multiple installs ─────
 :: set PYTHON=C:\Python311\python.exe
 set PYTHON=py -3.11
-
 :: ─────────────────────────────────────────────────────────────────────────
 
 cd /d "%~dp0"
