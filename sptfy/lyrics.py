@@ -735,11 +735,82 @@ def _launch_karaoke_window_on_ui_thread(
     render_loops_started = False
     start_time: Optional[float] = None
     last_active_index = -1
+    last_display_position = -1.0
     falling_levels = [0.0] * VISUALIZER_BAR_COUNT
+    
+    # Cache for wrapped text to avoid recalculating every frame
+    wrapped_text_cache: Dict[tuple, List[str]] = {}
+    
+    # Cache for rainbow colors (visualizer bars)
+    rainbow_color_cache: Dict[tuple, str] = {}
+    
+    # Pre-cache fonts to avoid recreating them every frame
+    font_cache = {
+        "center_big_bold": ("Arial", FONT_SIZES["center_big"], "bold"),
+        "center_small_bold": ("Arial", FONT_SIZES["center_small"], "bold"),
+        "small_normal": ("Arial", FONT_SIZES["small"], "normal"),
+    }
+    
+    # Cache common color strings
+    color_cache = {}
+    def get_cached_gray(amount: float) -> str:
+        key = int(amount)
+        if key not in color_cache:
+            color_cache[key] = _gray(amount)
+        return color_cache[key]
+    
+    def get_cached_rainbow(freq_ratio: float, intensity: float) -> str:
+        # Round to 2 decimals for cache key to balance precision vs cache size
+        cache_key = (round(freq_ratio, 2), round(intensity, 2))
+        if cache_key not in rainbow_color_cache:
+            rainbow_color_cache[cache_key] = _rainbow_color(freq_ratio, intensity)
+        return rainbow_color_cache[cache_key]
 
     # ----- Helper functions -----
     def split_text_lines(text: str):
         return [ln.strip() for ln in text.split('\n') if ln.strip()]
+    
+    def wrap_text_for_width(text: str, font_size: int, max_width_px: int) -> List[str]:
+        """Wrap text to fit within max_width_px. Results are cached."""
+        cache_key = (text, font_size, max_width_px)
+        if cache_key in wrapped_text_cache:
+            return wrapped_text_cache[cache_key]
+        
+        # Approximate character width (Arial is roughly 0.55 * font_size per char on average)
+        avg_char_width = font_size * 0.55
+        max_chars_per_line = int(max_width_px / avg_char_width)
+        
+        # If text fits, return as-is
+        if len(text) <= max_chars_per_line:
+            wrapped_text_cache[cache_key] = [text]
+            return [text]
+        
+        # Word-wrap the text
+        words = text.split()
+        lines = []
+        current_line = []
+        current_length = 0
+        
+        for word in words:
+            word_len = len(word)
+            space_len = 1 if current_line else 0
+            
+            if current_length + space_len + word_len <= max_chars_per_line:
+                current_line.append(word)
+                current_length += space_len + word_len
+            else:
+                # Current word doesn't fit, start new line
+                if current_line:
+                    lines.append(' '.join(current_line))
+                current_line = [word]
+                current_length = word_len
+        
+        if current_line:
+            lines.append(' '.join(current_line))
+        
+        result = lines if lines else [text]
+        wrapped_text_cache[cache_key] = result
+        return result
 
     def get_display_position(elapsed: float) -> float:
         if not has_lyrics:
@@ -790,7 +861,7 @@ def _launch_karaoke_window_on_ui_thread(
             level = _clamp(level, 0.0, 1.0)
             freq_ratio = i / max(1, bar_count - 1)
             color_strength = level ** 0.7
-            bar_color = _rainbow_color(freq_ratio, color_strength)
+            bar_color = get_cached_rainbow(freq_ratio, color_strength)
 
             x1 = gap + i * (bar_width + gap)
             x2 = x1 + bar_width
@@ -805,7 +876,7 @@ def _launch_karaoke_window_on_ui_thread(
             glow_y1 = base_y - glow_height
             canvas.create_rectangle(
                 glow_x1, glow_y1, glow_x2, y2,
-                fill=_rainbow_color(freq_ratio, color_strength * 0.3),
+                fill=get_cached_rainbow(freq_ratio, color_strength * 0.3),
                 outline="", tags="viz_bars"
             )
             canvas.create_rectangle(x1, y1, x2, y2, fill=bar_color, outline="", tags="viz_bars")
@@ -815,7 +886,7 @@ def _launch_karaoke_window_on_ui_thread(
                 fall_y1 = base_y - fall_height
                 canvas.create_rectangle(
                     x1, fall_y1, x2, fall_y1 + 2,
-                    fill=_rainbow_color(freq_ratio, 1.0),
+                    fill=get_cached_rainbow(freq_ratio, 1.0),
                     outline="", tags="viz_bars"
                 )
 
@@ -880,15 +951,15 @@ def _launch_karaoke_window_on_ui_thread(
 
             if distance < 0.4:
                 font_size = FONT_SIZES["center_big"]
-                font_weight = "bold"
+                font_key = "center_big_bold"
                 brightness = 255
             elif distance < 0.9:
                 font_size = FONT_SIZES["center_small"]
-                font_weight = "bold"
+                font_key = "center_small_bold"
                 brightness = 230
             else:
                 font_size = FONT_SIZES["small"]
-                font_weight = "normal"
+                font_key = "small_normal"
                 brightness = 180
 
             if base_y > visualizer_top - 40:
@@ -902,19 +973,25 @@ def _launch_karaoke_window_on_ui_thread(
             sublines = split_text_lines(line)
             if not sublines:
                 sublines = ["♪"]
+            
+            # Wrap each subline to prevent overflow
+            max_text_width = width - 180
+            wrapped_sublines = []
+            for subline in sublines:
+                wrapped = wrap_text_for_width(subline, font_size, max_text_width)
+                wrapped_sublines.extend(wrapped)
 
-            block_height = (len(sublines) - 1) * SUBLINE_SPACING
+            block_height = (len(wrapped_sublines) - 1) * SUBLINE_SPACING
             start_y = base_y - block_height // 2
-            for sub_idx, sub in enumerate(sublines):
+            for sub_idx, sub in enumerate(wrapped_sublines):
                 y = start_y + sub_idx * SUBLINE_SPACING
                 sub_brightness = brightness * (0.9 if sub_idx > 0 else 1.0)
                 canvas.create_text(
                     center_x, y,
                     text=sub,
-                    font=("Arial", font_size, font_weight),
-                    fill=_gray(sub_brightness),
+                    font=font_cache[font_key],
+                    fill=get_cached_gray(sub_brightness),
                     justify="center",
-                    width=width - 180,
                     tags="lyrics"
                 )
 

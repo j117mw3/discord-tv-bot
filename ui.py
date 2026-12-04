@@ -10,7 +10,7 @@ from discord.ui import Button, Select, View
 
 import core
 from yt import yt as yt_tools
-from sptfy import sp as spotify_tools
+from sptfy import sptfy_core as spotify_tools
 
 get_tv_channel: Optional[Callable] = None
 repost_panel: Optional[Callable] = None
@@ -178,6 +178,268 @@ def _queue_stream_for_later(
                 pass
 
     return queued_item
+
+
+def _playlist_entry_name(entry: dict[str, str], fallback: str = "YouTube Stream") -> str:
+    value = str(entry.get("title") or "").strip()
+    if value:
+        return value[:100]
+    index = str(entry.get("index") or "").strip()
+    if index:
+        return f"Playlist Video {index}"
+    return fallback
+
+
+def _playlist_entry_category(entry: dict[str, str], fallback: str = core.USER_STREAMS_CATEGORY) -> str:
+    return (
+        str(entry.get("uploader") or "").strip()
+        or str(entry.get("playlist_title") or "").strip()
+        or str(fallback or core.USER_STREAMS_CATEGORY).strip()
+        or core.USER_STREAMS_CATEGORY
+    )[:100]
+
+
+def _playlist_entry_total(entry: dict[str, str], fallback: int = 0) -> int:
+    for key in ("playlist_total", "youtube_playlist_total", "total", "playlist_count", "n_entries"):
+        try:
+            value = int(str(entry.get(key) or "").strip())
+        except Exception:
+            continue
+        if value > 0:
+            return value
+
+    try:
+        return max(0, int(fallback or 0))
+    except Exception:
+        return 0
+
+
+def _playlist_total_from_items(items: list[dict[str, str]]) -> int:
+    for item in items:
+        if isinstance(item, dict):
+            total = _playlist_entry_total(item)
+            if total > 0:
+                return total
+    return 0
+
+
+def _playlist_total_label(total: int) -> str:
+    if total <= 0:
+        return "unknown playlist size"
+    if total == 1:
+        return "1 video"
+    return f"{total} videos"
+
+
+async def _get_youtube_playlist_items_if_needed(
+    url: str,
+    source_type: str,
+    *,
+    max_items: int | None = None,
+    start_index: int = 1,
+) -> list[dict[str, str]]:
+    if source_type != getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"):
+        return []
+
+    checker = getattr(core, "is_youtube_playlist_url", None)
+    if callable(checker):
+        try:
+            if not checker(url):
+                return []
+        except Exception:
+            return []
+
+    getter = getattr(core, "get_youtube_playlist_items", None)
+    if not callable(getter):
+        return []
+
+    safe_max = int(max_items or getattr(core, "YOUTUBE_PLAYLIST_INITIAL_WINDOW", 3))
+
+    try:
+        items = await asyncio.to_thread(
+            getter,
+            url,
+            max_items=safe_max,
+            start_index=max(1, int(start_index or 1)),
+        )
+    except Exception as e:
+        try:
+            core.log.warning("Could not load YouTube playlist window: %s", e)
+        except Exception:
+            pass
+        return []
+
+    return [item for item in items if isinstance(item, dict) and str(item.get("url") or "").strip()]
+
+
+def _queue_youtube_playlist_items(
+    playlist_items: list[dict[str, str]],
+    *,
+    added_by: str,
+    stream_category: str,
+    start_index: int,
+    playlist_url: str = "",
+) -> list[Any]:
+    queue_fn = getattr(core, "queue_youtube_playlist_items", None)
+    if callable(queue_fn):
+        return queue_fn(
+            playlist_items,
+            added_by=added_by,
+            stream_category=stream_category,
+            start_index=start_index,
+            playlist_url=playlist_url,
+        )
+
+    queued: list[Any] = []
+    for item in playlist_items[max(0, start_index):]:
+        queued.append(
+            _queue_stream_for_later(
+                _playlist_entry_name(item),
+                str(item.get("url") or "").strip(),
+                added_by,
+                _playlist_entry_category(item, stream_category),
+                core.STREAM_SOURCE_YOUTUBE,
+            )
+        )
+    return queued
+
+
+def _spotify_entry_name(entry: dict[str, Any], fallback: str = "Spotify Track") -> str:
+    value = str(entry.get("display_title") or entry.get("title") or "").strip()
+    if value:
+        return value[:100]
+    index = str(entry.get("index") or "").strip()
+    if index:
+        return f"Spotify Track {index}"
+    return fallback
+
+
+def _spotify_entry_category(entry: dict[str, Any], fallback: str = core.USER_STREAMS_CATEGORY) -> str:
+    return (
+        str(entry.get("artists") or "").strip()
+        or str(entry.get("spotify_collection_name") or "").strip()
+        or str(fallback or core.USER_STREAMS_CATEGORY).strip()
+        or core.USER_STREAMS_CATEGORY
+    )[:100]
+
+
+def _spotify_collection_total_from_items(items: list[dict[str, Any]]) -> int:
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("spotify_collection_total", "total_tracks", "total", "playlist_total"):
+            try:
+                value = int(str(item.get(key) or "").strip())
+            except Exception:
+                continue
+            if value > 0:
+                return value
+    return 0
+
+
+def _spotify_collection_type_from_items(items: list[dict[str, Any]]) -> str:
+    for item in items:
+        if isinstance(item, dict):
+            value = str(item.get("spotify_collection_type") or "").strip().lower()
+            if value in {"playlist", "album"}:
+                return value
+    return "playlist"
+
+
+def _spotify_collection_name_from_items(items: list[dict[str, Any]], fallback: str = "Spotify Collection") -> str:
+    for item in items:
+        if isinstance(item, dict):
+            value = str(item.get("spotify_collection_name") or "").strip()
+            if value:
+                return value[:100]
+    return fallback
+
+
+def _spotify_collection_total_label(total: int, collection_type: str = "playlist") -> str:
+    noun = "track"
+    if total <= 0:
+        return "unknown collection size"
+    if total == 1:
+        return "1 track"
+    return f"{total} {noun}s"
+
+
+def _spotify_collection_title(collection_type: str, queued: bool) -> str:
+    label = "Album" if collection_type == "album" else "Playlist"
+    return f"📑  Spotify {label} Queued" if queued else f"📡  Loading Spotify {label}"
+
+
+async def _get_spotify_collection_items_if_needed(
+    url: str,
+    source_type: str,
+    *,
+    max_items: int | None = None,
+    start_index: int = 1,
+) -> list[dict[str, Any]]:
+    if source_type != getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
+        return []
+
+    checker = getattr(core, "is_spotify_collection_url", None)
+    if callable(checker):
+        try:
+            if not checker(url):
+                return []
+        except Exception:
+            return []
+
+    getter = getattr(core, "get_spotify_collection_items", None)
+    if not callable(getter):
+        return []
+
+    safe_max = int(max_items or getattr(core, "SPOTIFY_COLLECTION_INITIAL_WINDOW", 3))
+
+    try:
+        items = await asyncio.to_thread(
+            getter,
+            url,
+            max_items=safe_max,
+            start_index=max(1, int(start_index or 1)),
+        )
+    except Exception as e:
+        try:
+            core.log.warning("Could not load Spotify playlist/album window: %s", e)
+        except Exception:
+            pass
+        return []
+
+    return [item for item in items if isinstance(item, dict) and str(item.get("url") or item.get("open_url") or "").strip()]
+
+
+def _queue_spotify_collection_items(
+    collection_items: list[dict[str, Any]],
+    *,
+    added_by: str,
+    stream_category: str,
+    start_index: int,
+    collection_url: str = "",
+) -> list[Any]:
+    queue_fn = getattr(core, "queue_spotify_collection_items", None)
+    if callable(queue_fn):
+        return queue_fn(
+            collection_items,
+            added_by=added_by,
+            stream_category=stream_category,
+            start_index=start_index,
+            collection_url=collection_url,
+        )
+
+    queued: list[Any] = []
+    for item in collection_items[max(0, start_index):]:
+        queued.append(
+            _queue_stream_for_later(
+                _spotify_entry_name(item),
+                str(item.get("url") or item.get("open_url") or "").strip(),
+                added_by,
+                _spotify_entry_category(item, stream_category),
+                core.STREAM_SOURCE_SPOTIFY,
+            )
+        )
+    return queued
 
 
 def _interaction_is_current_main_panel(inter: discord.Interaction) -> bool:
@@ -727,7 +989,11 @@ def build_embed() -> discord.Embed:
 
     if core.play_queue:
         q = core.play_queue[0]
-        qty = f"+{len(core.play_queue) - 1} more" if len(core.play_queue) > 1 else "only item"
+        queue_label_fn = getattr(core, "get_queue_quantity_label", None)
+        if callable(queue_label_fn):
+            qty = str(queue_label_fn(q))
+        else:
+            qty = f"+{len(core.play_queue) - 1} more" if len(core.play_queue) > 1 else "only item"
         if q.get("media_kind") == core.MEDIA_KIND_STREAM:
             source_type = str(q.get("stream_source_type") or "").lower()
             source_label = _stream_source_label(source_type)
@@ -842,9 +1108,44 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
 
         play_now, reserved = await _reserve_stream_start(self.force_queue)
 
+        spotify_is_collection = False
+        if source_type == core.STREAM_SOURCE_SPOTIFY:
+            checker = getattr(core, "is_spotify_collection_url", None)
+            if callable(checker):
+                try:
+                    spotify_is_collection = bool(checker(url))
+                except Exception:
+                    spotify_is_collection = False
+
+        spotify_collection_items = await _get_spotify_collection_items_if_needed(url, source_type)
+        spotify_collection_total = _spotify_collection_total_from_items(spotify_collection_items)
+        spotify_collection_type = _spotify_collection_type_from_items(spotify_collection_items)
+        spotify_collection_name = _spotify_collection_name_from_items(
+            spotify_collection_items,
+            "Spotify Album" if spotify_collection_type == "album" else "Spotify Playlist",
+        )
+
+        if spotify_is_collection and not spotify_collection_items:
+            if reserved:
+                await _release_stream_start_reservation()
+            await _send_ephemeral_stream_notice(
+                inter,
+                discord.Embed(
+                    title="⚠️  Could Not Load Spotify Playlist",
+                    description=(
+                        "No tracks came back from Spotify. The playlist/album may be private, deleted, empty, "
+                        "or blocked from the current Spotify scraper login."
+                    ),
+                    color=COLOR_ERROR,
+                ),
+            )
+            return
+
         derived_name = url
         try:
-            if source_type == core.STREAM_SOURCE_SPOTIFY:
+            if source_type == core.STREAM_SOURCE_SPOTIFY and spotify_collection_items:
+                derived_name = spotify_collection_name
+            elif source_type == core.STREAM_SOURCE_SPOTIFY:
                 meta = await asyncio.to_thread(spotify_tools.prepare_spotify_track_metadata, url)
                 derived_name = meta.get("display_title") or "Spotify Track"
             elif source_type == core.STREAM_SOURCE_YOUTUBE:
@@ -854,7 +1155,9 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                 parsed = urlparse(url)
                 derived_name = parsed.netloc or parsed.path or "Network Stream"
         except Exception:
-            if source_type == core.STREAM_SOURCE_SPOTIFY:
+            if source_type == core.STREAM_SOURCE_SPOTIFY and spotify_collection_items:
+                derived_name = spotify_collection_name
+            elif source_type == core.STREAM_SOURCE_SPOTIFY:
                 derived_name = "Spotify Track"
             elif source_type == core.STREAM_SOURCE_YOUTUBE:
                 derived_name = "YouTube Stream"
@@ -870,33 +1173,94 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
 
         derived_name = (derived_name or "").strip()[:100] or fallback_name
 
+        playlist_items = await _get_youtube_playlist_items_if_needed(url, source_type)
+        playlist_total = _playlist_total_from_items(playlist_items)
+        play_url = url
+        play_name = derived_name
+        play_category = core.USER_STREAMS_CATEGORY
+        queued_playlist_count = 0
+        queued_spotify_collection_count = 0
+
+        if playlist_items:
+            first_playlist_item = playlist_items[0]
+            play_url = str(first_playlist_item.get("url") or url).strip() or url
+            play_name = _playlist_entry_name(first_playlist_item, derived_name)
+            play_category = _playlist_entry_category(first_playlist_item, core.USER_STREAMS_CATEGORY)
+        elif spotify_collection_items:
+            first_spotify_item = spotify_collection_items[0]
+            play_url = str(first_spotify_item.get("url") or first_spotify_item.get("open_url") or url).strip() or url
+            play_name = _spotify_entry_name(first_spotify_item, derived_name)
+            play_category = _spotify_entry_category(first_spotify_item, core.USER_STREAMS_CATEGORY)
+
         try:
             if not play_now:
-                _queue_stream_for_later(
-                    derived_name,
-                    url,
-                    inter.user.display_name,
-                    core.USER_STREAMS_CATEGORY,
-                    source_type,
-                )
+                if playlist_items:
+                    queued = _queue_youtube_playlist_items(
+                        playlist_items,
+                        added_by=inter.user.display_name,
+                        stream_category=core.USER_STREAMS_CATEGORY,
+                        start_index=0,
+                        playlist_url=url,
+                    )
+                    queued_playlist_count = len(queued)
+                elif spotify_collection_items:
+                    queued = _queue_spotify_collection_items(
+                        spotify_collection_items,
+                        added_by=inter.user.display_name,
+                        stream_category=core.USER_STREAMS_CATEGORY,
+                        start_index=0,
+                        collection_url=url,
+                    )
+                    queued_spotify_collection_count = len(queued)
+                else:
+                    _queue_stream_for_later(
+                        derived_name,
+                        url,
+                        inter.user.display_name,
+                        core.USER_STREAMS_CATEGORY,
+                        source_type,
+                    )
 
                 if update_panel is not None:
                     await update_panel()
 
                 pretty_source = _stream_source_label(source_type)
-                if source_type == core.STREAM_SOURCE_YOUTUBE:
+                if playlist_items:
+                    queue_note = (
+                        f"Playlist found: **{_playlist_total_label(playlist_total)}**. "
+                        f"Queued **{queued_playlist_count}** video(s) for the rolling buffer. "
+                        f"Only the next 2 playlist videos are prepared in the background."
+                    )
+                    notice_title = "📑  YouTube Playlist Queued"
+                    notice_name = play_name
+                elif spotify_collection_items:
+                    queue_note = (
+                        f"{('Album' if spotify_collection_type == 'album' else 'Playlist')} found: "
+                        f"**{_spotify_collection_total_label(spotify_collection_total, spotify_collection_type)}**. "
+                        f"Queued **{queued_spotify_collection_count}** track(s) for the rolling buffer. "
+                        f"Only the next 2 Spotify tracks prepare lyrics in the background."
+                    )
+                    notice_title = _spotify_collection_title(spotify_collection_type, queued=True)
+                    notice_name = spotify_collection_name
+                elif source_type == core.STREAM_SOURCE_YOUTUBE:
                     queue_note = "yt-dlp is resolving it in the background now so it should be ready when its turn comes."
+                    notice_title = "📑  Stream Queued"
+                    notice_name = derived_name
                 elif source_type == core.STREAM_SOURCE_SPOTIFY:
                     queue_note = "Spotify metadata is saved now. It will open in Edge when its turn comes."
+                    notice_title = "📑  Stream Queued"
+                    notice_name = derived_name
                 else:
                     queue_note = "It will play automatically after the current stream ends."
+                    notice_title = "📑  Stream Queued"
+                    notice_name = derived_name
 
                 await _send_ephemeral_stream_notice(
                     inter,
                     discord.Embed(
-                        title="📑  Stream Queued",
+                        title=notice_title,
                         description=(
-                            f"**{derived_name}**\n"
+                            f"**{notice_name}**\n"
                             f"Type: **{pretty_source}**\n\n"
                             f"{queue_note}"
                         ),
@@ -905,11 +1269,32 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                 )
                 return
 
+            if playlist_items:
+                queued_playlist_count = len(
+                    _queue_youtube_playlist_items(
+                        playlist_items,
+                        added_by=inter.user.display_name,
+                        stream_category=core.USER_STREAMS_CATEGORY,
+                        start_index=1,
+                        playlist_url=url,
+                    )
+                )
+            elif spotify_collection_items:
+                queued_spotify_collection_count = len(
+                    _queue_spotify_collection_items(
+                        spotify_collection_items,
+                        added_by=inter.user.display_name,
+                        stream_category=core.USER_STREAMS_CATEGORY,
+                        start_index=1,
+                        collection_url=url,
+                    )
+                )
+
             async with core.player_lock:
                 core.tv.begin_stream_loading(
-                    core.USER_STREAMS_CATEGORY,
-                    derived_name,
-                    url,
+                    play_category,
+                    play_name,
+                    play_url,
                     source_type,
                 )
 
@@ -920,16 +1305,16 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                 await update_panel()
 
             await _play_stream_async(
-                core.USER_STREAMS_CATEGORY,
-                derived_name,
-                url,
+                play_category,
+                play_name,
+                play_url,
                 source_type,
             )
 
-            played_name = core.tv.current_stream_title or core.tv.current_stream_name or derived_name
-            played_category = core.tv.current_stream_category or core.USER_STREAMS_CATEGORY
+            played_name = core.tv.current_stream_title or core.tv.current_stream_name or play_name
+            played_category = core.tv.current_stream_category or play_category
             played_source_type = core.tv.current_stream_source_type or source_type
-            played_url = core.tv.current_stream_original_url or url
+            played_url = core.tv.current_stream_original_url or play_url
 
             core.log_history(
                 f"Stream · {played_category}",
@@ -953,12 +1338,26 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
 
             pretty_source = _stream_source_label(played_source_type)
 
+            if playlist_items:
+                playlist_note = (
+                    f"\n\nPlaylist found: **{_playlist_total_label(playlist_total)}**. "
+                    f"Added **{queued_playlist_count}** upcoming video(s) to the rolling queue."
+                )
+            elif spotify_collection_items:
+                playlist_note = (
+                    f"\n\n{('Album' if spotify_collection_type == 'album' else 'Playlist')} found: "
+                    f"**{_spotify_collection_total_label(spotify_collection_total, spotify_collection_type)}**. "
+                    f"Added **{queued_spotify_collection_count}** upcoming track(s) to the rolling queue."
+                )
+            else:
+                playlist_note = ""
+
             await _send_ephemeral_stream_notice(
                 inter,
                 discord.Embed(
                     title="📡  Playing Stream",
                     description=(
-                        f"Type: **{pretty_source}**\n\n"
+                        f"Type: **{pretty_source}**{playlist_note}\n\n"
                         f"VLC is opening the stream and forcing it to the front/fullscreen."
                     ),
                     color=COLOR_QUEUE,
@@ -2520,41 +2919,156 @@ class StreamSelect(Select):
         source_type = str(stream.get("source_type", "")).lower()
         play_now, reserved = await _reserve_stream_start(False)
 
+        playlist_items = await _get_youtube_playlist_items_if_needed(stream["url"], source_type)
+        playlist_total = _playlist_total_from_items(playlist_items)
+        spotify_is_collection = False
+        if source_type == core.STREAM_SOURCE_SPOTIFY:
+            checker = getattr(core, "is_spotify_collection_url", None)
+            if callable(checker):
+                try:
+                    spotify_is_collection = bool(checker(stream["url"]))
+                except Exception:
+                    spotify_is_collection = False
+
+        spotify_collection_items = await _get_spotify_collection_items_if_needed(stream["url"], source_type)
+        spotify_collection_total = _spotify_collection_total_from_items(spotify_collection_items)
+        spotify_collection_type = _spotify_collection_type_from_items(spotify_collection_items)
+        spotify_collection_name = _spotify_collection_name_from_items(
+            spotify_collection_items,
+            "Spotify Album" if spotify_collection_type == "album" else "Spotify Playlist",
+        )
+
+        if spotify_is_collection and not spotify_collection_items:
+            if reserved:
+                await _release_stream_start_reservation()
+            await _edit_original_stream_notice(
+                inter,
+                discord.Embed(
+                    title="⚠️  Could Not Load Spotify Playlist",
+                    description=(
+                        "No tracks came back from Spotify. The playlist/album may be private, deleted, empty, "
+                        "or blocked from the current Spotify scraper login."
+                    ),
+                    color=COLOR_ERROR,
+                ),
+            )
+            return
+
+        play_url = stream["url"]
+        play_name = stream_name
+        play_category = self.category
+        queued_playlist_count = 0
+        queued_spotify_collection_count = 0
+
+        if playlist_items:
+            first_playlist_item = playlist_items[0]
+            play_url = str(first_playlist_item.get("url") or stream["url"]).strip() or stream["url"]
+            play_name = _playlist_entry_name(first_playlist_item, stream_name)
+            play_category = _playlist_entry_category(first_playlist_item, self.category)
+        elif spotify_collection_items:
+            first_spotify_item = spotify_collection_items[0]
+            play_url = str(first_spotify_item.get("url") or first_spotify_item.get("open_url") or stream["url"]).strip() or stream["url"]
+            play_name = _spotify_entry_name(first_spotify_item, stream_name)
+            play_category = _spotify_entry_category(first_spotify_item, self.category)
+
         try:
             if not play_now:
-                _queue_stream_for_later(
-                    stream_name,
-                    stream["url"],
-                    inter.user.display_name,
-                    self.category,
-                    source_type,
-                )
+                if playlist_items:
+                    queued = _queue_youtube_playlist_items(
+                        playlist_items,
+                        added_by=inter.user.display_name,
+                        stream_category=self.category,
+                        start_index=0,
+                        playlist_url=stream["url"],
+                    )
+                    queued_playlist_count = len(queued)
+                elif spotify_collection_items:
+                    queued = _queue_spotify_collection_items(
+                        spotify_collection_items,
+                        added_by=inter.user.display_name,
+                        stream_category=self.category,
+                        start_index=0,
+                        collection_url=stream["url"],
+                    )
+                    queued_spotify_collection_count = len(queued)
+                else:
+                    _queue_stream_for_later(
+                        stream_name,
+                        stream["url"],
+                        inter.user.display_name,
+                        self.category,
+                        source_type,
+                    )
 
                 if update_panel is not None:
                     await update_panel()
 
                 source_label = _stream_source_label(source_type)
 
+                if playlist_items:
+                    notice_title = "📑  YouTube Playlist Queued"
+                    notice_name = play_name
+                    notice_category = play_category
+                    notice_text = (
+                        f"Playlist found: **{_playlist_total_label(playlist_total)}**. "
+                        f"Queued **{queued_playlist_count}** video(s) for the rolling buffer. More will be added as it plays."
+                    )
+                elif spotify_collection_items:
+                    notice_title = _spotify_collection_title(spotify_collection_type, queued=True)
+                    notice_name = spotify_collection_name
+                    notice_category = play_category
+                    notice_text = (
+                        f"{('Album' if spotify_collection_type == 'album' else 'Playlist')} found: "
+                        f"**{_spotify_collection_total_label(spotify_collection_total, spotify_collection_type)}**. "
+                        f"Queued **{queued_spotify_collection_count}** track(s) for the rolling buffer. More will be added as it plays."
+                    )
+                else:
+                    notice_title = "📑  Stream Queued"
+                    notice_name = stream_name
+                    notice_category = self.category
+                    notice_text = "It will play automatically after the current stream ends."
+
                 await _edit_original_stream_notice(
                     inter,
                     discord.Embed(
-                        title="📑  Stream Queued",
+                        title=notice_title,
                         description=(
-                            f"**{stream_name}**\n"
-                            f"Category: **{self.category}**\n"
+                            f"**{notice_name}**\n"
+                            f"Category: **{notice_category}**\n"
                             f"Type: **{source_label}**\n\n"
-                            f"It will play automatically after the current stream ends."
+                            f"{notice_text}"
                         ),
                         color=COLOR_QUEUE,
                     ),
                 )
                 return
 
+            if playlist_items:
+                queued_playlist_count = len(
+                    _queue_youtube_playlist_items(
+                        playlist_items,
+                        added_by=inter.user.display_name,
+                        stream_category=self.category,
+                        start_index=1,
+                        playlist_url=stream["url"],
+                    )
+                )
+            elif spotify_collection_items:
+                queued_spotify_collection_count = len(
+                    _queue_spotify_collection_items(
+                        spotify_collection_items,
+                        added_by=inter.user.display_name,
+                        stream_category=self.category,
+                        start_index=1,
+                        collection_url=stream["url"],
+                    )
+                )
+
             async with core.player_lock:
                 core.tv.begin_stream_loading(
-                    self.category,
-                    stream_name,
-                    stream["url"],
+                    play_category,
+                    play_name,
+                    play_url,
                     source_type,
                 )
 
@@ -2565,16 +3079,16 @@ class StreamSelect(Select):
                 await update_panel()
 
             await _play_stream_async(
-                self.category,
-                stream_name,
-                stream["url"],
+                play_category,
+                play_name,
+                play_url,
                 source_type,
             )
 
-            played_name = core.tv.current_stream_title or core.tv.current_stream_name or stream_name
-            played_category = core.tv.current_stream_category or self.category
+            played_name = core.tv.current_stream_title or core.tv.current_stream_name or play_name
+            played_category = core.tv.current_stream_category or play_category
             played_source_type = core.tv.current_stream_source_type or source_type
-            played_url = core.tv.current_stream_original_url or stream["url"]
+            played_url = core.tv.current_stream_original_url or play_url
 
             core.log_history(
                 f"Stream · {played_category}",
@@ -2595,6 +3109,20 @@ class StreamSelect(Select):
 
             source_label = _stream_source_label(played_source_type)
 
+            if playlist_items:
+                playlist_note = (
+                    f"\nPlaylist found: **{_playlist_total_label(playlist_total)}**. "
+                    f"Added **{queued_playlist_count}** upcoming video(s) to the rolling queue."
+                )
+            elif spotify_collection_items:
+                playlist_note = (
+                    f"\n{('Album' if spotify_collection_type == 'album' else 'Playlist')} found: "
+                    f"**{_spotify_collection_total_label(spotify_collection_total, spotify_collection_type)}**. "
+                    f"Added **{queued_spotify_collection_count}** upcoming track(s) to the rolling queue."
+                )
+            else:
+                playlist_note = ""
+
             await _edit_original_stream_notice(
                 inter,
                 discord.Embed(
@@ -2602,7 +3130,7 @@ class StreamSelect(Select):
                     description=(
                         f"**{played_name}**\n"
                         f"Category: **{played_category}**\n"
-                        f"Type: **{source_label}**"
+                        f"Type: **{source_label}**{playlist_note}"
                     ),
                     color=COLOR_QUEUE,
                 ),

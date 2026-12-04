@@ -466,8 +466,10 @@ def main() -> None:
         )
 
     if core.TV_CHANNEL_ID <= 0:
-
-        raise RuntimeError("TV_CHANNEL_ID must be set in the environment")
+        raise RuntimeError(
+            "TV channel is not configured. Set TV_CHANNEL_ID to the numeric "
+            "Discord channel ID that should contain the control panel."
+        )
 
     bot.run(core.BOT_TOKEN)
 

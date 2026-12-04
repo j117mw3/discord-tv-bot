@@ -1,0 +1,15 @@
+discord.py
+python-vlc
+yt-dlp
+requests
+beautifulsoup4
+Pillow
+numpy
+scipy
+syncedlyrics
+sounddevice
+pyaudio
+spotifyscraper
+matplotlib
+pygame
+PyNaCl

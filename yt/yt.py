@@ -7,8 +7,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 log = logging.getLogger("tv_bot")
 
@@ -43,6 +43,165 @@ def is_youtube_url(url: str) -> bool:
         host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
         or host.endswith(".youtube.com")
     )
+
+
+def is_youtube_playlist_url(url: str) -> bool:
+    """Return True for YouTube URLs that point at a playlist/list."""
+    if not is_youtube_url(url):
+        return False
+
+    try:
+        parsed = urlparse(url.strip())
+        path = (parsed.path or "").lower()
+        query = parse_qs(parsed.query or "")
+    except Exception:
+        return False
+
+    if "list" in query and any(str(v).strip() for vals in query.get("list", []) for v in vals):
+        return True
+
+    return path in {"/playlist", "/watch_videos"}
+
+
+def _youtube_entry_url(entry: Dict[str, Any]) -> str:
+    webpage_url = str(entry.get("webpage_url") or "").strip()
+    if webpage_url.startswith(("http://", "https://")):
+        return webpage_url
+
+    raw_url = str(entry.get("url") or "").strip()
+    if raw_url.startswith(("http://", "https://")):
+        return raw_url
+
+    video_id = str(entry.get("id") or raw_url or "").strip()
+    if not video_id:
+        return ""
+
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def _extract_playlist_total(data: Dict[str, Any], fallback: int = 0) -> int:
+    """Best-effort playlist size from yt-dlp metadata without expanding all videos."""
+    for key in (
+        "playlist_count",
+        "n_entries",
+        "entry_count",
+        "total_entries",
+        "playlist_entries",
+    ):
+        raw = data.get(key)
+        try:
+            value = int(raw)
+        except Exception:
+            continue
+        if value > 0:
+            return value
+
+    entries = data.get("entries")
+    if isinstance(entries, list) and len(entries) > fallback:
+        return len(entries)
+
+    try:
+        return max(0, int(fallback or 0))
+    except Exception:
+        return 0
+
+
+def get_youtube_playlist_items(
+    url: str,
+    *,
+    max_items: int = 3,
+    start_index: int = 1,
+) -> List[Dict[str, str]]:
+    """Return a small slice of a YouTube playlist without resolving streams.
+
+    This is intentionally lazy. Large playlists should not be fully expanded or
+    fully resolved up front. Call this with start_index/max_items to maintain a
+    small rolling queue buffer.
+    """
+    if not is_youtube_playlist_url(url):
+        return []
+
+    safe_max = max(1, min(int(max_items or 3), 10))
+    safe_start = max(1, int(start_index or 1))
+    safe_end = safe_start + safe_max - 1
+
+    yt_dlp_args = [
+        "--no-warnings",
+        "--yes-playlist",
+        "--flat-playlist",
+        "--playlist-start",
+        str(safe_start),
+        "--playlist-end",
+        str(safe_end),
+        "--dump-single-json",
+        url,
+    ]
+
+    try:
+        proc, _ = _run_yt_dlp_with_cookie_fallback(
+            yt_dlp_args,
+            require_output=True,
+            purpose=f"playlist lookup {safe_start}-{safe_end}",
+        )
+    except Exception as e:
+        log.warning("yt-dlp playlist lookup failed to start: %s", e)
+        return []
+
+    stdout = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not stdout:
+        stderr = (proc.stderr or "").strip()
+        if stderr:
+            log.warning("yt-dlp playlist lookup failed: %s", stderr)
+        return []
+
+    try:
+        data = json.loads(stdout)
+    except Exception as e:
+        log.warning("Could not parse yt-dlp playlist JSON: %s", e)
+        return []
+
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        return []
+
+    playlist_title = str(data.get("title") or data.get("playlist_title") or "YouTube Playlist").strip() or "YouTube Playlist"
+    playlist_uploader = str(data.get("uploader") or data.get("channel") or "").strip()
+    playlist_total = _extract_playlist_total(data, fallback=0)
+
+    results: List[Dict[str, str]] = []
+    seen_urls = set()
+
+    for offset, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("_type") == "url" and entry.get("ie_key") not in {None, "Youtube", "YoutubeTab"}:
+            continue
+
+        actual_index = safe_start + offset
+        item_url = _youtube_entry_url(entry)
+        if not item_url or item_url in seen_urls:
+            continue
+        seen_urls.add(item_url)
+
+        title = str(entry.get("title") or entry.get("alt_title") or "").strip()
+        if not title or title.lower() in {"[private video]", "[deleted video]"}:
+            title = f"Playlist Video {actual_index}"
+
+        uploader = str(entry.get("uploader") or entry.get("channel") or playlist_uploader or "").strip()
+
+        results.append(
+            {
+                "url": item_url,
+                "title": title,
+                "uploader": uploader,
+                "playlist_title": playlist_title,
+                "playlist_url": url,
+                "playlist_total": str(playlist_total) if playlist_total > 0 else "",
+                "index": str(actual_index),
+            }
+        )
+
+    return results
 
 
 def _yt_dlp_command_base() -> List[str]:
@@ -285,6 +444,8 @@ def resolve_stream_url(url: str, source_type: str = "") -> Tuple[str, str, Optio
         normalized_type = STREAM_SOURCE_YOUTUBE if is_youtube_url(url) else STREAM_SOURCE_DIRECT
 
     if normalized_type == STREAM_SOURCE_YOUTUBE:
+        # Playlist expansion is handled by ui.py/core.py in small rolling slices.
+        # resolve_stream_url() should only resolve the single video URL it is given.
         video_url, audio_url = resolve_youtube_stream_url(url)
         metadata = get_youtube_metadata(url)
         return video_url, STREAM_SOURCE_YOUTUBE, audio_url, metadata

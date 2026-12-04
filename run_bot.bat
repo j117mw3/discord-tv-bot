@@ -9,6 +9,11 @@ set PYTHON=py -3.11
 
 cd /d "%~dp0"
 
+:: Required environment variables (set them outside this file so secrets are not shared):
+::   TV_BOT_TOKEN  - Discord bot token
+::   TV_CHANNEL_ID - Numeric Discord channel ID for the control panel
+:: Optional: TV_SHOWS_PATH, TV_GUILD_ID, THEINTRODB_API_KEY
+
 echo [TV Bot] Starting...
 echo.
 

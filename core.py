@@ -7,15 +7,15 @@ import random
 import re
 import time
 import ctypes
+import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeAlias
 
 import discord
 import vlc
 
-from yt import yt as yt_tools
-from sptfy import sp as spotify_tools
-from sptfy import lyrics as karaoke_lyrics
+from yt import yt_core as yt_tools
+from sptfy import sptfy_core as spotify_tools
 
 PanelUpdateCallback: TypeAlias = Callable[[], Awaitable[None]]
 PanelRepostCallback: TypeAlias = Callable[[discord.abc.Messageable], Awaitable[None]]
@@ -51,8 +51,9 @@ log = logging.getLogger("tv_bot")
 
 TV_SHOWS_PATH = r"C:\Shows"
 BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
-GUILD_ID = int(os.getenv("TV_GUILD_ID") or "0")
-TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID") or "0")
+GUILD_ID = int(os.getenv("TV_GUILD_ID", "0") or "0")
+TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID", "0") or "0")
+
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".webm"}
 EPISODES_PER_PAGE = 25
 SHOWS_PER_PAGE = 25
@@ -75,6 +76,7 @@ HISTORY_ITEMS_PER_PAGE = 5
 NAV_GUARD_SECONDS = 6
 VLC_END_GRACE_SECONDS = 1.0
 STREAM_END_IGNORE_SECONDS = 4.0
+STREAM_STARTUP_WATCHDOG_SECONDS = 18.0
 STREAM_END_MIN_PROGRESS_MS = 3_000
 PANEL_EMBED_TITLE_PREFIX = "📺"
 SHUFFLE_OFF = "off"
@@ -91,7 +93,12 @@ USER_STREAMS_CATEGORY = "Submitted Stream"
 STREAM_TITLE_PANEL_LIMIT = 38
 STREAM_LOADING_TITLE = "Loading Stream"
 SPOTIFY_LOAD_BUFFER_SECONDS = 7
-karaoke_lyrics.set_lyrics_buffer(SPOTIFY_LOAD_BUFFER_SECONDS) 
+PLAYLIST_QUEUE_AHEAD = 2
+YOUTUBE_PLAYLIST_QUEUE_AHEAD = PLAYLIST_QUEUE_AHEAD
+YOUTUBE_PLAYLIST_INITIAL_WINDOW = YOUTUBE_PLAYLIST_QUEUE_AHEAD + 1
+SPOTIFY_COLLECTION_QUEUE_AHEAD = PLAYLIST_QUEUE_AHEAD
+SPOTIFY_COLLECTION_INITIAL_WINDOW = SPOTIFY_COLLECTION_QUEUE_AHEAD + 1
+spotify_tools.set_lyrics_buffer(SPOTIFY_LOAD_BUFFER_SECONDS) 
 KARAOKE_ENABLED = True                         # <-- NEW: turn lyrics on/off
 ARTWORK_NAMES = [
     "poster.jpg", "poster.png", "folder.jpg", "folder.png",
@@ -452,6 +459,10 @@ def add_stream_to_queue(
     added_by: str,
     stream_category: str = USER_STREAMS_CATEGORY,
     stream_source_type: str = "",
+    *,
+    extra_fields: Optional[Dict[str, Any]] = None,
+    auto_prefetch: bool = True,
+    insert_at: Optional[int] = None,
 ) -> Dict[str, Any]:
     normalized_source_type = str(stream_source_type or "").strip().lower()
     if normalized_source_type not in {STREAM_SOURCE_DIRECT, STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}:
@@ -475,10 +486,17 @@ def add_stream_to_queue(
         "prefetch_status": "pending" if normalized_source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY} else "ready",
     }
 
+    if isinstance(extra_fields, dict):
+        item.update(extra_fields)
+
     if normalized_source_type == STREAM_SOURCE_SPOTIFY:
         item["spotify_prefetch_status"] = "pending"
 
-    play_queue.append(item)
+    if insert_at is None:
+        play_queue.append(item)
+    else:
+        safe_insert_at = max(0, min(int(insert_at), len(play_queue)))
+        play_queue.insert(safe_insert_at, item)
     save_queue()
     log.info(
         "Stream queued: %s (%s) by %s — queue size: %d",
@@ -487,7 +505,8 @@ def add_stream_to_queue(
         added_by,
         len(play_queue),
     )
-    schedule_queue_stream_prefetch(item)
+    if auto_prefetch:
+        schedule_queue_stream_prefetch(item)
     return item
 
 
@@ -514,6 +533,11 @@ def build_queue_embed() -> discord.Embed:
                         status_badge = "  ·  resolving"
                     elif prefetch_status == "error":
                         status_badge = "  ·  will retry"
+
+                    playlist_total = _playlist_item_total(item)
+                    playlist_index = _playlist_item_index(item)
+                    if playlist_total > 0 and playlist_index > 0:
+                        status_badge += f"  ·  playlist {playlist_index}/{playlist_total}"
                 elif source_type == STREAM_SOURCE_SPOTIFY:
                     if spotify_status == "ready":
                         status_badge = "  ·  lyrics ready"
@@ -523,6 +547,13 @@ def build_queue_embed() -> discord.Embed:
                         status_badge = "  ·  lyrics resolving"
                     elif spotify_status == "error":
                         status_badge = "  ·  lyrics retry"
+
+                    collection_total = _spotify_collection_item_total(item)
+                    collection_index = _spotify_collection_item_index(item)
+                    if collection_total > 0 and collection_index > 0:
+                        collection_type = str(item.get("spotify_collection_type") or "playlist").strip().lower()
+                        collection_label = "album" if collection_type == "album" else "playlist"
+                        status_badge += f"  ·  {collection_label} {collection_index}/{collection_total}"
                 lines.append(
                     f"**{i}.** {stream_name[:45]}  ·  {source_label}{status_badge}\n"
                     f"↳ {stream_category}  ·  added by {added_by}"
@@ -599,6 +630,698 @@ def is_spotify_url(url: str) -> bool:
 
 def is_youtube_url(url: str) -> bool:
     return yt_tools.is_youtube_url(url)
+
+
+def is_youtube_playlist_url(url: str) -> bool:
+    checker = getattr(yt_tools, "is_youtube_playlist_url", None)
+    if callable(checker):
+        return bool(checker(url))
+    return False
+
+
+def get_youtube_playlist_items(
+    url: str,
+    *,
+    max_items: int = YOUTUBE_PLAYLIST_INITIAL_WINDOW,
+    start_index: int = 1,
+) -> List[Dict[str, str]]:
+    getter = getattr(yt_tools, "get_youtube_playlist_items", None)
+    if callable(getter):
+        return getter(url, max_items=max_items, start_index=start_index)
+    return []
+
+
+def is_spotify_playlist_url(url: str) -> bool:
+    checker = getattr(spotify_tools, "is_spotify_playlist_url", None)
+    if callable(checker):
+        return bool(checker(url))
+    return False
+
+
+def is_spotify_album_url(url: str) -> bool:
+    checker = getattr(spotify_tools, "is_spotify_album_url", None)
+    if callable(checker):
+        return bool(checker(url))
+    return False
+
+
+def is_spotify_collection_url(url: str) -> bool:
+    checker = getattr(spotify_tools, "is_spotify_collection_url", None)
+    if callable(checker):
+        return bool(checker(url))
+    return is_spotify_playlist_url(url) or is_spotify_album_url(url)
+
+
+def get_spotify_collection_items(
+    url: str,
+    *,
+    max_items: int = SPOTIFY_COLLECTION_INITIAL_WINDOW,
+    start_index: int = 1,
+) -> List[Dict[str, Any]]:
+    if not is_spotify_collection_url(url):
+        return []
+
+    safe_start = max(1, int(start_index or 1))
+    safe_limit = max(1, int(max_items or SPOTIFY_COLLECTION_INITIAL_WINDOW))
+    offset = safe_start - 1
+
+    metadata: Dict[str, Any] = {}
+    meta_getter = getattr(spotify_tools, "get_collection_metadata", None)
+    if callable(meta_getter):
+        try:
+            raw_meta = meta_getter(url)
+            if isinstance(raw_meta, dict):
+                metadata = dict(raw_meta)
+        except Exception as e:
+            log.warning("[Spotify Collection] Metadata lookup failed: %s", e)
+
+    getter = getattr(spotify_tools, "fetch_collection_tracks", None)
+    if not callable(getter):
+        return []
+
+    tracks = getter(url, limit=safe_limit, offset=offset)
+    if not isinstance(tracks, list):
+        return []
+
+    collection_type = str(metadata.get("type") or ("album" if is_spotify_album_url(url) else "playlist")).strip().lower()
+    collection_name = str(metadata.get("name") or ("Spotify Album" if collection_type == "album" else "Spotify Playlist")).strip()
+    collection_owner = str(metadata.get("owner") or "").strip()
+    try:
+        collection_total = int(metadata.get("total_tracks") or 0)
+    except Exception:
+        collection_total = 0
+    if collection_total <= 0:
+        collection_total = offset + len(tracks)
+
+    result: List[Dict[str, Any]] = []
+    for idx, track in enumerate(tracks, start=safe_start):
+        if not isinstance(track, dict):
+            continue
+        track_url = str(track.get("open_url") or track.get("url") or "").strip()
+        if not track_url:
+            continue
+        title = str(track.get("display_title") or track.get("title") or "Spotify Track").strip() or "Spotify Track"
+        artists = str(track.get("artists") or collection_owner or "Spotify").strip() or "Spotify"
+        entry = dict(track)
+        entry.update({
+            "url": track_url,
+            "title": title,
+            "artists": artists,
+            "index": idx,
+            "spotify_collection_url": str(url or "").strip(),
+            "spotify_collection_name": collection_name,
+            "spotify_collection_type": collection_type,
+            "spotify_collection_total": collection_total,
+            "spotify_collection_owner": collection_owner,
+        })
+        result.append(entry)
+
+    return result
+
+
+def _playlist_entry_stream_name(entry: Dict[str, str], fallback: str = "YouTube Stream") -> str:
+    title = str(entry.get("title") or "").strip()
+    if title:
+        return title[:100]
+    index = str(entry.get("index") or "").strip()
+    if index:
+        return f"Playlist Video {index}"
+    return fallback
+
+
+def _playlist_entry_stream_category(entry: Dict[str, str], fallback: str = USER_STREAMS_CATEGORY) -> str:
+    return (
+        str(entry.get("uploader") or "").strip()
+        or str(entry.get("playlist_title") or "").strip()
+        or str(fallback or USER_STREAMS_CATEGORY).strip()
+        or USER_STREAMS_CATEGORY
+    )[:100]
+
+
+def _playlist_entry_index(entry: Dict[str, str], fallback: int = 1) -> int:
+    try:
+        return max(1, int(str(entry.get("index") or fallback).strip()))
+    except Exception:
+        return max(1, int(fallback or 1))
+
+
+def _playlist_entry_total(entry: Dict[str, str], fallback: int = 0) -> int:
+    for key in ("playlist_total", "youtube_playlist_total", "total", "playlist_count", "n_entries"):
+        try:
+            value = int(str(entry.get(key) or "").strip())
+        except Exception:
+            continue
+        if value > 0:
+            return value
+
+    try:
+        return max(0, int(fallback or 0))
+    except Exception:
+        return 0
+
+
+def _playlist_item_total(item: Dict[str, Any]) -> int:
+    for key in ("youtube_playlist_total", "playlist_total", "total", "playlist_count", "n_entries"):
+        try:
+            value = int(str(item.get(key) or "").strip())
+        except Exception:
+            continue
+        if value > 0:
+            return value
+    return 0
+
+
+def _playlist_item_index(item: Dict[str, Any], fallback: int = 1) -> int:
+    try:
+        return max(1, int(str(item.get("youtube_playlist_index") or item.get("playlist_index") or fallback).strip()))
+    except Exception:
+        return max(1, int(fallback or 1))
+
+
+def _playlist_extra_fields(entry: Dict[str, str], playlist_url: str) -> Dict[str, Any]:
+    item_index = _playlist_entry_index(entry)
+    playlist_title = str(entry.get("playlist_title") or "YouTube Playlist").strip() or "YouTube Playlist"
+    playlist_total = _playlist_entry_total(entry)
+    extra: Dict[str, Any] = {
+        "youtube_playlist_url": str(playlist_url or entry.get("playlist_url") or "").strip(),
+        "youtube_playlist_index": item_index,
+        "youtube_playlist_title": playlist_title,
+        "youtube_playlist_buffered_at": time.time(),
+    }
+    if playlist_total > 0:
+        extra["youtube_playlist_total"] = playlist_total
+    return extra
+
+
+def get_queue_quantity_label(first_item: Optional[Dict[str, Any]] = None) -> str:
+    """Human-friendly queue count.
+
+    For lazy YouTube playlists this reports the full remaining playlist count,
+    not just the small number of playlist entries physically buffered.
+    """
+    if not play_queue:
+        return "empty"
+
+    item = first_item if isinstance(first_item, dict) else play_queue[0]
+    if not isinstance(item, dict):
+        return f"+{len(play_queue) - 1} more" if len(play_queue) > 1 else "only item"
+
+    playlist_url = str(item.get("youtube_playlist_url") or "").strip()
+    if playlist_url and _same_youtube_playlist(item, playlist_url):
+        playlist_total = _playlist_item_total(item)
+        playlist_index = _playlist_item_index(item)
+        same_playlist_loaded = sum(
+            1
+            for queued_item in play_queue
+            if isinstance(queued_item, dict) and _same_youtube_playlist(queued_item, playlist_url)
+        )
+        other_queued = max(0, len(play_queue) - same_playlist_loaded)
+
+        if playlist_total > 0 and playlist_index > 0:
+            remaining = max(1, playlist_total - playlist_index + 1)
+            if remaining == 1:
+                label = "last playlist video"
+            else:
+                label = f"{remaining} playlist videos remaining"
+
+            if other_queued:
+                label += f" · +{other_queued} other queued"
+            return label
+
+        if same_playlist_loaded > 1:
+            return f"{same_playlist_loaded} playlist videos loaded"
+        return "playlist video loaded"
+
+    collection_url = str(item.get("spotify_collection_url") or "").strip()
+    if collection_url and _same_spotify_collection(item, collection_url):
+        collection_total = _spotify_collection_item_total(item)
+        collection_index = _spotify_collection_item_index(item)
+        same_collection_loaded = sum(
+            1
+            for queued_item in play_queue
+            if isinstance(queued_item, dict) and _same_spotify_collection(queued_item, collection_url)
+        )
+        other_queued = max(0, len(play_queue) - same_collection_loaded)
+        collection_type = str(item.get("spotify_collection_type") or "playlist").strip().lower()
+        noun = "album track" if collection_type == "album" else "playlist track"
+        plural_noun = "album tracks" if collection_type == "album" else "playlist tracks"
+
+        if collection_total > 0 and collection_index > 0:
+            remaining = max(1, collection_total - collection_index + 1)
+            if remaining == 1:
+                label = f"last {noun}"
+            else:
+                label = f"{remaining} {plural_noun} remaining"
+
+            if other_queued:
+                label += f" · +{other_queued} other queued"
+            return label
+
+        if same_collection_loaded > 1:
+            return f"{same_collection_loaded} {plural_noun} loaded"
+        return f"{noun} loaded"
+
+    return f"+{len(play_queue) - 1} more" if len(play_queue) > 1 else "only item"
+
+
+def _same_youtube_playlist(item: Dict[str, Any], playlist_url: str) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("media_kind") == MEDIA_KIND_STREAM
+        and str(item.get("stream_source_type") or "").strip().lower() == STREAM_SOURCE_YOUTUBE
+        and str(item.get("youtube_playlist_url") or "").strip() == str(playlist_url or "").strip()
+    )
+
+
+def _playlist_insert_index(playlist_url: str) -> int:
+    """Keep rolling playlist items together, before unrelated queue items."""
+    insert_at = 0
+    for idx, item in enumerate(play_queue):
+        if _same_youtube_playlist(item, playlist_url):
+            insert_at = idx + 1
+    return insert_at
+
+
+def _playlist_future_count(playlist_url: str, after_index: int) -> int:
+    count = 0
+    for item in play_queue:
+        if not _same_youtube_playlist(item, playlist_url):
+            continue
+        try:
+            item_index = int(item.get("youtube_playlist_index") or 0)
+        except Exception:
+            item_index = 0
+        if item_index > after_index:
+            count += 1
+    return count
+
+
+def _playlist_highest_known_index(playlist_url: str, current_index: int) -> int:
+    highest = max(1, int(current_index or 1))
+    for item in play_queue:
+        if not _same_youtube_playlist(item, playlist_url):
+            continue
+        try:
+            highest = max(highest, int(item.get("youtube_playlist_index") or 0))
+        except Exception:
+            continue
+    return highest
+
+
+def queue_youtube_playlist_items(
+    playlist_items: List[Dict[str, str]],
+    *,
+    added_by: str,
+    stream_category: str = USER_STREAMS_CATEGORY,
+    start_index: int = 0,
+    playlist_url: str = "",
+    insert_after_same_playlist: bool = False,
+) -> List[Dict[str, Any]]:
+    queued: List[Dict[str, Any]] = []
+    safe_start = max(0, int(start_index or 0))
+    normalized_playlist_url = str(playlist_url or "").strip()
+
+    for entry in playlist_items[safe_start:]:
+        if not isinstance(entry, dict):
+            continue
+
+        item_url = str(entry.get("url") or "").strip()
+        if not item_url:
+            continue
+
+        if not normalized_playlist_url:
+            normalized_playlist_url = str(entry.get("playlist_url") or "").strip()
+
+        item_name = _playlist_entry_stream_name(entry)
+        item_category = _playlist_entry_stream_category(entry, stream_category)
+        extra_fields = _playlist_extra_fields(entry, normalized_playlist_url)
+        insert_at = _playlist_insert_index(normalized_playlist_url) if insert_after_same_playlist and normalized_playlist_url else None
+
+        queued_item = add_stream_to_queue(
+            item_name,
+            item_url,
+            added_by,
+            item_category,
+            STREAM_SOURCE_YOUTUBE,
+            extra_fields=extra_fields,
+            auto_prefetch=True,
+            insert_at=insert_at,
+        )
+        queued.append(queued_item)
+
+    return queued
+
+
+async def _buffer_youtube_playlist_from_item(item: Dict[str, Any]) -> None:
+    """Maintain a tiny rolling buffer for huge YouTube playlists.
+
+    Only the next YOUTUBE_PLAYLIST_QUEUE_AHEAD items are kept in the queue. This
+    avoids yt-dlp resolving dozens/hundreds of videos at once.
+    """
+    if not isinstance(item, dict):
+        return
+
+    playlist_url = str(item.get("youtube_playlist_url") or "").strip()
+    if not playlist_url:
+        return
+
+    try:
+        current_index = int(item.get("youtube_playlist_index") or 1)
+    except Exception:
+        current_index = 1
+
+    future_count = _playlist_future_count(playlist_url, current_index)
+    needed = max(0, YOUTUBE_PLAYLIST_QUEUE_AHEAD - future_count)
+    if needed <= 0:
+        return
+
+    start_index = _playlist_highest_known_index(playlist_url, current_index) + 1
+
+    try:
+        new_items = await asyncio.to_thread(
+            get_youtube_playlist_items,
+            playlist_url,
+            max_items=needed,
+            start_index=start_index,
+        )
+    except Exception as e:
+        log.warning("[Playlist] Could not fetch next playlist item(s): %s", e)
+        return
+
+    if not new_items:
+        log.info("[Playlist] No more playlist items found after index %d", current_index)
+        return
+
+    added_by = str(item.get("added_by") or "Auto")
+    stream_category = str(item.get("stream_category") or USER_STREAMS_CATEGORY).strip() or USER_STREAMS_CATEGORY
+    queued = queue_youtube_playlist_items(
+        new_items,
+        added_by=added_by,
+        stream_category=stream_category,
+        start_index=0,
+        playlist_url=playlist_url,
+        insert_after_same_playlist=True,
+    )
+    if queued:
+        log.info("[Playlist] Buffered %d more item(s) from playlist", len(queued))
+        await _update_panel_safe()
+
+
+def schedule_youtube_playlist_buffer(item: Optional[Dict[str, Any]]) -> None:
+    if not isinstance(item, dict) or not item.get("youtube_playlist_url"):
+        return
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = getattr(tv, "_loop", None)
+
+    if loop is None:
+        return
+
+    loop.create_task(_buffer_youtube_playlist_from_item(dict(item)))
+
+
+def _spotify_entry_stream_name(entry: Dict[str, Any], fallback: str = "Spotify Track") -> str:
+    title = str(entry.get("display_title") or entry.get("title") or "").strip()
+    if title:
+        return title[:100]
+    index = str(entry.get("index") or "").strip()
+    if index:
+        return f"Spotify Track {index}"
+    return fallback
+
+
+def _spotify_entry_stream_category(entry: Dict[str, Any], fallback: str = USER_STREAMS_CATEGORY) -> str:
+    return (
+        str(entry.get("artists") or "").strip()
+        or str(entry.get("spotify_collection_name") or "").strip()
+        or str(fallback or USER_STREAMS_CATEGORY).strip()
+        or USER_STREAMS_CATEGORY
+    )[:100]
+
+
+def _spotify_collection_entry_index(entry: Dict[str, Any], fallback: int = 1) -> int:
+    try:
+        return max(1, int(str(entry.get("index") or entry.get("spotify_collection_index") or fallback).strip()))
+    except Exception:
+        return max(1, int(fallback or 1))
+
+
+def _spotify_collection_entry_total(entry: Dict[str, Any], fallback: int = 0) -> int:
+    for key in ("spotify_collection_total", "playlist_total", "total", "total_tracks"):
+        try:
+            value = int(str(entry.get(key) or "").strip())
+        except Exception:
+            continue
+        if value > 0:
+            return value
+    try:
+        return max(0, int(fallback or 0))
+    except Exception:
+        return 0
+
+
+def _spotify_collection_item_total(item: Dict[str, Any]) -> int:
+    for key in ("spotify_collection_total", "spotify_playlist_total", "spotify_album_total", "playlist_total", "total_tracks"):
+        try:
+            value = int(str(item.get(key) or "").strip())
+        except Exception:
+            continue
+        if value > 0:
+            return value
+    return 0
+
+
+def _spotify_collection_item_index(item: Dict[str, Any], fallback: int = 1) -> int:
+    try:
+        return max(1, int(str(item.get("spotify_collection_index") or item.get("spotify_playlist_index") or item.get("spotify_album_index") or fallback).strip()))
+    except Exception:
+        return max(1, int(fallback or 1))
+
+
+def _spotify_collection_extra_fields(entry: Dict[str, Any], collection_url: str) -> Dict[str, Any]:
+    item_index = _spotify_collection_entry_index(entry)
+    collection_type = str(entry.get("spotify_collection_type") or ("album" if is_spotify_album_url(collection_url) else "playlist")).strip().lower()
+    collection_name = str(entry.get("spotify_collection_name") or ("Spotify Album" if collection_type == "album" else "Spotify Playlist")).strip()
+    collection_total = _spotify_collection_entry_total(entry)
+    extra: Dict[str, Any] = {
+        "spotify_collection_url": str(collection_url or entry.get("spotify_collection_url") or "").strip(),
+        "spotify_collection_index": item_index,
+        "spotify_collection_name": collection_name,
+        "spotify_collection_type": collection_type,
+        "spotify_collection_buffered_at": time.time(),
+    }
+    if collection_total > 0:
+        extra["spotify_collection_total"] = collection_total
+
+    if collection_type == "album":
+        extra["spotify_album_url"] = extra["spotify_collection_url"]
+        extra["spotify_album_index"] = item_index
+        extra["spotify_album_name"] = collection_name
+        if collection_total > 0:
+            extra["spotify_album_total"] = collection_total
+    else:
+        extra["spotify_playlist_url"] = extra["spotify_collection_url"]
+        extra["spotify_playlist_index"] = item_index
+        extra["spotify_playlist_name"] = collection_name
+        if collection_total > 0:
+            extra["spotify_playlist_total"] = collection_total
+
+    return extra
+
+
+def _same_spotify_collection(item: Dict[str, Any], collection_url: str) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("media_kind") == MEDIA_KIND_STREAM
+        and str(item.get("stream_source_type") or "").strip().lower() == STREAM_SOURCE_SPOTIFY
+        and str(item.get("spotify_collection_url") or "").strip() == str(collection_url or "").strip()
+    )
+
+
+def _spotify_collection_insert_index(collection_url: str) -> int:
+    insert_at = 0
+    for idx, item in enumerate(play_queue):
+        if _same_spotify_collection(item, collection_url):
+            insert_at = idx + 1
+    return insert_at
+
+
+def _spotify_collection_future_count(collection_url: str, after_index: int) -> int:
+    count = 0
+    for item in play_queue:
+        if not _same_spotify_collection(item, collection_url):
+            continue
+        try:
+            item_index = int(item.get("spotify_collection_index") or 0)
+        except Exception:
+            item_index = 0
+        if item_index > after_index:
+            count += 1
+    return count
+
+
+def _spotify_collection_highest_known_index(collection_url: str, current_index: int) -> int:
+    highest = max(1, int(current_index or 1))
+    for item in play_queue:
+        if not _same_spotify_collection(item, collection_url):
+            continue
+        try:
+            highest = max(highest, int(item.get("spotify_collection_index") or 0))
+        except Exception:
+            continue
+    return highest
+
+
+def queue_spotify_collection_items(
+    collection_items: List[Dict[str, Any]],
+    *,
+    added_by: str,
+    stream_category: str = USER_STREAMS_CATEGORY,
+    start_index: int = 0,
+    collection_url: str = "",
+    insert_after_same_collection: bool = False,
+) -> List[Dict[str, Any]]:
+    queued: List[Dict[str, Any]] = []
+    safe_start = max(0, int(start_index or 0))
+    normalized_collection_url = str(collection_url or "").strip()
+
+    for entry in collection_items[safe_start:]:
+        if not isinstance(entry, dict):
+            continue
+
+        item_url = str(entry.get("url") or entry.get("open_url") or "").strip()
+        if not item_url:
+            continue
+
+        if not normalized_collection_url:
+            normalized_collection_url = str(entry.get("spotify_collection_url") or "").strip()
+
+        item_name = _spotify_entry_stream_name(entry)
+        item_category = _spotify_entry_stream_category(entry, stream_category)
+        extra_fields = _spotify_collection_extra_fields(entry, normalized_collection_url)
+        insert_at = _spotify_collection_insert_index(normalized_collection_url) if insert_after_same_collection and normalized_collection_url else None
+
+        queued_item = add_stream_to_queue(
+            item_name,
+            item_url,
+            added_by,
+            item_category,
+            STREAM_SOURCE_SPOTIFY,
+            extra_fields=extra_fields,
+            auto_prefetch=True,
+            insert_at=insert_at,
+        )
+        queued.append(queued_item)
+
+    return queued
+
+
+async def _buffer_spotify_collection_from_item(item: Dict[str, Any]) -> None:
+    """Maintain a tiny rolling buffer for Spotify playlists/albums."""
+    if not isinstance(item, dict):
+        return
+
+    collection_url = str(item.get("spotify_collection_url") or "").strip()
+    if not collection_url:
+        return
+
+    try:
+        current_index = int(item.get("spotify_collection_index") or 1)
+    except Exception:
+        current_index = 1
+
+    future_count = _spotify_collection_future_count(collection_url, current_index)
+
+    collection_total = _spotify_collection_item_total(item)
+    if collection_total > 0 and current_index + future_count >= collection_total:
+        # We already have everything after the current track that can exist for
+        # this playlist/album, so do not hit Spotify again just to discover EOF.
+        return
+
+    needed = max(0, SPOTIFY_COLLECTION_QUEUE_AHEAD - future_count)
+    if needed <= 0:
+        return
+
+    start_index = _spotify_collection_highest_known_index(collection_url, current_index) + 1
+
+    try:
+        new_items = await asyncio.to_thread(
+            get_spotify_collection_items,
+            collection_url,
+            max_items=needed,
+            start_index=start_index,
+        )
+    except Exception as e:
+        log.warning("[Spotify Collection] Could not fetch next track(s): %s", e)
+        return
+
+    if not new_items:
+        log.info("[Spotify Collection] No more tracks found after index %d", current_index)
+        return
+
+    added_by = str(item.get("added_by") or "Auto")
+    stream_category = str(item.get("stream_category") or USER_STREAMS_CATEGORY).strip() or USER_STREAMS_CATEGORY
+    queued = queue_spotify_collection_items(
+        new_items,
+        added_by=added_by,
+        stream_category=stream_category,
+        start_index=0,
+        collection_url=collection_url,
+        insert_after_same_collection=True,
+    )
+    if queued:
+        log.info("[Spotify Collection] Buffered %d more track(s)", len(queued))
+        await _update_panel_safe()
+
+
+def schedule_spotify_collection_buffer(item: Optional[Dict[str, Any]]) -> None:
+    if not isinstance(item, dict) or not item.get("spotify_collection_url"):
+        return
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = getattr(tv, "_loop", None)
+
+    if loop is None:
+        return
+
+    loop.create_task(_buffer_spotify_collection_from_item(dict(item)))
+
+
+def schedule_playlist_prefetch_window(item: Optional[Dict[str, Any]]) -> None:
+    """When a rolling playlist advances, the next buffered item becomes eligible
+    for prefetch. Reschedule the tiny visible window so item #3 can start
+    resolving after item #1 is popped from the queue.
+    """
+    if not isinstance(item, dict):
+        return
+
+    youtube_playlist_url = str(item.get("youtube_playlist_url") or "").strip()
+    if youtube_playlist_url:
+        same_playlist_items = [
+            queued_item for queued_item in play_queue
+            if isinstance(queued_item, dict) and _same_youtube_playlist(queued_item, youtube_playlist_url)
+        ]
+        for queued_item in same_playlist_items[:YOUTUBE_PLAYLIST_QUEUE_AHEAD]:
+            schedule_queue_stream_prefetch(queued_item)
+
+    spotify_collection_url = str(item.get("spotify_collection_url") or "").strip()
+    if spotify_collection_url:
+        same_collection_items = [
+            queued_item for queued_item in play_queue
+            if isinstance(queued_item, dict) and _same_spotify_collection(queued_item, spotify_collection_url)
+        ]
+        for queued_item in same_collection_items[:SPOTIFY_COLLECTION_QUEUE_AHEAD]:
+            schedule_queue_stream_prefetch(queued_item)
+
+
+def schedule_playlist_buffer(item: Optional[Dict[str, Any]]) -> None:
+    schedule_youtube_playlist_buffer(item)
+    schedule_spotify_collection_buffer(item)
+    schedule_playlist_prefetch_window(item)
 
 
 def _normalize_stream_item(item: dict) -> Optional[Dict[str, Any]]:
@@ -854,17 +1577,10 @@ def _get_queue_item_by_id(queue_id: str) -> Optional[Dict[str, Any]]:
 
 
 def _consume_prefetched_stream_data(item: Dict[str, Any]) -> Optional[Tuple[str, str, Optional[str], Dict[str, str]]]:
-    resolved_url = str(item.get("resolved_stream_url") or "").strip()
-    if not resolved_url:
-        return None
-
-    resolved_source_type = str(item.get("resolved_stream_source_type") or item.get("stream_source_type") or STREAM_SOURCE_DIRECT).strip().lower()
-    resolved_audio_url = str(item.get("resolved_audio_url") or "").strip() or None
-    metadata = item.get("resolved_stream_metadata")
-    if not isinstance(metadata, dict):
-        metadata = {}
-
-    return resolved_url, resolved_source_type, resolved_audio_url, dict(metadata)
+    return yt_tools.consume_prefetched_stream_data(
+        item,
+        default_source_type=STREAM_SOURCE_DIRECT,
+    )
 
 
 def _apply_prefetched_stream_result(queue_id: str, resolved: Tuple[str, str, Optional[str], Dict[str, str]]) -> bool:
@@ -872,25 +1588,11 @@ def _apply_prefetched_stream_result(queue_id: str, resolved: Tuple[str, str, Opt
     if item is None:
         return False
 
-    resolved_url, resolved_source_type, resolved_audio_url, metadata = resolved
-    item["resolved_stream_url"] = resolved_url
-    item["resolved_stream_source_type"] = resolved_source_type
-    if resolved_audio_url:
-        item["resolved_audio_url"] = resolved_audio_url
-    else:
-        item.pop("resolved_audio_url", None)
-    item["resolved_stream_metadata"] = dict(metadata or {})
-    item["prefetch_status"] = "ready"
+    if yt_tools.apply_prefetched_stream_result_to_item(item, resolved):
+        save_queue()
+        return True
 
-    title = str((metadata or {}).get("title") or "").strip()
-    uploader = str((metadata or {}).get("uploader") or "").strip()
-    if title:
-        item["stream_name"] = title[:100]
-    if uploader:
-        item["stream_category"] = uploader[:100]
-
-    save_queue()
-    return True
+    return False
 
 
 def _apply_prefetch_error(queue_id: str, error_text: str) -> bool:
@@ -898,102 +1600,30 @@ def _apply_prefetch_error(queue_id: str, error_text: str) -> bool:
     if item is None:
         return False
 
-    item["prefetch_status"] = "error"
-    item["prefetch_error"] = str(error_text or "Unknown yt-dlp error")[:500]
-    save_queue()
-    return True
+    if yt_tools.apply_prefetch_error_to_item(item, error_text):
+        save_queue()
+        return True
+
+    return False
 
 
 def _json_safe_lyrics_lines(lyrics: Any) -> List[Dict[str, Any]]:
-    if not isinstance(lyrics, list):
-        return []
-
-    result: List[Dict[str, Any]] = []
-    for line in lyrics:
-        if not isinstance(line, dict):
-            continue
-        try:
-            timestamp = float(line.get("timestamp", 0.0))
-        except Exception:
-            continue
-        text = str(line.get("text") or "").strip()
-        if text:
-            result.append({"timestamp": timestamp, "text": text})
-
-    result.sort(key=lambda item: float(item.get("timestamp", 0.0)))
-    return result
+    return spotify_tools.normalize_lyrics_lines(lyrics)
 
 
 def _consume_prefetched_spotify_data(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    source_type = str(item.get("stream_source_type") or "").strip().lower()
-    if source_type != STREAM_SOURCE_SPOTIFY:
-        return None
-
-    spotify_status = str(item.get("spotify_prefetch_status") or item.get("prefetch_status") or "").strip().lower()
-    metadata = item.get("resolved_spotify_metadata")
-    if not isinstance(metadata, dict):
-        metadata = {}
-
-    lyrics = _json_safe_lyrics_lines(item.get("prefetched_lyrics"))
-    album_art_url = str(item.get("prefetched_album_art_url") or "").strip()
-
-    if not metadata and not lyrics and not album_art_url and spotify_status not in {"ready", "no_lyrics"}:
-        return None
-
-    return {
-        "metadata": dict(metadata),
-        "lyrics": lyrics,
-        "album_art_url": album_art_url,
-        "lyrics_prefetched": spotify_status in {"ready", "no_lyrics"},
-        "status": spotify_status,
-    }
+    return spotify_tools.consume_prefetched_spotify_data(
+        item,
+        stream_source_spotify=STREAM_SOURCE_SPOTIFY,
+    )
 
 
 def _resolve_spotify_prefetch_data(original_url: str, fallback_name: str = "") -> Dict[str, Any]:
-    spotify_data: Dict[str, Any] = {}
-    try:
-        raw_spotify_data = spotify_tools.prepare_spotify_track(original_url)
-        if isinstance(raw_spotify_data, dict):
-            spotify_data = dict(raw_spotify_data)
-    except Exception as e:
-        log.warning("[Spotify Prefetch] Metadata failed for %s: %s", original_url, e)
-        spotify_data = {}
-
-    display_title = str(spotify_data.get("display_title") or fallback_name or "Spotify Track").strip() or "Spotify Track"
-    artists = str(spotify_data.get("artists") or "Spotify").strip() or "Spotify"
-
-    try:
-        duration_ms = int(spotify_data.get("duration_ms") or 0)
-    except Exception:
-        duration_ms = 0
-
-    safe_metadata: Dict[str, Any] = {
-        "display_title": display_title,
-        "artists": artists,
-        "duration_ms": duration_ms,
-        "open_url": str(spotify_data.get("open_url") or original_url).strip() or original_url,
-    }
-
-    lyrics: List[Dict[str, Any]] = []
-    if KARAOKE_ENABLED:
-        try:
-            lyrics = _json_safe_lyrics_lines(karaoke_lyrics.fetch_synced_lyrics(artists, display_title))
-        except Exception as e:
-            log.warning("[Spotify Prefetch] Lyrics failed for %s — %s: %s", artists, display_title, e)
-            lyrics = []
-
-    album_art_url = ""
-    try:
-        album_art_url = str(karaoke_lyrics.fetch_album_art_from_track_url(original_url) or "").strip()
-    except Exception as e:
-        log.warning("[Spotify Prefetch] Album art failed for %s: %s", original_url, e)
-        album_art_url = ""
-
-    return {
-        "metadata": safe_metadata,
-        "lyrics": lyrics,
-        "album_art_url": album_art_url,
-    }
+    return spotify_tools.prepare_spotify_prefetch_data(
+        original_url,
+        fallback_name,
+        karaoke_enabled=KARAOKE_ENABLED,
+    )
 
 
 def _apply_prefetched_spotify_result(queue_id: str, resolved: Dict[str, Any]) -> bool:
@@ -1001,34 +1631,11 @@ def _apply_prefetched_spotify_result(queue_id: str, resolved: Dict[str, Any]) ->
     if item is None:
         return False
 
-    metadata = resolved.get("metadata")
-    if not isinstance(metadata, dict):
-        metadata = {}
+    if spotify_tools.apply_prefetched_spotify_result_to_item(item, resolved):
+        save_queue()
+        return True
 
-    lyrics = _json_safe_lyrics_lines(resolved.get("lyrics"))
-    album_art_url = str(resolved.get("album_art_url") or "").strip()
-
-    item["resolved_spotify_metadata"] = dict(metadata)
-    item["prefetched_lyrics"] = lyrics
-    if album_art_url:
-        item["prefetched_album_art_url"] = album_art_url
-    else:
-        item.pop("prefetched_album_art_url", None)
-
-    item["spotify_prefetch_status"] = "ready" if lyrics else "no_lyrics"
-    item["prefetch_status"] = item["spotify_prefetch_status"]
-    item.pop("spotify_prefetch_error", None)
-    item.pop("prefetch_error", None)
-
-    title = str(metadata.get("display_title") or "").strip()
-    artists = str(metadata.get("artists") or "").strip()
-    if title:
-        item["stream_name"] = title[:100]
-    if artists:
-        item["stream_category"] = artists[:100]
-
-    save_queue()
-    return True
+    return False
 
 
 def _apply_spotify_prefetch_error(queue_id: str, error_text: str) -> bool:
@@ -1036,11 +1643,11 @@ def _apply_spotify_prefetch_error(queue_id: str, error_text: str) -> bool:
     if item is None:
         return False
 
-    item["spotify_prefetch_status"] = "error"
-    item["prefetch_status"] = "error"
-    item["spotify_prefetch_error"] = str(error_text or "Unknown Spotify prefetch error")[:500]
-    save_queue()
-    return True
+    if spotify_tools.apply_spotify_prefetch_error_to_item(item, error_text):
+        save_queue()
+        return True
+
+    return False
 
 
 async def _prefetch_queued_spotify(queue_id: str) -> None:
@@ -1108,11 +1715,39 @@ def schedule_queue_stream_prefetch(item: Optional[Dict[str, Any]]) -> None:
         return
 
     if source_type == STREAM_SOURCE_YOUTUBE:
+        playlist_url = str(item.get("youtube_playlist_url") or "").strip()
+        if playlist_url:
+            same_playlist_items = [
+                queued_item for queued_item in play_queue
+                if isinstance(queued_item, dict) and _same_youtube_playlist(queued_item, playlist_url)
+            ]
+            allowed_ids = {
+                str(queued_item.get("queue_id") or "")
+                for queued_item in same_playlist_items[:YOUTUBE_PLAYLIST_QUEUE_AHEAD]
+            }
+            if queue_id not in allowed_ids:
+                # Playlist items after the rolling buffer stay pending until the
+                # player advances and the buffer moves forward.
+                return
+
         if _consume_prefetched_stream_data(item) is not None:
             item["prefetch_status"] = "ready"
             save_queue()
             return
     elif source_type == STREAM_SOURCE_SPOTIFY:
+        collection_url = str(item.get("spotify_collection_url") or "").strip()
+        if collection_url:
+            same_collection_items = [
+                queued_item for queued_item in play_queue
+                if isinstance(queued_item, dict) and _same_spotify_collection(queued_item, collection_url)
+            ]
+            allowed_ids = {
+                str(queued_item.get("queue_id") or "")
+                for queued_item in same_collection_items[:SPOTIFY_COLLECTION_QUEUE_AHEAD]
+            }
+            if queue_id not in allowed_ids:
+                return
+
         spotify_status = str(item.get("spotify_prefetch_status") or item.get("prefetch_status") or "").strip().lower()
         spotify_prefetched = _consume_prefetched_spotify_data(item)
         if spotify_status in {"ready", "no_lyrics"} and spotify_prefetched is not None:
@@ -1153,6 +1788,7 @@ class TVPlayer:
         self.instance: Optional[vlc.Instance] = None
         self.player = None
         self.list_player = None
+        self._vlc_lock = threading.RLock()
         self.current_show: Optional[str] = None
         self.current_media_kind: str = MEDIA_KIND_SHOW
         self.current_stream_category: Optional[str] = None
@@ -1182,6 +1818,7 @@ class TVPlayer:
         self._restore_task: Optional[asyncio.Task] = None
         self._stream_started_at: float = 0.0
         self._ignore_stream_end_until: float = 0.0
+        self._stream_start_watchdog_task: Optional[Any] = None
         self._spotify_browser_info = None
         self._spotify_end_task: Optional[Any] = None
         self._spotify_duration_ms: int = 0
@@ -1240,6 +1877,7 @@ class TVPlayer:
         self._started_playback = False
         self._stream_started_at = 0.0
         self._ignore_stream_end_until = 0.0
+        self._cancel_stream_start_watchdog()
         self._spotify_duration_ms = 0
         self._spotify_started_at = 0.0
 
@@ -1251,8 +1889,9 @@ class TVPlayer:
             cancel_queue_prefetch_tasks()
 
         self._cancel_spotify_end_task()
+        self._cancel_stream_start_watchdog()
         self._stop_spotify_browser()
-        karaoke_lyrics.close_current_karaoke()
+        spotify_tools.close_current_karaoke()
         self._cancel_pending_ui_tasks()
 
         try:
@@ -1371,83 +2010,90 @@ class TVPlayer:
             p_em.event_attach(vlc.EventType.MediaPlayerMediaChanged, self._on_vlc_media_changed)
 
     def _recreate_player(self, stream_mode: bool = False) -> None:
-        volume = 70
-        try:
-            if self.player is not None:
-                current_volume = self.player.audio_get_volume()
-                if current_volume >= 0:
-                    volume = current_volume
-        except Exception:
-            pass
-
-        old_list_player = self.list_player
-        old_player = self.player
-        old_instance = self.instance
-
-        try:
-            if old_list_player is not None:
-                old_list_player.stop()
-        except Exception:
-            pass
-
-        try:
-            if old_player is not None:
-                old_player.stop()
-        except Exception:
-            pass
-
-        for obj in (old_list_player, old_player, old_instance):
+        with self._vlc_lock:
+            volume = 70
             try:
-                release = getattr(obj, "release", None)
-                if callable(release):
-                    release()
+                if self.player is not None:
+                    current_volume = self.player.audio_get_volume()
+                    if current_volume >= 0:
+                        volume = current_volume
             except Exception:
                 pass
 
-        self.instance = self._build_instance(stream_mode=stream_mode)
-        self.player = self.instance.media_player_new()
-        self.list_player = self.instance.media_list_player_new()
-        self.list_player.set_media_player(self.player)
-        self._wire_vlc_events()
+            old_list_player = self.list_player
+            old_player = self.player
+            old_instance = self.instance
 
-        try:
-            self.player.audio_set_volume(volume)
-        except Exception:
-            pass
+            self.player = None
+            self.list_player = None
+            self.instance = None
+
+            try:
+                if old_list_player is not None:
+                    old_list_player.stop()
+            except Exception:
+                pass
+
+            try:
+                if old_player is not None:
+                    old_player.stop()
+            except Exception:
+                pass
+
+            for obj in (old_list_player, old_player, old_instance):
+                try:
+                    release = getattr(obj, "release", None)
+                    if callable(release):
+                        release()
+                except Exception:
+                    pass
+
+            self.instance = self._build_instance(stream_mode=stream_mode)
+            self.player = self.instance.media_player_new()
+            self.list_player = self.instance.media_list_player_new()
+            self.list_player.set_media_player(self.player)
+            self._wire_vlc_events()
+
+            try:
+                self.player.audio_set_volume(volume)
+            except Exception:
+                pass
 
     def _release_vlc(self) -> None:
         self._stop_spotify_browser()
 
-        old_list_player = self.list_player
-        old_player = self.player
-        old_instance = self.instance
+        with self._vlc_lock:
+            old_list_player = self.list_player
+            old_player = self.player
+            old_instance = self.instance
 
-        try:
-            if old_list_player is not None:
-                old_list_player.stop()
-        except Exception:
-            pass
+            self.player = None
+            self.list_player = None
+            self.instance = None
 
-        try:
-            if old_player is not None:
-                old_player.stop()
-        except Exception:
-            pass
-
-        for obj in (old_list_player, old_player, old_instance):
             try:
-                release = getattr(obj, "release", None)
-                if callable(release):
-                    release()
+                if old_list_player is not None:
+                    old_list_player.stop()
             except Exception:
                 pass
 
-        self.player = None
-        self.list_player = None
-        self.instance = None
-        self._vlc_advanced = False
-        self._started_playback = False
-        log.debug("VLC instance released")
+            try:
+                if old_player is not None:
+                    old_player.stop()
+            except Exception:
+                pass
+
+            for obj in (old_list_player, old_player, old_instance):
+                try:
+                    release = getattr(obj, "release", None)
+                    if callable(release):
+                        release()
+                except Exception:
+                    pass
+
+            self._vlc_advanced = False
+            self._started_playback = False
+            log.debug("VLC instance released")
 
     def _ensure_vlc(self, stream_mode: bool = False) -> None:
         if self.instance is not None and self.player is not None and self.list_player is not None:
@@ -1480,6 +2126,7 @@ class TVPlayer:
 
     def _on_vlc_playing(self, event) -> None:
         self._started_playback = True
+        self._cancel_stream_start_watchdog()
         now = time.monotonic()
         if now - self._last_playing_evt_time >= 2.0:
             self._last_playing_evt_time = now
@@ -1602,6 +2249,8 @@ class TVPlayer:
                     spotify_prefetched,
                 )
 
+            schedule_playlist_buffer(item)
+
             played_name = self.current_stream_title or self.current_stream_name or stream_name
             played_category = self.current_stream_category or stream_category
             played_source_type = self.current_stream_source_type or source_type
@@ -1679,8 +2328,9 @@ class TVPlayer:
 
         was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
 
+        self._cancel_stream_start_watchdog()
         self._stop_spotify_browser()
-        karaoke_lyrics.close_current_karaoke(invalidate_pending=True)
+        spotify_tools.close_current_karaoke(invalidate_pending=True)
 
         try:
             async with player_lock:
@@ -1703,8 +2353,9 @@ class TVPlayer:
             return False
 
         was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
+        self._cancel_stream_start_watchdog()
         self._stop_spotify_browser()
-        karaoke_lyrics.close_current_karaoke(invalidate_pending=True)
+        spotify_tools.close_current_karaoke(invalidate_pending=True)
         if was_spotify_stream:
             self._ensure_vlc(stream_mode=False)
 
@@ -2021,6 +2672,7 @@ class TVPlayer:
         self.last_error = None
         self._vlc_advanced = False
         self._started_playback = False
+        self._cancel_stream_start_watchdog()
 
         try:
             try:
@@ -2114,6 +2766,69 @@ class TVPlayer:
         except RuntimeError:
             log.warning("Could not schedule Spotify auto-stop: no running event loop")
 
+    def _cancel_stream_start_watchdog(self) -> None:
+        task = self._stream_start_watchdog_task
+        if task is not None:
+            try:
+                if hasattr(task, "done") and not task.done():
+                    task.cancel()
+            except Exception:
+                pass
+        self._stream_start_watchdog_task = None
+
+    def _schedule_stream_start_watchdog(self, original_url: str, started_at: float) -> None:
+        self._cancel_stream_start_watchdog()
+        coro = self._watch_stream_startup(original_url, started_at)
+        if self._loop and self._loop.is_running():
+            self._stream_start_watchdog_task = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._stream_start_watchdog_task = loop.create_task(coro)
+        except RuntimeError:
+            log.warning("Could not schedule stream startup watchdog: no running event loop")
+
+    async def _watch_stream_startup(self, original_url: str, started_at: float) -> None:
+        await asyncio.sleep(STREAM_STARTUP_WATCHDOG_SECONDS)
+
+        if self.current_media_kind != MEDIA_KIND_STREAM:
+            return
+        if (self.current_stream_original_url or "") != original_url:
+            return
+        if abs((self._stream_started_at or 0.0) - started_at) > 0.25:
+            return
+        if self._started_playback:
+            return
+
+        try:
+            pos_ms = self.get_time_ms()
+        except Exception:
+            pos_ms = 0
+
+        if pos_ms and pos_ms >= STREAM_END_MIN_PROGRESS_MS:
+            self._started_playback = True
+            return
+
+        log.warning("[Stream] Startup watchdog: stream did not start within %.1fs: %s", STREAM_STARTUP_WATCHDOG_SECONDS, original_url)
+        self.last_error = "Stream did not start. Trying the next queued item if available."
+
+        try:
+            if self.player is not None:
+                self.player.stop()
+        except Exception:
+            pass
+
+        resume_previous = self.current_stream_source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}
+        if await self._play_next_queue_item(resume_previous=resume_previous):
+            try:
+                channel = await _get_tv_channel_safe()
+                await _repost_panel_safe(channel)
+            except Exception as e:
+                log.warning("Could not repost panel after startup watchdog recovery: %s", e)
+            return
+
+        await _update_panel_safe()
+
     def begin_stream_loading(
         self,
         category: str,
@@ -2121,6 +2836,7 @@ class TVPlayer:
         stream_url: str,
         source_type: str = "",
     ) -> None:
+        self._cancel_stream_start_watchdog()
         if self.current_media_kind == MEDIA_KIND_SHOW:
             self._capture_resume_from_current_show()
 
@@ -2168,6 +2884,7 @@ class TVPlayer:
         self.last_error = None
         self._vlc_advanced = False
         self._started_playback = False
+        self._cancel_stream_start_watchdog()
 
         try:
             normalized_source_type = str(source_type or "").strip().lower()
@@ -2182,45 +2899,27 @@ class TVPlayer:
             if normalized_source_type == STREAM_SOURCE_SPOTIFY:
                 self._release_vlc()
 
-                spotify_prefetched = spotify_prefetched if isinstance(spotify_prefetched, dict) else {}
+                spotify_playback_reference_started_at = time.monotonic()
+                spotify_playback = spotify_tools.prepare_spotify_playback(
+                    stream_url,
+                    fallback_name=stream_name or "Spotify Track",
+                    spotify_prefetched=spotify_prefetched if isinstance(spotify_prefetched, dict) else {},
+                    karaoke_enabled=KARAOKE_ENABLED,
+                    playback_reference_started_at=spotify_playback_reference_started_at,
+                )
 
-                # IMPORTANT: always go back through sptfy/sp.py for playback.
-                # Prefetch is only used for lyrics/art/cache data. It should never
-                # replace the real Spotify launch flow from sp.py.
-                spotify_data = spotify_tools.prepare_spotify_track(stream_url)
-                if not isinstance(spotify_data, dict):
-                    raise RuntimeError("sp.py did not return Spotify track data")
-
-                display_title = str(spotify_data.get("display_title") or stream_name or "Spotify Track").strip() or "Spotify Track"
-                artists = str(spotify_data.get("artists") or "Spotify").strip() or "Spotify"
+                display_title = str(spotify_playback.get("display_title") or stream_name or "Spotify Track").strip() or "Spotify Track"
+                artists = str(spotify_playback.get("artists") or "Spotify").strip() or "Spotify"
                 try:
-                    duration_ms = int(spotify_data.get("duration_ms", 0) or 0)
+                    duration_ms = int(spotify_playback.get("duration_ms") or 0)
                 except Exception:
                     duration_ms = 0
 
-                spotify_open_url = str(spotify_data.get("open_url") or "").strip()
+                spotify_open_url = str(spotify_playback.get("open_url") or "").strip()
                 if not spotify_open_url:
-                    raise RuntimeError("sp.py did not return a Spotify open_url")
+                    raise RuntimeError("sptfy_core.py did not return a Spotify open_url")
 
-                spotify_playback_reference_started_at = time.monotonic()
-
-                if KARAOKE_ENABLED:
-                    karaoke_lyrics.start_lyrics_display(
-                        artists,
-                        display_title,
-                        duration_ms,
-                        track_url=stream_url,
-                        prefetched_lyrics=spotify_prefetched.get("lyrics"),
-                        prefetched_album_art_url=spotify_prefetched.get("album_art_url"),
-                        lyrics_prefetched=bool(spotify_prefetched.get("lyrics_prefetched")),
-                        playback_reference_started_at=spotify_playback_reference_started_at,
-                    )
-
-                browser_info = spotify_tools.open_spotify_in_edge_minimized(
-                    spotify_open_url,
-                    auto_close_after_ms=0,
-                )
-                self._spotify_browser_info = browser_info
+                self._spotify_browser_info = spotify_playback.get("browser_info")
 
                 self.current_media_kind = MEDIA_KIND_STREAM
                 self.current_stream_category = artists
@@ -2241,12 +2940,12 @@ class TVPlayer:
                 self._stamp_nav()
                 self._schedule_spotify_auto_stop(stream_url, duration_ms)
 
-                log.info("Playing Spotify track through sp.py: %s — %s", artists, display_title)
+                log.info("Playing Spotify track through sptfy_core.py: %s — %s", artists, display_title)
                 save_state(self)
                 return
 
 
-            karaoke_lyrics.close_current_karaoke(invalidate_pending=True)
+            spotify_tools.close_current_karaoke(invalidate_pending=True)
 
             if prefetched is not None:
                 resolved_url, resolved_source_type, resolved_audio_url, stream_metadata = prefetched
@@ -2290,6 +2989,7 @@ class TVPlayer:
             self.current_stream_source_type = resolved_source_type
             self._stream_started_at = time.monotonic()
             self._ignore_stream_end_until = self._stream_started_at + STREAM_END_IGNORE_SECONDS
+            self._schedule_stream_start_watchdog(stream_url, self._stream_started_at)
             self.episodes = []
             self.current_index = 0
             self._stamp_nav()
@@ -2377,56 +3077,67 @@ class TVPlayer:
     def toggle_pause(self) -> None:
         if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
             return
-        if self.player is None:
-            return
-        self.player.pause()
+        with self._vlc_lock:
+            if self.player is None:
+                return
+            self.player.pause()
         save_state(self)
 
     def seek_relative(self, seconds: int) -> None:
         if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
             return
-        if self.player is None:
-            return
-        cur = self.player.get_time()
-        dur = self.player.get_length()
-        if cur < 0 or dur <= 0:
-            return
-        self.player.set_time(max(0, min(dur - 1000, cur + seconds * 1000)))
+        with self._vlc_lock:
+            if self.player is None:
+                return
+            cur = self.player.get_time()
+            dur = self.player.get_length()
+            if cur < 0 or dur <= 0:
+                return
+            self.player.set_time(max(0, min(dur - 1000, cur + seconds * 1000)))
 
     def set_volume(self, pct: int) -> None:
         if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
             return
-        if self.player is None:
-            return
         clamped = max(0, min(100, pct))
-        if clamped != self.get_volume():
-            self.player.audio_set_volume(clamped)
+        changed = False
+        with self._vlc_lock:
+            if self.player is None:
+                return
+            current = self.player.audio_get_volume()
+            current = current if current >= 0 else 70
+            if clamped != current:
+                self.player.audio_set_volume(clamped)
+                changed = True
+        if changed:
             save_state(self)
 
     def get_volume(self) -> int:
-        if self.player is None:
-            return 70
-        try:
-            vol = self.player.audio_get_volume()
-            return vol if vol >= 0 else 70
-        except Exception:
-            return 70
+        with self._vlc_lock:
+            if self.player is None:
+                return 70
+            try:
+                vol = self.player.audio_get_volume()
+                return vol if vol >= 0 else 70
+            except Exception:
+                return 70
 
     def get_state(self):
-        if self.list_player is None:
-            return vlc.State.Stopped
-        try:
-            return self.list_player.get_state()
-        except Exception:
-            return vlc.State.Stopped
+        with self._vlc_lock:
+            if self.list_player is None:
+                return vlc.State.Stopped
+            try:
+                return self.list_player.get_state()
+            except Exception:
+                return vlc.State.Stopped
 
     def is_paused(self) -> bool:
-        if self.player is None:
-            return False
-        try:
-            return self.player.get_state() == vlc.State.Paused
-        except Exception:
-            return False
+        with self._vlc_lock:
+            if self.player is None:
+                return False
+            try:
+                return self.player.get_state() == vlc.State.Paused
+            except Exception:
+                return False
 
     def get_current_ep_index(self) -> int:
         if self.current_media_kind == MEDIA_KIND_STREAM:
@@ -2453,22 +3164,26 @@ class TVPlayer:
             if self._spotify_duration_ms > 0:
                 return max(0, min(self._spotify_duration_ms, elapsed))
             return max(0, elapsed)
-        if self.player is None:
-            return 0
-        try:
-            return max(0, self.player.get_time())
-        except Exception:
-            return 0
+
+        with self._vlc_lock:
+            if self.player is None:
+                return 0
+            try:
+                return max(0, self.player.get_time())
+            except Exception:
+                return 0
 
     def get_length_ms(self) -> int:
         if self.current_media_kind == MEDIA_KIND_STREAM and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
             return max(0, self._spotify_duration_ms)
-        if self.player is None:
-            return 0
-        try:
-            return max(0, self.player.get_length())
-        except Exception:
-            return 0
+
+        with self._vlc_lock:
+            if self.player is None:
+                return 0
+            try:
+                return max(0, self.player.get_length())
+            except Exception:
+                return 0
 
     def get_actual_ep_index(self) -> int:
         if self.current_media_kind == MEDIA_KIND_STREAM:
