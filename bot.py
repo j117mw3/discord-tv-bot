@@ -709,7 +709,7 @@ async def _handle_browser_request(message: discord.Message, request_id: str, url
     if gf3:
         show = core.gf3_show.submission(message.content)
         if show is None:
-            core.tv.last_error = "GF3 requires a show token and title."
+            return
         else:
             await ui.submit_gf3_show(*show)
         await update_panel()

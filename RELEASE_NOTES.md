@@ -1,12 +1,9 @@
-# 9.1.0 - Goonflix GF3 whole-show playback
-
-### Added
-
-- Adds whole-show playback with server-side episode bookmarks and timestamp resume.
+# 9.1.1 - Goonflix GF3 server handoff
 
 ### Changed
 
-- Keeps GF3 disabled until the receiving server accepts the GF3 request contract.
+- Updates the GF3 server handoff and playback request flow.
+- Requires acceptance by the receiving server before GF3 can be activated.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.
