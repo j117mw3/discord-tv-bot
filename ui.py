@@ -1818,6 +1818,65 @@ class StreamAddChoiceView(View):
 
     @discord.ui.button(label="Play next", style=discord.ButtonStyle.primary, row=0)
     async def play_next(self, inter: discord.Interaction, btn: Button) -> None:
+        await inter.response.send_modal(
+            StreamSubmitModal(
+                force_queue=True,
+                play_next=True,
+                close_source_on_submit=True,
+                source_message=inter.message,
+            )
+        )
+
+    @discord.ui.button(label="Add to queue", style=discord.ButtonStyle.secondary, row=0)
+    async def add_to_queue(self, inter: discord.Interaction, btn: Button) -> None:
+        await inter.response.send_modal(
+            StreamSubmitModal(
+                force_queue=True,
+                close_source_on_submit=True,
+                source_message=inter.message,
+            )
+        )
+
+
+class QueueView(View):
+    def __init__(self) -> None:
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> "QueueView":
+        for item in self.children:
+            cid = getattr(item, "custom_id", None)
+            if cid in ("qv_playnext", "qv_clear"):
+                item.disabled = len(core.play_queue) == 0
+        return self
+
+    @discord.ui.button(
+        label="➕  Browse to Add",
+        style=discord.ButtonStyle.primary,
+        custom_id="qv_browse",
+        row=0,
+    )
+    async def browse_to_add(self, inter: discord.Interaction, btn: Button) -> None:
+        shows = core.get_shows()
+        if not shows:
+            await inter.response.send_message("No shows found!", ephemeral=True)
+            return
+
+        await _edit_component_message_safely(
+            inter,
+            action_name="queue browse to add",
+            embed=show_browser_embed(shows, 0, queue_mode=True),
+            view=ShowBrowserView(shows, 0, queue_mode=True),
+            attachments=[],
+        )
+
+    @discord.ui.button(
+        label="▶  Play Next Now",
+        style=discord.ButtonStyle.success,
+        custom_id="qv_playnext",
+        row=0,
+    )
+    async def play_next_now(self, inter: discord.Interaction, btn: Button) -> None:
         if not await _defer_component_interaction_safely(inter, "queue play next"):
             return
 
@@ -1827,6 +1886,7 @@ class StreamAddChoiceView(View):
                 action_name="queue play next empty",
                 embed=core.build_queue_embed(),
                 view=self._sync_buttons(),
+                attachments=[],
             )
             return
 
@@ -1850,6 +1910,7 @@ class StreamAddChoiceView(View):
                     color=COLOR_ERROR,
                 ),
                 view=self._sync_buttons(),
+                attachments=[],
             )
             return
 
@@ -1863,19 +1924,25 @@ class StreamAddChoiceView(View):
             core.play_queue.pop(0)
         core.save_queue()
 
-        if item.get("media_kind") == core.MEDIA_KIND_STREAM:
+        if isinstance(item, dict) and item.get("media_kind") == core.MEDIA_KIND_STREAM:
             desc = (
                 f"**{core.tv.current_stream_title or core.tv.current_stream_name or item.get('stream_name', 'Queued Stream')}**\n"
                 f"{core.tv.current_stream_category or item.get('stream_category', core.USER_STREAMS_CATEGORY)}\n\n"
                 f"{len(core.play_queue)} item(s) remaining."
             )
-        else:
-            q_show = item["show_name"]
-            q_ep = max(0, min(int(item.get("episode_index", 0)), len(core.get_shows().get(q_show, [])) - 1))
+        elif isinstance(item, dict):
+            q_show = str(item.get("show_name") or "Unknown Show")
+            episodes = core.get_shows().get(q_show, [])
+            try:
+                q_ep = max(0, min(int(item.get("episode_index", 0)), len(episodes) - 1)) if episodes else 0
+            except Exception:
+                q_ep = 0
             desc = (
-                f"**{q_show}**\nEp {q_ep + 1}: {item['episode_name']}\n\n"
+                f"**{q_show}**\nEp {q_ep + 1}: {item.get('episode_name', 'Unknown Episode')}\n\n"
                 f"{len(core.play_queue)} item(s) remaining."
             )
+        else:
+            desc = f"{len(core.play_queue)} item(s) remaining."
 
         await _edit_component_message_safely(
             inter,
@@ -1892,6 +1959,8 @@ class StreamAddChoiceView(View):
         if get_tv_channel is not None and repost_panel is not None:
             channel = await get_tv_channel()
             await repost_panel(channel)
+        elif update_panel is not None:
+            await update_panel()
 
     @discord.ui.button(
         label="🗑  Clear Queue",
@@ -1902,19 +1971,21 @@ class StreamAddChoiceView(View):
     async def clear_queue(self, inter: discord.Interaction, btn: Button) -> None:
         if not await _defer_component_interaction_safely(inter, "clear queue"):
             return
+
         clear_fn = getattr(core, "clear_queue", None)
         if callable(clear_fn):
             clear_fn(cancel_prefetch=True)
         else:
             core.play_queue.clear()
             core.save_queue()
+
         await _edit_component_message_safely(
             inter,
             action_name="clear queue",
             embed=core.build_queue_embed(),
             view=self._sync_buttons(),
+            attachments=[],
         )
-
 
 class ShowsMenu(Select):
     def __init__(self) -> None:
@@ -2573,7 +2644,7 @@ def show_browser_embed(
     if core.tv.current_show and not queue_mode:
         footer += "  ·  ▶ = current show"
     if not queue_mode:
-        footer += "  ·  Intro button: green = watch intros, red = skip intros/outros"
+        footer += "  ·  Intro/Outro buttons: green = watch, red = skip"
     e.set_footer(text=footer)
     return e
 
@@ -2706,14 +2777,19 @@ class ShowBrowserView(View):
         nav_row = 1
 
         if not queue_mode:
-            suggestions_btn = Button(label="💡 Suggestions", style=discord.ButtonStyle.secondary, row=nav_row)
+            suggestions_btn = Button(label="Suggestions", style=discord.ButtonStyle.secondary, row=nav_row)
             suggestions_btn.callback = self._open_suggestions
             self.add_item(suggestions_btn)
 
-            intro_style = discord.ButtonStyle.danger if getattr(core, "INTRODB_SKIP_ENABLED", False) else discord.ButtonStyle.success
+            intro_style = discord.ButtonStyle.danger if getattr(core, "INTRODB_SKIP_INTROS", False) else discord.ButtonStyle.success
             intro_btn = Button(label="Intro", style=intro_style, row=nav_row)
             intro_btn.callback = self._toggle_intro_skip
             self.add_item(intro_btn)
+
+            outro_style = discord.ButtonStyle.danger if getattr(core, "INTRODB_SKIP_OUTROS", False) else discord.ButtonStyle.success
+            outro_btn = Button(label="Outro", style=outro_style, row=nav_row)
+            outro_btn.callback = self._toggle_outro_skip
+            self.add_item(outro_btn)
         else:
             add_stream_btn = Button(label="➕ Add Stream", style=discord.ButtonStyle.primary, row=nav_row)
             add_stream_btn.callback = self._open_add_stream
@@ -2747,25 +2823,55 @@ class ShowBrowserView(View):
         if not await _defer_component_interaction_safely(inter, "toggle intro skip"):
             return
 
-        toggler = getattr(core, "toggle_introdb_skip_enabled", None)
+        toggler = getattr(core, "toggle_introdb_skip_intros", None)
         if callable(toggler):
             enabled = bool(toggler())
         else:
-            core.INTRODB_SKIP_ENABLED = not bool(getattr(core, "INTRODB_SKIP_ENABLED", False))
-            enabled = bool(core.INTRODB_SKIP_ENABLED)
+            core.INTRODB_SKIP_INTROS = not bool(getattr(core, "INTRODB_SKIP_INTROS", False))
+            core.INTRODB_SKIP_ENABLED = bool(getattr(core, "INTRODB_SKIP_INTROS", False)) or bool(getattr(core, "INTRODB_SKIP_OUTROS", False))
+            enabled = bool(core.INTRODB_SKIP_INTROS)
 
         shows = core.get_shows()
         if update_panel is not None:
             await update_panel()
 
         status = "Intro skips are ON" if enabled else "Intros will play normally"
-        color_note = "red = skipping" if enabled else "green = watching intros"
+        color_note = "red = skipping intros" if enabled else "green = watching intros"
         embed = show_browser_embed(shows, self.page, queue_mode=self.queue_mode)
         embed.add_field(name="Intro", value=f"**{status}**  ·  {color_note}", inline=False)
 
         await _edit_component_message_safely(
             inter,
             action_name="toggle intro skip",
+            embed=embed,
+            view=ShowBrowserView(shows, self.page, queue_mode=self.queue_mode),
+            attachments=[],
+        )
+
+    async def _toggle_outro_skip(self, inter: discord.Interaction) -> None:
+        if not await _defer_component_interaction_safely(inter, "toggle outro skip"):
+            return
+
+        toggler = getattr(core, "toggle_introdb_skip_outros", None)
+        if callable(toggler):
+            enabled = bool(toggler())
+        else:
+            core.INTRODB_SKIP_OUTROS = not bool(getattr(core, "INTRODB_SKIP_OUTROS", False))
+            core.INTRODB_SKIP_ENABLED = bool(getattr(core, "INTRODB_SKIP_INTROS", False)) or bool(getattr(core, "INTRODB_SKIP_OUTROS", False))
+            enabled = bool(core.INTRODB_SKIP_OUTROS)
+
+        shows = core.get_shows()
+        if update_panel is not None:
+            await update_panel()
+
+        status = "Outro skips are ON" if enabled else "Outros will play normally"
+        color_note = "red = skipping outros" if enabled else "green = watching outros"
+        embed = show_browser_embed(shows, self.page, queue_mode=self.queue_mode)
+        embed.add_field(name="Outro", value=f"**{status}**  ·  {color_note}", inline=False)
+
+        await _edit_component_message_safely(
+            inter,
+            action_name="toggle outro skip",
             embed=embed,
             view=ShowBrowserView(shows, self.page, queue_mode=self.queue_mode),
             attachments=[],

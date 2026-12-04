@@ -17,6 +17,9 @@ export VLC_LINUX_DISABLE_DIRECT_RENDERING="${VLC_LINUX_DISABLE_DIRECT_RENDERING:
 
 export TV_CHANNEL_ID="${TV_CHANNEL_ID:-}"
 
+
+export PATH="$HOME/.deno/bin:$PATH"
+
 if [ -z "${TV_BOT_TOKEN:-}" ]; then
   echo "[TV Bot] ERROR: TV_BOT_TOKEN is not set."
   echo "Set TV_BOT_TOKEN in the environment before running this script."

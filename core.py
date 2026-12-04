@@ -239,6 +239,8 @@ def save_state(player: "TVPlayer") -> None:
         "position_ms": pos_ms,
         "panel_hidden": PANEL_HIDDEN,
         "introdb_skip_enabled": bool(INTRODB_SKIP_ENABLED),
+        "introdb_skip_intros": bool(INTRODB_SKIP_INTROS),
+        "introdb_skip_outros": bool(INTRODB_SKIP_OUTROS),
         "stream_category": player.current_stream_category or "",
         "stream_name": player.current_stream_name or "",
         "stream_title": player.current_stream_title or "",
@@ -298,6 +300,14 @@ def load_state() -> dict:
 
     introdb_skip_enabled = raw.get("introdb_skip_enabled", INTRODB_SKIP_ENABLED)
     state["introdb_skip_enabled"] = bool(introdb_skip_enabled)
+
+    # Newer state files store intro/outro independently. Older state files only
+    # had one master toggle, so use that old value as the default for both
+    # buttons when the per-segment values do not exist yet.
+    introdb_skip_intros = raw.get("introdb_skip_intros", introdb_skip_enabled)
+    introdb_skip_outros = raw.get("introdb_skip_outros", introdb_skip_enabled)
+    state["introdb_skip_intros"] = bool(introdb_skip_intros)
+    state["introdb_skip_outros"] = bool(introdb_skip_outros)
 
     stream_category = raw.get("stream_category", "")
     state["stream_category"] = stream_category if isinstance(stream_category, str) else ""
@@ -3510,9 +3520,6 @@ class TVPlayer:
             "--avcodec-hw=none",
             "--no-video-title-show",
             "--no-snapshot-preview",
-            "--no-volume-save",
-            "--audio-replay-gain-mode=none",
-            "--audio-filter=mono",
         ]
 
         # Linux Mint/mini-PC fix:
@@ -3537,13 +3544,13 @@ class TVPlayer:
                 log.warning("Could not parse TV_BOT_EXTRA_VLC_OPTIONS: %s", e)
 
         if stream_mode:
+            # Keep the newer stream feature, but use the old/stable VLC timing behavior.
+            # Do NOT force clock-jitter/clock-synchro/drop-late/skip-frames here; those
+            # can make VLC/PipeWire/Discord capture renegotiate or resync audio, which
+            # sounds like volume ducking even when VLC's volume slider stays unchanged.
             options.extend([
                 "--network-caching=8000",
                 "--live-caching=8000",
-                "--clock-jitter=0",
-                "--clock-synchro=0",
-                "--drop-late-frames",
-                "--skip-frames",
             ])
 
         return vlc.Instance(*options)
@@ -3567,8 +3574,53 @@ class TVPlayer:
             p_em.event_attach(vlc.EventType.MediaPlayerMediaChanged, self._on_vlc_media_changed)
 
     def _recreate_player(self, stream_mode: bool = False) -> None:
+        """Ensure VLC exists without creating a fresh audio session every time.
+
+        Older stable builds kept one VLC instance/player alive. The newer bot
+        rebuilt VLC when switching between local videos and streams, which can
+        make PipeWire/PulseAudio/Discord capture treat playback as a brand-new
+        app stream. That sounds like a low-volume fade-in/ramp even when VLC's
+        own volume slider never moves.
+
+        So this function now only creates VLC when it is missing. For normal
+        media changes it stops the current item and reuses the same instance,
+        media player, and audio session. Set TV_VLC_FORCE_RECREATE=1 only for
+        troubleshooting if you intentionally want the old rebuild behavior.
+        """
         with self._vlc_lock:
             volume = max(0, min(100, int(getattr(self, "_target_volume", VLC_DEFAULT_VOLUME))))
+            force_recreate = os.getenv("TV_VLC_FORCE_RECREATE", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+            if (
+                not force_recreate
+                and self.instance is not None
+                and self.player is not None
+                and self.list_player is not None
+            ):
+                try:
+                    self.list_player.stop()
+                except Exception:
+                    pass
+                try:
+                    self.player.stop()
+                except Exception:
+                    pass
+
+                # When switching from a local media list to a direct/YouTube
+                # stream, clear the old list but keep the same media player.
+                if stream_mode:
+                    try:
+                        self.list_player.set_media_list(self.instance.media_list_new())
+                    except Exception:
+                        pass
+
+                # One normal set is fine. Do not repeatedly force volume during
+                # playback; the slider was not the source of the ramp/dip.
+                try:
+                    self.player.audio_set_volume(volume)
+                except Exception:
+                    pass
+                return
 
             old_list_player = self.list_player
             old_player = self.player
@@ -3707,7 +3759,9 @@ class TVPlayer:
         self._dispatch(_update_panel_safe())
 
     def _on_vlc_time_changed(self, event) -> None:
-        self._volume_guard_tick("playback")
+        # Old stable behavior: do not repeatedly re-apply VLC volume during playback.
+        # The VLC slider was not moving when the dip happened, so repeatedly forcing
+        # audio_set_volume() can make the output path worse without fixing the cause.
         now = time.monotonic()
         if now - self._last_panel_progress_update_time >= PANEL_PROGRESS_UPDATE_INTERVAL:
             self._last_panel_progress_update_time = now
@@ -3720,7 +3774,6 @@ class TVPlayer:
 
     def _on_vlc_playing(self, event) -> None:
         self._started_playback = True
-        self._apply_target_volume("playback start", force=True)
         self._cancel_stream_start_watchdog()
         now = time.monotonic()
         if now - self._last_playing_evt_time >= 2.0:
@@ -3728,7 +3781,6 @@ class TVPlayer:
             self._dispatch(_update_panel_safe())
 
     def _on_vlc_media_changed(self, event) -> None:
-        self._apply_target_volume("media change", force=True)
         self._dispatch(_update_panel_safe())
 
     async def _handle_auto_advance(self) -> None:
@@ -4321,7 +4373,6 @@ class TVPlayer:
                 media.add_option(":no-avcodec-dr")
                 media.add_option(":no-spu")
                 media.add_option(":no-sub-autodetect-file")
-                media.add_option(":audio-replay-gain-mode=none")
                 media_list.add_media(media)
 
             self.list_player.set_media_list(media_list)
@@ -4698,11 +4749,12 @@ class TVPlayer:
             media.add_option(":no-avcodec-dr")
             media.add_option(":no-spu")
             media.add_option(":no-sub-autodetect-file")
-            media.add_option(":clock-jitter=0")
-            media.add_option(":clock-synchro=0")
-            media.add_option(":audio-replay-gain-mode=none")
 
             if resolved_audio_url:
+                # Keep separate YouTube audio only when yt-dlp returns it. This preserves
+                # current YouTube quality support. If dips continue only on YouTube after
+                # this VLC rollback, the next safe change is to make yt.py prefer a single
+                # combined stream before using input-slave.
                 media.add_option(f":input-slave={resolved_audio_url}")
 
             self.player.set_media(media)
@@ -4969,28 +5021,99 @@ class TVPlayer:
 tv = TVPlayer()
 
 
-def set_introdb_skip_enabled(enabled: bool) -> bool:
-    """Turn TheIntroDB show auto-skip on/off at runtime and restart the monitor safely."""
-    global INTRODB_SKIP_ENABLED
+def _introdb_any_segment_enabled() -> bool:
+    return any(
+        bool(value)
+        for value in (
+            INTRODB_SKIP_INTROS,
+            INTRODB_SKIP_OUTROS,
+            INTRODB_SKIP_RECAPS,
+            INTRODB_SKIP_PREVIEWS,
+        )
+    )
 
-    INTRODB_SKIP_ENABLED = bool(enabled)
 
+def _refresh_introdb_skip_monitor_after_toggle(save: bool = True) -> None:
+    """Restart or stop the show auto-skip monitor after a runtime setting changes."""
     try:
-        if INTRODB_SKIP_ENABLED:
+        if INTRODB_SKIP_ENABLED and _introdb_any_segment_enabled():
             tv._restart_introdb_skip_monitor()
         else:
             tv._cancel_introdb_skip_monitor()
     except Exception as e:
         log.debug("Could not refresh TheIntroDB skip monitor after toggle: %s", e)
 
-    try:
-        save_state(tv)
-    except Exception:
-        pass
+    if save:
+        try:
+            save_state(tv)
+        except Exception:
+            pass
 
+
+def set_introdb_skip_enabled(enabled: bool) -> bool:
+    """Legacy master switch for TheIntroDB show auto-skip.
+
+    The UI now controls intro and outro independently, but older callers still
+    expect this one switch to turn both of those common skip types on/off.
+    """
+    global INTRODB_SKIP_ENABLED, INTRODB_SKIP_INTROS, INTRODB_SKIP_OUTROS
+
+    enabled = bool(enabled)
+    INTRODB_SKIP_INTROS = enabled
+    INTRODB_SKIP_OUTROS = enabled
+    INTRODB_SKIP_ENABLED = _introdb_any_segment_enabled()
+    _refresh_introdb_skip_monitor_after_toggle()
     return INTRODB_SKIP_ENABLED
 
 
 def toggle_introdb_skip_enabled() -> bool:
-    """Toggle TheIntroDB show auto-skip and return the new enabled state."""
+    """Toggle TheIntroDB show auto-skip and return the new master enabled state."""
     return set_introdb_skip_enabled(not bool(INTRODB_SKIP_ENABLED))
+
+
+def set_introdb_skip_intros(enabled: bool) -> bool:
+    """Turn only intro skipping on/off and return the new intro setting."""
+    global INTRODB_SKIP_ENABLED, INTRODB_SKIP_INTROS
+
+    INTRODB_SKIP_INTROS = bool(enabled)
+    INTRODB_SKIP_ENABLED = _introdb_any_segment_enabled()
+    _refresh_introdb_skip_monitor_after_toggle()
+    return INTRODB_SKIP_INTROS
+
+
+def toggle_introdb_skip_intros() -> bool:
+    """Toggle only intro skipping and return the new intro setting."""
+    return set_introdb_skip_intros(not bool(INTRODB_SKIP_INTROS))
+
+
+def set_introdb_skip_outros(enabled: bool) -> bool:
+    """Turn only outro/credits skipping on/off and return the new outro setting."""
+    global INTRODB_SKIP_ENABLED, INTRODB_SKIP_OUTROS
+
+    INTRODB_SKIP_OUTROS = bool(enabled)
+    INTRODB_SKIP_ENABLED = _introdb_any_segment_enabled()
+    _refresh_introdb_skip_monitor_after_toggle()
+    return INTRODB_SKIP_OUTROS
+
+
+def toggle_introdb_skip_outros() -> bool:
+    """Toggle only outro/credits skipping and return the new outro setting."""
+    return set_introdb_skip_outros(not bool(INTRODB_SKIP_OUTROS))
+
+
+def apply_introdb_skip_state(state: dict) -> None:
+    """Apply saved IntroDB skip settings without relying on the old master-only flag."""
+    global INTRODB_SKIP_ENABLED, INTRODB_SKIP_INTROS, INTRODB_SKIP_OUTROS
+
+    if not isinstance(state, dict):
+        return
+
+    if "introdb_skip_intros" in state:
+        INTRODB_SKIP_INTROS = bool(state.get("introdb_skip_intros"))
+    if "introdb_skip_outros" in state:
+        INTRODB_SKIP_OUTROS = bool(state.get("introdb_skip_outros"))
+
+    # Per-segment settings are now the source of truth. The master flag stays
+    # enabled only when at least one supported segment type is enabled.
+    INTRODB_SKIP_ENABLED = _introdb_any_segment_enabled()
+    _refresh_introdb_skip_monitor_after_toggle(save=False)

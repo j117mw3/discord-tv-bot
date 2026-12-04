@@ -11,6 +11,7 @@ Only TV episodes are supported here. Movies, YouTube, Spotify, and direct stream
 are deliberately ignored by core.py before this module is called.
 """
 
+import difflib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ THEINTRODB_API_KEY = os.getenv("THEINTRODB_API_KEY", "").strip()
 
 IDS_FILE = os.getenv("TV_INTRODB_IDS_FILE", "introdb_show_ids.json")
 SHOW_ID_CACHE_FILE = os.getenv("TV_INTRODB_SHOW_ID_CACHE_FILE", "introdb_show_id_cache.json")
+TVMAZE_EPISODE_CACHE_FILE = os.getenv("TV_INTRODB_TVMAZE_EPISODE_CACHE_FILE", "introdb_tvmaze_episode_cache.json")
 SEGMENT_CACHE_FILE = os.getenv("TV_INTRODB_SEGMENT_CACHE_FILE", "introdb_segments_cache.json")
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("TV_INTRODB_TIMEOUT_SECONDS", "8") or 8)
 
@@ -74,6 +76,23 @@ def _clean_title_key(value: str) -> str:
     text = re.sub(r"\b(?:2160p|1440p|1080p|720p|480p|360p|web[- ]?dl|webrip|bluray|hdtv|x26[45]|hevc|aac)\b.*$", "", text, flags=re.I)
     text = re.sub(r"[^a-z0-9]+", " ", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _clean_title_key_variants(value: str) -> set[str]:
+    """Return match keys with and without harmless year clutter.
+
+    Folder names often include a release/remake year, e.g.
+    ``The Amazing World of Gumball (2011)``. Manual ID files and metadata caches
+    may store the same show as ``The Amazing World of Gumball``. Check both so
+    IntroDB matching does not fail just because one side kept the year.
+    """
+    raw = str(value or "").strip()
+    variants = {raw}
+    variants.add(re.sub(r"\((?:19|20)\d{2}\)", " ", raw))
+    variants.add(re.sub(r"\b(?:19|20)\d{2}\b", " ", raw))
+
+    result = {_clean_title_key(item) for item in variants}
+    return {item for item in result if item}
 
 
 def _request_json(url: str) -> Tuple[int, Any]:
@@ -144,6 +163,12 @@ def _normalize_ids(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return result
 
+    for key in ("tvmaze_id", "tvmazeId", "tvmaze", "maze_id", "id"):
+        value = _coerce_int(raw.get(key))
+        if value:
+            result["tvmaze_id"] = value
+            break
+
     # Direct fields.
     for key in ("tmdb_id", "tmdbId", "tmdb", "themoviedb", "theMovieDb"):
         value = _coerce_int(raw.get(key))
@@ -195,19 +220,20 @@ def _lookup_manual_ids(show_name: str) -> Dict[str, Any]:
     if not isinstance(manual, dict):
         return {}
 
-    wanted = _clean_title_key(show_name)
+    wanted_keys = _clean_title_key_variants(show_name)
     for key, value in manual.items():
-        if _clean_title_key(str(key)) == wanted:
-            ids = _normalize_ids(value)
-            if ids:
-                ids.setdefault("matched_name", str(key))
-                ids.setdefault("source", "manual")
-                return ids
+        if not (_clean_title_key_variants(str(key)) & wanted_keys):
+            continue
+        ids = _normalize_ids(value)
+        if ids:
+            ids.setdefault("matched_name", str(key))
+            ids.setdefault("source", "manual")
+            return ids
     return {}
 
 
 def _lookup_metadata_cache_ids(show_name: str) -> Dict[str, Any]:
-    wanted = _clean_title_key(show_name)
+    wanted_keys = _clean_title_key_variants(show_name)
     candidates = [
         "show_metadata_cache.json",
         "tvmaze_metadata_cache.json",
@@ -221,7 +247,7 @@ def _lookup_metadata_cache_ids(show_name: str) -> Dict[str, Any]:
 
         # Common shape: {"Show Name": {metadata...}}
         for key, value in raw.items():
-            if _clean_title_key(str(key)) != wanted:
+            if not (_clean_title_key_variants(str(key)) & wanted_keys):
                 continue
             ids = _normalize_ids(value)
             if ids:
@@ -238,7 +264,7 @@ def _lookup_metadata_cache_ids(show_name: str) -> Dict[str, Any]:
                 if not isinstance(item, dict):
                     continue
                 item_name = str(item.get("name") or item.get("title") or "")
-                if _clean_title_key(item_name) != wanted:
+                if not (_clean_title_key_variants(item_name) & wanted_keys):
                     continue
                 ids = _normalize_ids(item)
                 if ids:
@@ -257,6 +283,7 @@ def _lookup_tvmaze_ids(show_name: str) -> Dict[str, Any]:
 
     externals = body.get("externals") if isinstance(body.get("externals"), dict) else {}
     ids = _normalize_ids({
+        "id": body.get("id"),
         "name": body.get("name"),
         "externals": externals,
         "source": "tvmaze",
@@ -307,13 +334,18 @@ def get_show_ids(show_name: str) -> Dict[str, Any]:
 
 
 def _parse_sxe(text: str) -> Optional[Tuple[int, int, str]]:
+    normalized = str(text or "").replace("\\", "/")
     patterns = [
+        # S03E02, S03.E02, S03 - E02, S03E02E03
         (r"\bs\s*0*(\d{1,3})\s*[._\- ]*e\s*0*(\d{1,4})\b", "sxxeyy"),
-        (r"\bseason\s*0*(\d{1,3})\D{0,12}episode\s*0*(\d{1,4})\b", "season_episode"),
+        # Curb Your Enthusiasm Season 2 Episode 01 - The Car Salesman
+        (r"\bseason\s*0*(\d{1,3})\D{0,20}episode\s*0*(\d{1,4})\b", "season_episode"),
+        (r"\bseason\s*0*(\d{1,3})\D{0,20}ep\.?\s*0*(\d{1,4})\b", "season_ep"),
+        # 3x02 / 03x002
         (r"\b0*(\d{1,3})\s*x\s*0*(\d{1,4})\b", "1x02"),
     ]
     for pattern, method in patterns:
-        match = re.search(pattern, text, flags=re.I)
+        match = re.search(pattern, normalized, flags=re.I)
         if not match:
             continue
         season = _coerce_int(match.group(1))
@@ -323,8 +355,22 @@ def _parse_sxe(text: str) -> Optional[Tuple[int, int, str]]:
     return None
 
 
+def _path_parts_for_matching(path: Path) -> List[str]:
+    # Path.parts on Linux does not split Windows-style backslash paths, so split
+    # manually. This makes paths like X:\Shows\Name\Season 4\S04E01.mkv parse
+    # correctly even when the bot is running on Linux.
+    raw = str(path or "").replace("\\", "/")
+    return [part for part in raw.split("/") if part]
+
+
+def _filename_stem_for_matching(path: Path) -> str:
+    parts = _path_parts_for_matching(path)
+    filename = parts[-1] if parts else str(path or "")
+    return Path(filename).stem
+
+
 def _season_from_path_parts(path: Path) -> Optional[int]:
-    for part in reversed(path.parts[:-1]):
+    for part in reversed(_path_parts_for_matching(path)[:-1]):
         cleaned = str(part or "").replace("_", " ").replace(".", " ")
         match = re.search(r"\b(?:season|series)\s*0*(\d{1,3})\b", cleaned, flags=re.I)
         if match:
@@ -335,16 +381,250 @@ def _season_from_path_parts(path: Path) -> Optional[int]:
     return None
 
 
+def _strip_release_junk(value: str) -> str:
+    text = str(value or "")
+    text = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", text)
+    # Remove parenthesized release/quality tags. A plain year is harmless for the
+    # title-key path and gets removed by title hint cleanup when needed.
+    text = re.sub(
+        r"\((?=[^)]*(?:\d{3,4}p|web[- ]?dl|webrip|bluray|brrip|hdtv|x26[45]|h\.?26[45]|hevc|eac3|aac|proper|repack|extended|uncut))[^)]*\)",
+        " ",
+        text,
+        flags=re.I,
+    )
+    text = text.replace("_", " ").replace(".", " ")
+    text = re.sub(
+        r"\b(?:2160p|1440p|1080p|720p|480p|360p|web[- ]?dl|webrip|bluray|brrip|hdtv|hdrip|x26[45]|h\.?26[45]|hevc|eac3|aac|6ch|5\.1|proper|repack|mnkyddl|tgx|galaxytv)\b.*$",
+        " ",
+        text,
+        flags=re.I,
+    )
+    return re.sub(r"\s+", " ", text).strip(" -–—:_")
+
+
 def _episode_marker_from_filename(path: Path) -> Optional[int]:
-    stem = path.stem.replace("_", " ").replace(".", " ")
+    candidates = _episode_number_candidates_from_filename(path)
+    return candidates[0][0] if candidates else None
+
+
+def _episode_number_candidates_from_filename(path: Path) -> List[Tuple[int, str]]:
+    """Return likely absolute/episode numbers from messy filenames.
+
+    This catches common loose names that do not have SxxEyy markers:
+    - Batman Beyond - 14 - Splicers   [DarkDream]
+    - 05 Snowblind
+    - Episode 01 - The Car Salesman
+    """
+    stem = _strip_release_junk(_filename_stem_for_matching(path))
+    candidates: List[Tuple[int, str]] = []
+
+    def add(value: Any, method: str) -> None:
+        number = _coerce_int(value)
+        if not number:
+            return
+        # Do not treat title years as episode numbers.
+        if 1900 <= number <= 2099:
+            return
+        if number > 2500:
+            return
+        item = (number, method)
+        if item not in candidates:
+            candidates.append(item)
+
     patterns = [
-        r"\b(?:episode|ep)\s*0*(\d{1,4})\b",
-        r"\be\s*0*(\d{1,4})\b",
+        (r"\b(?:episode|ep)\.?\s*0*(\d{1,4})\b", "episode_marker"),
+        (r"\be\s*0*(\d{1,4})\b", "e_marker"),
+        # Batman Beyond - 14 - Splicers
+        (r"(?:^|[-–—:])\s*0*(\d{1,4})\s*(?:[-–—:]|$)", "dash_number"),
+        # 05 Snowblind
+        (r"^\s*0*(\d{1,4})\b", "leading_number"),
     ]
-    for pattern in patterns:
-        match = re.search(pattern, stem, flags=re.I)
-        if match:
-            return _coerce_int(match.group(1))
+    for pattern, method in patterns:
+        for match in re.finditer(pattern, stem, flags=re.I):
+            add(match.group(1), method)
+
+    return candidates
+
+
+def _episode_title_hint_from_filename(path: Path, show_name: str = "") -> str:
+    text = _strip_release_junk(_filename_stem_for_matching(path))
+
+    # Remove the show name prefix when the file starts with it.
+    show_variants = [str(show_name or "").strip()]
+    show_no_year = re.sub(r"\((?:19|20)\d{2}\)", " ", show_variants[0]) if show_variants[0] else ""
+    if show_no_year and show_no_year not in show_variants:
+        show_variants.append(show_no_year)
+    for show in show_variants:
+        if not show:
+            continue
+        show_pattern = re.escape(show.strip())
+        show_pattern = re.sub(r"\\\s+", r"[ ._\-–—]+", show_pattern)
+        text = re.sub(rf"^\s*{show_pattern}\s*[-–—:_]*\s*", " ", text, flags=re.I)
+
+    # Remove explicit episode markers.
+    text = re.sub(r"\bs\s*0*\d{1,3}\s*[._\- ]*e\s*0*\d{1,4}(?:\s*e\s*0*\d{1,4})?\b", " ", text, flags=re.I)
+    text = re.sub(r"\bseason\s*0*\d{1,3}\D{0,20}(?:episode|ep\.?)\s*0*\d{1,4}\b", " ", text, flags=re.I)
+    text = re.sub(r"\b0*\d{1,3}\s*x\s*0*\d{1,4}\b", " ", text, flags=re.I)
+
+    # Remove loose absolute numbers at the start or between dashes.
+    text = re.sub(r"^\s*0*\d{1,4}\s*[-–—:_]*\s*", " ", text)
+    text = re.sub(r"^.*?[-–—:]\s*0*\d{1,4}\s*[-–—:]\s*", " ", text)
+
+    text = re.sub(r"\((?:19|20)\d{2}\)", " ", text)
+    text = re.sub(r"\b(?:19|20)\d{2}\b", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -–—:_")
+    return text[:120]
+
+
+def _simple_title_key(value: str) -> str:
+    text = str(value or "").lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _title_similarity(left: str, right: str) -> float:
+    left_key = _simple_title_key(left)
+    right_key = _simple_title_key(right)
+    if not left_key or not right_key:
+        return 0.0
+    if left_key == right_key:
+        return 1.0
+
+    left_tokens = set(left_key.split())
+    right_tokens = set(right_key.split())
+    token_score = 0.0
+    if left_tokens and right_tokens:
+        token_score = len(left_tokens & right_tokens) / max(1, len(left_tokens | right_tokens))
+
+    ratio = difflib.SequenceMatcher(None, left_key, right_key).ratio()
+    return max(token_score, ratio)
+
+
+def _lookup_tvmaze_episode_rows(show_name: str) -> List[Dict[str, Any]]:
+    show_name = str(show_name or "").strip()
+    if not show_name:
+        return []
+
+    cache_key = _clean_title_key(show_name)
+    with _CACHE_LOCK:
+        cache = _read_json_file(TVMAZE_EPISODE_CACHE_FILE, {})
+        cached = cache.get(cache_key) if isinstance(cache, dict) else None
+        if isinstance(cached, dict):
+            fetched_at = float(cached.get("fetched_at") or 0.0)
+            rows = cached.get("episodes")
+            if isinstance(rows, list) and _now() - fetched_at < SHOW_ID_CACHE_SECONDS:
+                return [dict(row) for row in rows if isinstance(row, dict)]
+
+    query = urllib.parse.urlencode({"q": show_name, "embed": "episodes"})
+    url = f"{TVMAZE_API_BASE}/singlesearch/shows?{query}"
+    status, body = _request_json(url)
+    if status < 200 or status >= 300 or not isinstance(body, dict):
+        return []
+
+    embedded = body.get("_embedded") if isinstance(body.get("_embedded"), dict) else {}
+    raw_episodes = embedded.get("episodes") if isinstance(embedded.get("episodes"), list) else []
+
+    rows: List[Dict[str, Any]] = []
+    for item in raw_episodes:
+        if not isinstance(item, dict):
+            continue
+        season = _coerce_int(item.get("season"))
+        episode = _coerce_int(item.get("number"))
+        if not season or not episode or season <= 0:
+            continue
+        rows.append(
+            {
+                "absolute": len(rows) + 1,
+                "season": season,
+                "episode": episode,
+                "title": str(item.get("name") or "").strip(),
+                "airdate": str(item.get("airdate") or "").strip(),
+                "tvmaze_id": _coerce_int(item.get("id")) or 0,
+            }
+        )
+
+    with _CACHE_LOCK:
+        cache = _read_json_file(TVMAZE_EPISODE_CACHE_FILE, {})
+        if not isinstance(cache, dict):
+            cache = {}
+        cache[cache_key] = {
+            "show_name": show_name,
+            "tvmaze_id": _coerce_int(body.get("id")) or 0,
+            "matched_name": str(body.get("name") or "").strip(),
+            "episodes": rows,
+            "fetched_at": _now(),
+        }
+        _write_json_file(TVMAZE_EPISODE_CACHE_FILE, cache)
+
+    return rows
+
+
+def _map_absolute_episode_via_tvmaze(
+    show_name: str,
+    absolute_episode: Optional[int],
+    title_hint: str = "",
+) -> Optional[Dict[str, Any]]:
+    rows = _lookup_tvmaze_episode_rows(show_name)
+    if not rows:
+        return None
+
+    best: Optional[Dict[str, Any]] = None
+    best_score = 0.0
+    if title_hint:
+        for row in rows:
+            score = _title_similarity(title_hint, str(row.get("title") or ""))
+            if score > best_score:
+                best = row
+                best_score = score
+
+        if best is not None and best_score >= 0.72:
+            return {
+                "season": int(best["season"]),
+                "episode": int(best["episode"]),
+                "method": "tvmaze_title_match",
+                "title_hint": title_hint,
+                "matched_title": best.get("title") or "",
+                "title_score": round(best_score, 3),
+                "absolute_episode": int(best.get("absolute") or 0),
+            }
+
+    if absolute_episode and 1 <= int(absolute_episode) <= len(rows):
+        row = rows[int(absolute_episode) - 1]
+        row_score = _title_similarity(title_hint, str(row.get("title") or "")) if title_hint else 0.0
+        # If the absolute number points at a title that does not match but a
+        # different TVmaze episode does, trust the title. This helps with files
+        # that use DVD/order or absolute numbering mixed with episode names.
+        if title_hint and best is not None and best_score >= 0.55 and row_score < 0.35:
+            return {
+                "season": int(best["season"]),
+                "episode": int(best["episode"]),
+                "method": "tvmaze_title_match_loose",
+                "title_hint": title_hint,
+                "matched_title": best.get("title") or "",
+                "title_score": round(best_score, 3),
+                "absolute_episode": int(best.get("absolute") or 0),
+            }
+        return {
+            "season": int(row["season"]),
+            "episode": int(row["episode"]),
+            "method": "tvmaze_absolute_index",
+            "title_hint": title_hint,
+            "matched_title": row.get("title") or "",
+            "title_score": round(row_score, 3) if title_hint else 0,
+            "absolute_episode": int(absolute_episode),
+        }
+
+    if title_hint and best is not None and best_score >= 0.55:
+        return {
+            "season": int(best["season"]),
+            "episode": int(best["episode"]),
+            "method": "tvmaze_title_match_no_number",
+            "title_hint": title_hint,
+            "matched_title": best.get("title") or "",
+            "title_score": round(best_score, 3),
+            "absolute_episode": int(best.get("absolute") or 0),
+        }
+
     return None
 
 
@@ -383,7 +663,28 @@ def detect_episode_info(
         }
 
     season = _season_from_path_parts(path)
+    title_hint = _episode_title_hint_from_filename(path, show_name)
     if not season:
+        # No season folder or SxxEyy marker. Try to map loose/absolute filenames
+        # through TVmaze, e.g. "Batman Beyond - 14 - Splicers" or "05 Snowblind".
+        for absolute_episode, marker_method in _episode_number_candidates_from_filename(path):
+            mapped = _map_absolute_episode_via_tvmaze(show_name, absolute_episode, title_hint)
+            if mapped:
+                return {
+                    **mapped,
+                    "method": f"{mapped.get('method')}_{marker_method}",
+                    "show_name": show_name,
+                    "episode_path": str(path),
+                }
+
+        mapped = _map_absolute_episode_via_tvmaze(show_name, None, title_hint) if title_hint else None
+        if mapped:
+            return {
+                **mapped,
+                "show_name": show_name,
+                "episode_path": str(path),
+            }
+
         return None
 
     # Prefer ordinal inside the season group. This handles files named with
@@ -405,13 +706,14 @@ def detect_episode_info(
                 "episode_path": str(path),
             }
 
-    # Last resort: if the file itself says Episode 05, trust it once season is known.
-    ep_marker = _episode_marker_from_filename(path)
-    if ep_marker:
+    # Last resort inside a known season: if the file itself says Episode 05,
+    # or uses loose names like "05 Snowblind", trust it once season is known.
+    for ep_marker, marker_method in _episode_number_candidates_from_filename(path):
         return {
             "season": season,
             "episode": ep_marker,
-            "method": "season_folder_episode_marker",
+            "method": f"season_folder_{marker_method}",
+            "title_hint": title_hint,
             "show_name": show_name,
             "episode_path": str(path),
         }

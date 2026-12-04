@@ -491,7 +491,9 @@ async def on_ready() -> None:
     shows = core.get_shows()
 
     core.PANEL_HIDDEN = state.get("panel_hidden", False)
-    if "introdb_skip_enabled" in state:
+    if hasattr(core, "apply_introdb_skip_state"):
+        core.apply_introdb_skip_state(state)
+    elif "introdb_skip_enabled" in state:
         core.set_introdb_skip_enabled(bool(state.get("introdb_skip_enabled")))
 
     if state.get("media_kind", core.MEDIA_KIND_SHOW) == core.MEDIA_KIND_STREAM:

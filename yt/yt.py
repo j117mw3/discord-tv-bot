@@ -385,7 +385,12 @@ def _run_yt_dlp_with_cookie_fallback(
     # Fallback: cookies.txt if available
     cookies_file = _find_cookies_txt_file()
     if cookies_file:
-        cmd_cookie = _yt_dlp_command_base(use_android_vr=False) + ["--cookies", cookies_file] + yt_dlp_args
+        cmd_cookie = (
+            _yt_dlp_command_base(use_android_vr=False)
+            + ["-v", "--remote-components", "ejs:github"]
+            + ["--cookies", cookies_file]
+            + yt_dlp_args
+        )
         cookie_label = f"cookies.txt: {cookies_file}"
         log.info("yt-dlp %s attempt 2: using %s", purpose, cookie_label)
         try:

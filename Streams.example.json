@@ -1,0 +1,9 @@
+{
+  "Example Streams": [
+    {
+      "name": "Example HLS stream",
+      "source_type": "direct",
+      "url": "https://example.invalid/live.m3u8"
+    }
+  ]
+}

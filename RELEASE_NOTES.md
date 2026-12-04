@@ -1,25 +1,25 @@
-# Discord TV Bot 9.0.0
+# Discord TV Bot 9.0.1
 
-## Automatic intro and outro skipping with TheIntroDB
+## Independent intro/outro controls and better episode matching
 
-Version 9 adds episode matching and segment lookup through TheIntroDB, then monitors local playback and skips configured segments automatically.
+This patch makes the new 9.x segment system more practical and improves transitions between local shows and streams.
 
 ### Highlights
 
-- Match local show/season/episode names to external IDs using metadata, cached lookups, and fallbacks.
-- Fetch intro, recap, credits, and preview segments from TheIntroDB.
-- Cache positive and empty responses to reduce repeated API traffic.
-- Toggle automatic segment skipping from the Discord show browser.
-- Preserve the feature state in the normal bot state file.
-- Continue to support multiple local, mounted, and HTTP-backed libraries from 8.1.0.
+- Toggle intro and outro skipping independently; older master-toggle state is migrated automatically.
+- Improve show-name matching when one source includes a release year and the other does not.
+- Cache TVMaze episode data used as a matching fallback.
+- Keep the existing VLC player when switching media modes to avoid audible volume ramps and unstable transitions.
+- Restore queue browsing and Play Next behavior for stream items.
+- Improve TheIntroDB status text and controls in the show browser.
 
-### Breaking/upgrade notes
+### Upgrade notes
 
-- This folder was corrected from the old local name `9.0.1` to `9.0.0`; it is the first 9.x release.
-- Set `THEINTRODB_API_KEY` if your TheIntroDB access requires a key. The bot still plays normally when lookup is unavailable.
-- Automatic skips depend on accurate episode naming and database coverage; unmatched episodes are left untouched.
-- Back up your state JSON before moving from 8.x.
+- This folder was corrected from the old local name `9.0.2` to `9.0.1`.
+- Existing `introdb_skip_enabled` state migrates to both intro and outro settings on first load.
+- Review bundled example stream/library configuration before replacing your own files.
 
 ### Install and run
 
-Install with `python -m pip install -r requirements.txt`, copy `libraries.example.json` to `libraries.json`, set `TV_BOT_TOKEN`, `TV_CHANNEL_ID`, and any optional TheIntroDB variables, then run the appropriate launcher.
+Install with `python -m pip install -r requirements.txt`, set the required environment variables, then use `run_bot.bat` or `run_bot.sh`.
+
