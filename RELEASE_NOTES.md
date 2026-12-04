@@ -1,24 +1,20 @@
-# Discord TV Bot 7.2.1
+# Discord TV Bot 7.2.2
 
-## Safer YouTube playlists and Play Next
+## YouTube authentication cooldown fix
 
-This maintenance release reduces unnecessary yt-dlp work, preserves playlist metadata, and adds a true Play Next action without interrupting the current item.
+This patch prevents a successful Android VR yt-dlp attempt from incorrectly activating the authentication cooldown.
 
-### Highlights
+### Fixed
 
-- Save YouTube playlists in the dedicated `YT-Playlists` category with duplicate detection.
-- Choose Play Now, Play Next, or Add to Queue.
-- Preserve playlist and album ordering when moving items next.
-- Reuse playlist metadata during playback and cap YouTube selection at 1080p.
-- Resolve Spotify short links and improve early audio detection for lyrics.
-- Prevent playlist URLs from falling through as broken single-video requests.
-- Disable background YouTube URL prefetch by default to reduce authentication bursts.
+- Only real YouTube sign-in/authentication failures now start the cooldown.
+- Successful playlist and stream resolutions clear stale authentication errors.
+- Normal transient extraction failures no longer suppress later valid work unnecessarily.
 
 ### Upgrade notes
 
-- Compatible with 7.2.0 data files.
-- Existing saved streams remain valid; newly saved playlist URLs are normalized.
-- If YouTube requests sign-in, add your own Netscape-format `yt/cookies.txt` locally and keep it private.
+- Drop-in update for 7.2.1; no state migration is required.
+- This release intentionally does not bundle `Streams.json`, so your existing stream catalog is not overwritten.
+- Use only your own private `yt/cookies.txt` if cookie fallback is needed.
 
 ### Install and run
 
