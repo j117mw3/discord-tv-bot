@@ -1,9 +1,12 @@
-# 9.1.1 - Goonflix GF3 server handoff
+# 9.1.2 - Goonflix GF3 Next Episode
+
+### Added
+
+- Adds a Next Episode action to GF3 whole-show playback.
 
 ### Changed
 
-- Updates the GF3 server handoff and playback request flow.
-- Requires acceptance by the receiving server before GF3 can be activated.
+- Preserves server-side episode bookmarks when playback advances.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.

@@ -2920,6 +2920,12 @@ class MainControlView(View):
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
 
+        if session := core.tv.gf3_session:
+            token = session.playback
+            if await _defer_component_interaction_safely(inter, "Goonflix next episode"):
+                await core.tv.advance_gf3_episode(session, token)
+            return
+
         if core.tv.current_online_episode:
             await _defer_component_interaction_safely(inter, "online next")
             await core.tv.advance_online_episode(1)

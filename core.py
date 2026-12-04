@@ -5018,6 +5018,18 @@ class TVPlayer:
             await self.stop_everything(clear_queue_items=False)
         await _update_panel_safe()
 
+    async def advance_gf3_episode(self, session, expected_token):
+        if (session is not self.gf3_session or expected_token is None
+                or session.playback != expected_token or self._playback_token != expected_token):
+            return
+        # Claim this episode before awaiting the resolver. EndReached, a second
+        # click, and a startup error must share the same in-flight transition.
+        session.ready = False
+        session.playback = None
+        self._cancel_stream_start_watchdog()
+        episode = session.episode
+        await self._resolve_gf3(session, after=f'{episode["season"]}:{episode["episode"]}')
+
     async def _recover_gf3(self, session):
         if session.playback is None or session is not self.gf3_session:
             return
@@ -5480,10 +5492,7 @@ class TVPlayer:
                 session = self.gf3_session
                 if session is not None:
                     if session.playback == token and session.ready:
-                        ep = session.episode
-                        session.ready = False
-                        session.playback = None
-                        await self._resolve_gf3(session, f'{ep["season"]}:{ep["episode"]}')
+                        await self.advance_gf3_episode(session, token)
                     elif session.playback == token:
                         self.gf3_notice = f"{session.title}: ended before resume could be verified. Saved bookmark retained."
                         await self.finish_gf3(session)
