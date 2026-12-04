@@ -35,11 +35,58 @@ repost_lock: Optional[asyncio.Lock] = None
 # get_tv_channel = None
 # repost_panel = None
 # update_panel = None
+# is_current_panel_message = None
 #
 # This avoids circular imports.
 
 async def get_tv_channel():
     return bot.get_channel(core.TV_CHANNEL_ID) or await bot.fetch_channel(core.TV_CHANNEL_ID)
+
+
+def is_current_panel_message(message_id: int) -> bool:
+    return panel_message is not None and panel_message.id == message_id
+
+
+async def delete_panel_message(message: Optional[discord.Message]) -> None:
+    if not message:
+        return
+    try:
+        await message.delete()
+    except (discord.NotFound, discord.Forbidden):
+        pass
+    except discord.HTTPException as e:
+        core.log.warning("Could not delete panel message %s: %s", getattr(message, "id", "unknown"), e)
+
+
+async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, limit: int = 50) -> int:
+    deleted = 0
+
+    async for msg in channel.history(limit=limit):
+        if msg.author.id != bot.user.id:
+            continue
+
+        if not (
+            msg.embeds
+            and msg.embeds[0].title
+            and msg.embeds[0].title.startswith(core.PANEL_EMBED_TITLE_PREFIX)
+        ):
+            continue
+
+        if keep_message_id is not None and msg.id == keep_message_id:
+            continue
+
+        try:
+            await msg.delete()
+            deleted += 1
+        except (discord.Forbidden, discord.NotFound):
+            pass
+        except discord.HTTPException as e:
+            core.log.warning("Could not delete old panel %s: %s", msg.id, e)
+
+    if deleted:
+        core.log.info("Cleaned up %d old panel message(s)", deleted)
+
+    return deleted
 
 
 async def repost_panel(channel) -> None:
@@ -55,19 +102,20 @@ async def repost_panel(channel) -> None:
     async with repost_lock:
         old = panel_message
         panel_message = None
+        _panel_view = None
 
-        if old:
-            try:
-                await old.delete()
-            except (discord.NotFound, discord.Forbidden):
-                pass
+        await delete_panel_message(old)
 
-        _panel_view = ui.MainControlView()
         panel_message = await channel.send(
             embed=ui.build_embed(),
-            view=_panel_view.sync_state(),
+            view=ui.MainControlView().sync_state(),
             silent=True,
         )
+        _panel_view = panel_message.view if hasattr(panel_message, "view") else None
+        if _panel_view is None:
+            _panel_view = ui.MainControlView()
+
+        await cleanup_old_panels(channel, keep_message_id=panel_message.id, limit=25)
 
 
 async def update_panel() -> None:
@@ -115,6 +163,7 @@ def wire_modules() -> None:
     ui.get_tv_channel = get_tv_channel
     ui.repost_panel = repost_panel
     ui.update_panel = update_panel
+    ui.is_current_panel_message = is_current_panel_message
 
 
 # ─────────────────────────── WATCHDOG ──────────────────────────────────────
@@ -132,28 +181,6 @@ async def playback_watchdog() -> None:
 
 
 # ─────────────────────────── STARTUP CLEANUP ───────────────────────────────
-
-async def cleanup_old_panels(channel) -> None:
-    deleted = 0
-
-    async for msg in channel.history(limit=50):
-        if msg.author.id != bot.user.id:
-            continue
-
-        if (
-            msg.embeds
-            and msg.embeds[0].title
-            and msg.embeds[0].title.startswith(core.PANEL_EMBED_TITLE_PREFIX)
-        ):
-            try:
-                await msg.delete()
-                deleted += 1
-            except (discord.Forbidden, discord.NotFound):
-                pass
-
-    if deleted:
-        core.log.info("Cleaned up %d old panel message(s)", deleted)
-
 
 # ─────────────────────────── EVENTS ────────────────────────────────────────
 
@@ -226,15 +253,18 @@ async def on_ready() -> None:
 
 @bot.event
 async def on_message(message: discord.Message) -> None:
-    if message.author.bot:
+    # Only ignore our own messages to prevent infinite loops
+    if message.author.id == bot.user.id:
         return
 
     # Keep the control panel pinned to the bottom if people chat in the TV channel.
     if message.channel.id == core.TV_CHANNEL_ID:
+        core.log.info("Message in TV channel from %s, reposting panel", message.author.name)
         try:
             await repost_panel(message.channel)
+            core.log.info("Panel reposted successfully")
         except Exception as e:
-            core.log.warning("Could not repost panel after chat message: %s", e)
+            core.log.error("Could not repost panel after chat message: %s", e, exc_info=True)
 
 
 # Optional: if you want to log raw interaction failures more clearly.

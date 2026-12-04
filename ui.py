@@ -1,4 +1,3 @@
-# ui.py
 from __future__ import annotations
 
 import asyncio
@@ -19,6 +18,31 @@ import core
 get_tv_channel: Optional[Callable] = None
 repost_panel: Optional[Callable] = None
 update_panel: Optional[Callable] = None
+is_current_panel_message: Optional[Callable[[int], bool]] = None
+
+
+async def ensure_live_panel(inter: discord.Interaction) -> bool:
+    if is_current_panel_message is None:
+        return True
+
+    msg = inter.message
+    if msg is None:
+        return True
+
+    if is_current_panel_message(msg.id):
+        return True
+
+    notice = "That panel is old. Use the current panel at the bottom of the channel."
+
+    try:
+        if inter.response.is_done():
+            await inter.followup.send(notice, ephemeral=True)
+        else:
+            await inter.response.send_message(notice, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+    return False
 
 
 # ─────────────────────────── EMBED BUILDER ─────────────────────────────────
@@ -26,8 +50,14 @@ update_panel: Optional[Callable] = None
 MODE_LABELS = {
     core.SHUFFLE_OFF: "Normal",
     core.SHUFFLE_EPISODES: "Shuffle Episodes",
-    core.SHUFFLE_SHOWS: "Shuffle in Show",
+    core.SHUFFLE_SHOWS: "Random",
 }
+
+COLOR_BROWSE = 0x5865F2
+COLOR_QUEUE = 0x57F287
+COLOR_PAUSED = 0xF0A500
+COLOR_ERROR = 0xE74C3C
+COLOR_INFO = 0x2B2D31
 
 
 def build_embed() -> discord.Embed:
@@ -35,7 +65,7 @@ def build_embed() -> discord.Embed:
         e = discord.Embed(
             title=f"{core.PANEL_EMBED_TITLE_PREFIX}  TV Remote",
             description="Nothing playing — use the **Shows** menu to get started.",
-            color=0x2B2D31,
+            color=COLOR_INFO,
         )
         e.set_footer(text=core.library_stats())
         return e
@@ -55,11 +85,11 @@ def build_embed() -> discord.Embed:
     )
 
     if paused:
-        color = 0xF0A500
+        color = COLOR_PAUSED
     elif core.tv.shuffle_mode != core.SHUFFLE_OFF:
-        color = 0x57F287
+        color = COLOR_QUEUE
     else:
-        color = 0x5865F2
+        color = COLOR_BROWSE
 
     if len_ms > 0:
         bar = core.progress_bar(cur_ms, len_ms)
@@ -90,13 +120,14 @@ def build_embed() -> discord.Embed:
             inline=False,
         )
 
-
     if core.tv.last_error:
         e.add_field(name="⚠️ Error", value=core.tv.last_error[:200], inline=False)
 
     footer = core.library_stats()
-    if core.tv.shuffle_mode == core.SHUFFLE_SHOWS:
-        footer += "  ·  Random episode in show, then new show on end"
+    if core.tv.shuffle_mode == core.SHUFFLE_EPISODES:
+        footer += "  ·  Random episode in current show"
+    elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS:
+        footer += "  ·  Random show + random episode"
     e.set_footer(text=footer)
     return e
 
@@ -135,7 +166,7 @@ class SuggestionModal(discord.ui.Modal, title="Suggest a Show"):
                 embed=discord.Embed(
                     title="💡  New Show Suggestion",
                     description=f"**{name}**\nSuggested by {inter.user.display_name}",
-                    color=0xF0A500,
+                    color=COLOR_PAUSED,
                 ).set_footer(text="React ✅ to upvote  ·  React ❌ to downvote"),
                 silent=True,
             )
@@ -224,7 +255,7 @@ class QueueView(View):
                 embed=discord.Embed(
                     title="⚠️  Show Not Found",
                     description=f"**{q_show}** is no longer in the library.",
-                    color=0xE74C3C,
+                    color=COLOR_ERROR,
                 ),
                 view=self._sync_buttons(),
             )
@@ -248,7 +279,7 @@ class QueueView(View):
                     f"**{q_show}**\nEp {q_ep + 1}: {item['episode_name']}\n\n"
                     f"{len(core.play_queue)} item(s) remaining."
                 ),
-                color=0x57F287,
+                color=COLOR_QUEUE,
             ),
             view=None,
             attachments=[],
@@ -341,6 +372,9 @@ class ShowsMenu(Select):
         )
 
     async def callback(self, inter: discord.Interaction) -> None:
+        if not await ensure_live_panel(inter):
+            return
+
         choice = self.values[0]
 
         if choice == "browse":
@@ -381,7 +415,7 @@ class ShowsMenu(Select):
                 embed=discord.Embed(
                     title="🔀  Shuffle Mode Updated",
                     description=f"Now set to **{MODE_LABELS.get(core.tv.shuffle_mode, 'Normal')}****.**".replace("****", "**"),
-                    color=0x57F287,
+                    color=COLOR_QUEUE,
                 ),
                 ephemeral=True,
             )
@@ -399,7 +433,7 @@ class ShowsMenu(Select):
                 embed=discord.Embed(
                     title="🔄  Library Refreshed",
                     description=core.library_stats(),
-                    color=0x57F287,
+                    color=COLOR_QUEUE,
                 ),
                 ephemeral=True,
             )
@@ -432,7 +466,7 @@ class ShowsMenu(Select):
                 embed=discord.Embed(
                     title="🔉  Volume Updated",
                     description=f"Volume is now **{core.tv.get_volume()}%**.",
-                    color=0x57F287,
+                    color=COLOR_QUEUE,
                 ),
                 ephemeral=True,
             )
@@ -449,7 +483,7 @@ class ShowsMenu(Select):
                 embed=discord.Embed(
                     title="🔊  Volume Updated",
                     description=f"Volume is now **{core.tv.get_volume()}%**.",
-                    color=0x57F287,
+                    color=COLOR_QUEUE,
                 ),
                 ephemeral=True,
             )
@@ -460,7 +494,7 @@ class ShowsMenu(Select):
 
 class MainControlView(View):
     """
-    Row 0: ⏮ Prev Ep | ◀10s | ⏸/▶ Pause | 10s▶ | ⏭ Skip Ep
+    Row 0: ⏮ | ◀10s | ⏸/▶ Pause | 10s▶ | ⏭ 
     Row 1: Shows dropdown
     """
     def __init__(self) -> None:
@@ -473,10 +507,10 @@ class MainControlView(View):
 
             if cid == "tv_pause":
                 if core.tv.is_paused():
-                    item.label = "▶  Resume"
+                    item.label = "▶"
                     item.style = discord.ButtonStyle.success
                 else:
-                    item.label = "⏸  Pause"
+                    item.label = "⏸"
                     item.style = discord.ButtonStyle.primary
 
             elif cid == "shows_menu":
@@ -536,12 +570,15 @@ class MainControlView(View):
         return self
 
     @discord.ui.button(
-        label="⏮  Prev Ep",
+        label="⏮",
         style=discord.ButtonStyle.secondary,
         custom_id="tv_prev",
         row=0,
     )
     async def prev_ep(self, inter: discord.Interaction, btn: Button) -> None:
+        if not await ensure_live_panel(inter):
+            return
+
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
@@ -569,6 +606,9 @@ class MainControlView(View):
         row=0,
     )
     async def seek_back(self, inter: discord.Interaction, btn: Button) -> None:
+        if not await ensure_live_panel(inter):
+            return
+
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
@@ -582,6 +622,9 @@ class MainControlView(View):
         row=0,
     )
     async def pause_play(self, inter: discord.Interaction, btn: Button) -> None:
+        if not await ensure_live_panel(inter):
+            return
+
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
@@ -598,6 +641,9 @@ class MainControlView(View):
         row=0,
     )
     async def seek_fwd(self, inter: discord.Interaction, btn: Button) -> None:
+        if not await ensure_live_panel(inter):
+            return
+
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
@@ -605,17 +651,32 @@ class MainControlView(View):
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
 
     @discord.ui.button(
-        label="Skip Ep ⏭",
+        label="⏭",
         style=discord.ButtonStyle.secondary,
         custom_id="tv_skip",
         row=0,
     )
     async def next_ep(self, inter: discord.Interaction, btn: Button) -> None:
+        if not await ensure_live_panel(inter):
+            return
+
         if not core.tv.current_show:
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
 
         if core.tv.shuffle_mode == core.SHUFFLE_EPISODES:
+            async with core.player_lock:
+                episodes = core.get_shows().get(core.tv.current_show or "", core.tv.episodes)
+                ep_index = core.tv.pick_random_episode_in_current_show()
+                core.tv.load_show(core.tv.current_show, episodes, start_index=ep_index)
+                core.log_history(
+                    core.tv.current_show,
+                    episodes[ep_index].stem,
+                    ep_index,
+                    "auto:shuffle",
+                    user=inter.user.display_name,
+                )
+        elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS:
             async with core.player_lock:
                 show_name = core.tv.pick_shuffle_show()
                 if show_name:
@@ -629,17 +690,6 @@ class MainControlView(View):
                         "auto:shuffle",
                         user=inter.user.display_name,
                     )
-        elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS:
-            async with core.player_lock:
-                ep_index = core.tv.pick_random_episode_in_current_show()
-                core.tv.play_index(ep_index)
-                core.log_history(
-                    core.tv.current_show,
-                    core.tv.get_current_ep_name() or "",
-                    ep_index,
-                    "auto:shuffle",
-                    user=inter.user.display_name,
-                )
         else:
             async with core.player_lock:
                 core.tv.next_episode()
@@ -653,7 +703,6 @@ class MainControlView(View):
             )
 
         await inter.response.edit_message(embed=build_embed(), view=self.sync_state())
-
 
 
 # ─────────────────────────── SHOW BROWSER ──────────────────────────────────
@@ -677,20 +726,99 @@ def show_browser_embed(
     prefix = "📑" if queue_mode else "📺"
     title = f"{prefix}  Show Browser  ·  Page {page + 1} of {total_pg}"
     footer = (
-        f"{len(names)} shows in library — click a show to add to queue"
+        f"{len(names)} shows in library — select a show below to add to queue"
         if queue_mode else
-        f"{len(names)} shows in library — click a show to browse episodes"
+        f"{len(names)} shows in library — select a show below to browse episodes"
     )
 
     e = discord.Embed(
         title=title,
         description="\n".join(lines) if lines else "No shows found.",
-        color=0x5865F2,
+        color=COLOR_QUEUE if queue_mode else COLOR_BROWSE,
     )
     if core.tv.current_show and not queue_mode:
         footer += "  ·  ▶ = current show"
     e.set_footer(text=footer)
     return e
+
+
+class ShowSelect(Select):
+    def __init__(self, shows: dict[str, List[Path]], page: int, queue_mode: bool = False) -> None:
+        self.shows = shows
+        self.page = page
+        self.queue_mode = queue_mode
+
+        names = list(shows.keys())
+        start = page * core.SHOWS_PER_PAGE
+        end = min(start + core.SHOWS_PER_PAGE, len(names))
+        page_names = names[start:end]
+
+        options = []
+        for show_name in page_names[:25]:
+            ep_count = len(shows[show_name])
+            desc = f"{ep_count} episode{'s' if ep_count != 1 else ''}"
+            if core.tv.current_show == show_name and not queue_mode:
+                desc = f"Current show · {desc}"
+            options.append(
+                discord.SelectOption(
+                    label=show_name[:100],
+                    value=show_name,
+                    description=desc[:100],
+                    emoji="📑" if queue_mode else "📺",
+                )
+            )
+
+        placeholder = "Choose a show to add to queue..." if queue_mode else "Choose a show to browse..."
+        super().__init__(
+            placeholder=placeholder,
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, inter: discord.Interaction) -> None:
+        show_name = self.values[0]
+        shows = core.get_shows()
+        seasons, root_episodes = core.get_show_seasons(show_name)
+        art = core.find_show_art(show_name)
+
+        if seasons:
+            embed = season_browser_embed(
+                show_name,
+                seasons,
+                root_episodes,
+                queue_mode=self.queue_mode,
+            )
+            view = SeasonBrowserView(
+                show_name,
+                seasons,
+                root_episodes,
+                queue_mode=self.queue_mode,
+                return_page=self.page,
+            )
+        else:
+            episodes = shows[show_name]
+            embed = episode_browser_embed(
+                show_name,
+                episodes,
+                0,
+                queue_mode=self.queue_mode,
+            )
+            view = EpisodeBrowserView(
+                show_name,
+                episodes,
+                0,
+                queue_mode=self.queue_mode,
+                return_page=self.page,
+            )
+
+        if art:
+            f = discord.File(str(art), filename="poster.jpg")
+            embed.set_thumbnail(url="attachment://poster.jpg")
+            await inter.response.edit_message(embed=embed, view=view, attachments=[f])
+        else:
+            await inter.response.edit_message(embed=embed, view=view, attachments=[])
 
 
 class ShowBrowserView(View):
@@ -700,22 +828,13 @@ class ShowBrowserView(View):
         self.page = page
         self.queue_mode = queue_mode
 
+        if shows:
+            self.add_item(ShowSelect(shows, page, queue_mode=queue_mode))
+
         names = list(shows.keys())
         total_pg = max(1, (len(names) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
-        start = page * core.SHOWS_PER_PAGE
-        end = min(start + core.SHOWS_PER_PAGE, len(names))
 
-        for i, show_name in enumerate(names[start:end]):
-            row = i // 5
-            btn = Button(
-                label=show_name[:40],
-                style=discord.ButtonStyle.primary,
-                row=row,
-            )
-            btn.callback = self._make_show_cb(show_name)
-            self.add_item(btn)
-
-        nav_row = 4
+        nav_row = 1
         if page > 0:
             prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
             prev_btn.callback = self._make_page_cb(page - 1)
@@ -725,49 +844,6 @@ class ShowBrowserView(View):
             next_btn = Button(label="Next ➡", style=discord.ButtonStyle.secondary, row=nav_row)
             next_btn.callback = self._make_page_cb(page + 1)
             self.add_item(next_btn)
-
-    def _make_show_cb(self, show_name: str):
-        async def cb(inter: discord.Interaction) -> None:
-            shows = core.get_shows()
-            seasons, root_episodes = core.get_show_seasons(show_name)
-            art = core.find_show_art(show_name)
-
-            if seasons:
-                embed = season_browser_embed(
-                    show_name,
-                    seasons,
-                    root_episodes,
-                    queue_mode=self.queue_mode,
-                )
-                view = SeasonBrowserView(
-                    show_name,
-                    seasons,
-                    root_episodes,
-                    queue_mode=self.queue_mode,
-                )
-            else:
-                episodes = shows[show_name]
-                embed = episode_browser_embed(
-                    show_name,
-                    episodes,
-                    0,
-                    queue_mode=self.queue_mode,
-                )
-                view = EpisodeBrowserView(
-                    show_name,
-                    episodes,
-                    0,
-                    queue_mode=self.queue_mode,
-                )
-
-            if art:
-                f = discord.File(str(art), filename="poster.jpg")
-                embed.set_thumbnail(url="attachment://poster.jpg")
-                await inter.response.edit_message(embed=embed, view=view, attachments=[f])
-            else:
-                await inter.response.edit_message(embed=embed, view=view, attachments=[])
-
-        return cb
 
     def _make_page_cb(self, new_page: int):
         async def cb(inter: discord.Interaction) -> None:
@@ -802,9 +878,83 @@ def season_browser_embed(
 
     return discord.Embed(
         title=title,
-        description="\n".join(lines),
-        color=0x5865F2,
-    ).set_footer(text="Click a season to see its episodes")
+        description="\n".join(lines) if lines else "No seasons found.",
+        color=COLOR_QUEUE if queue_mode else COLOR_BROWSE,
+    ).set_footer(text="Select a season below to view its episodes")
+
+
+class SeasonSelect(Select):
+    def __init__(
+        self,
+        show_name: str,
+        seasons: List[core.SeasonEntry],
+        root_episodes: List[Path],
+        queue_mode: bool = False,
+        return_page: int = 0,
+    ) -> None:
+        self.show_name = show_name
+        self.seasons = seasons
+        self.root_episodes = root_episodes
+        self.queue_mode = queue_mode
+        self.return_page = return_page
+
+        options: List[discord.SelectOption] = []
+
+        if root_episodes:
+            options.append(
+                discord.SelectOption(
+                    label="Loose Episodes",
+                    value="root",
+                    description=f"{len(root_episodes)} episode{'s' if len(root_episodes) != 1 else ''}",
+                    emoji="📄",
+                )
+            )
+
+        for idx, (folder_name, eps) in enumerate(seasons):
+            options.append(
+                discord.SelectOption(
+                    label=folder_name[:100],
+                    value=f"season:{idx}",
+                    description=f"{len(eps)} episode{'s' if len(eps) != 1 else ''}",
+                    emoji="📁",
+                )
+            )
+
+        placeholder = "Choose a season..." if not queue_mode else "Choose a season to queue from..."
+        super().__init__(
+            placeholder=placeholder,
+            min_values=1,
+            max_values=1,
+            options=options[:25],
+            row=0,
+        )
+
+    async def callback(self, inter: discord.Interaction) -> None:
+        value = self.values[0]
+
+        if value == "root":
+            episodes = self.root_episodes
+        else:
+            idx = int(value.split(":", 1)[1])
+            episodes = self.seasons[idx][1]
+
+        art = core.find_show_art(self.show_name)
+        embed = episode_browser_embed(self.show_name, episodes, 0, queue_mode=self.queue_mode)
+        view = EpisodeBrowserView(
+            self.show_name,
+            episodes,
+            0,
+            season_context=(self.seasons, self.root_episodes),
+            queue_mode=self.queue_mode,
+            return_page=self.return_page,
+        )
+
+        if art:
+            f = discord.File(str(art), filename="poster.jpg")
+            embed.set_thumbnail(url="attachment://poster.jpg")
+            await inter.response.edit_message(embed=embed, view=view, attachments=[f])
+        else:
+            await inter.response.edit_message(embed=embed, view=view, attachments=[])
 
 
 class SeasonBrowserView(View):
@@ -814,61 +964,34 @@ class SeasonBrowserView(View):
         seasons: List[core.SeasonEntry],
         root_episodes: List[Path],
         queue_mode: bool = False,
+        return_page: int = 0,
     ) -> None:
         super().__init__(timeout=120)
         self.show_name = show_name
         self.seasons = seasons
         self.root_episodes = root_episodes
         self.queue_mode = queue_mode
+        self.return_page = return_page
 
-        items: List[Tuple[str, List[Path]]] = []
-        if root_episodes:
-            items.append(("📄 Loose Episodes", root_episodes))
-        for folder_name, eps in seasons:
-            items.append((f"📁 {folder_name}", eps))
+        self.add_item(
+            SeasonSelect(
+                show_name,
+                seasons,
+                root_episodes,
+                queue_mode=queue_mode,
+                return_page=return_page,
+            )
+        )
 
-        for i, (label, eps) in enumerate(items):
-            row = i // 5
-            if row > 3:
-                break
-            btn = Button(label=label[:40], style=discord.ButtonStyle.primary, row=row)
-            btn.callback = self._make_season_cb(eps)
-            self.add_item(btn)
-
-        back = Button(label="🔙 Shows", style=discord.ButtonStyle.secondary, row=4)
+        back = Button(label="🔙 Shows", style=discord.ButtonStyle.secondary, row=1)
         back.callback = self._back_to_shows
         self.add_item(back)
-
-    def _make_season_cb(self, episodes: List[Path]):
-        seasons = self.seasons
-        root_episodes = self.root_episodes
-        show_name = self.show_name
-        queue_mode = self.queue_mode
-
-        async def cb(inter: discord.Interaction) -> None:
-            art = core.find_show_art(show_name)
-            embed = episode_browser_embed(show_name, episodes, 0, queue_mode=queue_mode)
-            view = EpisodeBrowserView(
-                show_name,
-                episodes,
-                0,
-                season_context=(seasons, root_episodes),
-                queue_mode=queue_mode,
-            )
-            if art:
-                f = discord.File(str(art), filename="poster.jpg")
-                embed.set_thumbnail(url="attachment://poster.jpg")
-                await inter.response.edit_message(embed=embed, view=view, attachments=[f])
-            else:
-                await inter.response.edit_message(embed=embed, view=view, attachments=[])
-
-        return cb
 
     async def _back_to_shows(self, inter: discord.Interaction) -> None:
         shows = core.get_shows()
         await inter.response.edit_message(
-            embed=show_browser_embed(shows, 0, queue_mode=self.queue_mode),
-            view=ShowBrowserView(shows, 0, queue_mode=self.queue_mode),
+            embed=show_browser_embed(shows, self.return_page, queue_mode=self.queue_mode),
+            view=ShowBrowserView(shows, self.return_page, queue_mode=self.queue_mode),
             attachments=[],
         )
 
@@ -876,6 +999,43 @@ class SeasonBrowserView(View):
 # ─────────────────────────── EPISODE BROWSER ───────────────────────────────
 
 _SeasonContext = Optional[Tuple[List[core.SeasonEntry], List[Path]]]
+
+
+def _parse_episode_display_name(ep_name: str) -> tuple[str, str]:
+    name = ep_name.strip()
+    lower = name.lower()
+
+    season_num: Optional[int] = None
+    episode_num: Optional[int] = None
+
+    if "season " in lower and " episode " in lower:
+        try:
+            s_part = lower.split("season ", 1)[1]
+            season_num = int(s_part.split(" ", 1)[0])
+            e_part = lower.split("episode ", 1)[1]
+            episode_num = int(e_part.split(" ", 1)[0])
+        except Exception:
+            season_num = None
+            episode_num = None
+
+    pretty_prefix = ""
+    remaining = name
+
+    if season_num is not None and episode_num is not None:
+        s_marker = f"Season {season_num:02d}"
+        e_marker = f"Episode {episode_num:02d}"
+        pretty_prefix = f"S{season_num:02d}E{episode_num:02d}"
+
+        if s_marker in remaining and e_marker in remaining:
+            remaining = remaining.replace(s_marker, "", 1).strip()
+            remaining = remaining.replace(e_marker, "", 1).strip()
+
+        remaining = remaining.lstrip(" -–—")
+
+    if not remaining:
+        remaining = name
+
+    return pretty_prefix, remaining
 
 
 def episode_browser_embed(
@@ -890,27 +1050,149 @@ def episode_browser_embed(
     current_ep = core.tv.get_current_ep_index() if core.tv.current_show == show_name else -1
 
     lines = []
+    current_season_header: Optional[str] = None
+
     for i, ep in enumerate(episodes[start:end]):
         abs_i = start + i
-        marker = "▶ " if abs_i == current_ep else "   "
-        lines.append(f"`{abs_i + 1:>3}.`{marker}{ep.stem[:63]}")
+        marker = "▶ " if abs_i == current_ep and not queue_mode else ""
+        pretty_code, pretty_title = _parse_episode_display_name(ep.stem)
+
+        season_header = None
+        if pretty_code.startswith("S") and "E" in pretty_code:
+            season_header = pretty_code.split("E", 1)[0]
+
+        if season_header and season_header != current_season_header:
+            current_season_header = season_header
+            lines.append(f"\n**{season_header}**")
+
+        number_label = pretty_code if pretty_code else f"Ep {abs_i + 1}"
+        lines.append(f"`{number_label}` {marker}{pretty_title[:75]}")
 
     prefix = "📑" if queue_mode else "📺"
     e = discord.Embed(
         title=f"{prefix}  {show_name}  ·  Page {page + 1} of {total_pg}",
-        description="\n".join(lines),
-        color=0x5865F2,
+        description="\n".join(lines).strip() if lines else "No episodes found.",
+        color=COLOR_QUEUE if queue_mode else COLOR_BROWSE,
     )
 
     footer = (
-        f"{len(episodes)} episodes — click to add to queue"
+        f"{len(episodes)} episodes total — select an episode below to add to queue"
         if queue_mode else
-        f"{len(episodes)} episodes total — click to play"
+        f"{len(episodes)} episodes total — select an episode below to play"
     )
     if current_ep >= 0 and not queue_mode:
         footer += "  ·  ▶ = now playing"
     e.set_footer(text=footer)
     return e
+
+
+class EpisodeSelect(Select):
+    def __init__(
+        self,
+        show_name: str,
+        episodes: List[Path],
+        page: int = 0,
+        queue_mode: bool = False,
+        return_page: int = 0,
+    ) -> None:
+        self.show_name = show_name
+        self.episodes = episodes
+        self.page = page
+        self.queue_mode = queue_mode
+        self.return_page = return_page
+
+        start = page * core.EPISODES_PER_PAGE
+        end = min(start + core.EPISODES_PER_PAGE, len(episodes))
+        current_ep = core.tv.get_current_ep_index() if core.tv.current_show == show_name else -1
+
+        options: List[discord.SelectOption] = []
+
+        for i, ep in enumerate(episodes[start:end]):
+            abs_i = start + i
+            pretty_code, pretty_title = _parse_episode_display_name(ep.stem)
+            label = (f"{pretty_code} - {pretty_title}" if pretty_code else pretty_title)[:100]
+            desc = f"Episode {abs_i + 1}"
+            if abs_i == current_ep and not queue_mode:
+                desc = f"Now playing · {desc}"
+            options.append(
+                discord.SelectOption(
+                    label=label,
+                    value=str(abs_i),
+                    description=desc[:100],
+                    emoji="📑" if queue_mode else ("▶" if abs_i == current_ep and not queue_mode else "🎬"),
+                )
+            )
+
+        placeholder = "Choose an episode to add to queue..." if queue_mode else "Choose an episode to play..."
+        super().__init__(
+            placeholder=placeholder,
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, inter: discord.Interaction) -> None:
+        local_ep_index = int(self.values[0])
+        selected_episode = self.episodes[local_ep_index]
+        ep_name = selected_episode.stem
+
+        full_show_episodes = core.get_shows().get(self.show_name, self.episodes)
+        full_ep_index = core.get_show_episode_index(self.show_name, selected_episode)
+        if full_ep_index < 0:
+            full_ep_index = local_ep_index
+
+        if self.queue_mode:
+            core.add_to_queue(
+                self.show_name,
+                full_ep_index,
+                ep_name,
+                inter.user.display_name,
+            )
+            await inter.response.edit_message(
+                embed=discord.Embed(
+                    title="📑  Added to Queue",
+                    description=(
+                        f"**{self.show_name}**\n"
+                        f"Ep {full_ep_index + 1}: {ep_name}\n\n"
+                        f"Queue size: **{len(core.play_queue)}**"
+                    ),
+                    color=COLOR_QUEUE,
+                ),
+                view=None,
+                attachments=[],
+            )
+            return
+
+        await inter.response.defer()
+
+        async with core.player_lock:
+            core.tv.load_show(self.show_name, full_show_episodes, start_index=full_ep_index)
+
+        core.log_history(
+            self.show_name,
+            ep_name,
+            full_ep_index,
+            "selected",
+            user=inter.user.display_name,
+        )
+
+        await inter.edit_original_response(
+            embed=discord.Embed(
+                title="▶  Now Playing",
+                description=(
+                    f"**{self.show_name}**\n"
+                    f"Ep {full_ep_index + 1}: {ep_name}"
+                ),
+                color=COLOR_QUEUE,
+            ),
+            view=None,
+            attachments=[],
+        )
+
+        if get_tv_channel is not None and repost_panel is not None:
+            channel = await get_tv_channel()
+            await repost_panel(channel)
 
 
 class EpisodeBrowserView(View):
@@ -921,6 +1203,7 @@ class EpisodeBrowserView(View):
         page: int = 0,
         season_context: _SeasonContext = None,
         queue_mode: bool = False,
+        return_page: int = 0,
     ) -> None:
         super().__init__(timeout=120)
         self.show_name = show_name
@@ -928,28 +1211,22 @@ class EpisodeBrowserView(View):
         self.page = page
         self.season_context = season_context
         self.queue_mode = queue_mode
+        self.return_page = return_page
+
+        if episodes:
+            self.add_item(
+                EpisodeSelect(
+                    show_name,
+                    episodes,
+                    page,
+                    queue_mode=queue_mode,
+                    return_page=return_page,
+                )
+            )
 
         start = page * core.EPISODES_PER_PAGE
         end = min(start + core.EPISODES_PER_PAGE, len(episodes))
-        current_ep = core.tv.get_current_ep_index() if core.tv.current_show == show_name else -1
-
-        for i, ep in enumerate(episodes[start:end]):
-            abs_i = start + i
-            label = ep.stem[:40] or f"Episode {abs_i + 1}"
-            style = (
-                discord.ButtonStyle.success
-                if abs_i == current_ep and not queue_mode
-                else discord.ButtonStyle.primary
-            )
-            row = i // 5
-            if row > 3:
-                break
-
-            btn = Button(label=label, style=style, row=row)
-            btn.callback = self._make_episode_cb(abs_i)
-            self.add_item(btn)
-
-        nav_row = 4
+        nav_row = 1
 
         if page > 0:
             prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
@@ -970,67 +1247,12 @@ class EpisodeBrowserView(View):
             back_btn.callback = self._back_to_shows
             self.add_item(back_btn)
 
-    def _make_episode_cb(self, ep_index: int):
-        async def cb(inter: discord.Interaction) -> None:
-            ep_name = self.episodes[ep_index].stem
-
-            if self.queue_mode:
-                core.add_to_queue(
-                    self.show_name,
-                    ep_index,
-                    ep_name,
-                    inter.user.display_name,
-                )
-                await inter.response.edit_message(
-                    embed=discord.Embed(
-                        title="📑  Added to Queue",
-                        description=(
-                            f"**{self.show_name}**\n"
-                            f"Ep {ep_index + 1}: {ep_name}\n\n"
-                            f"Queue size: **{len(core.play_queue)}**"
-                        ),
-                        color=0x57F287,
-                    ),
-                    view=None,
-                    attachments=[],
-                )
-                return
-
-            async with core.player_lock:
-                core.tv.load_show(self.show_name, self.episodes, start_index=ep_index)
-
-            core.log_history(
-                self.show_name,
-                ep_name,
-                ep_index,
-                "selected",
-                user=inter.user.display_name,
-            )
-
-            if get_tv_channel is not None and repost_panel is not None:
-                channel = await get_tv_channel()
-                await repost_panel(channel)
-
-            await inter.response.edit_message(
-                embed=discord.Embed(
-                    title="▶  Now Playing",
-                    description=(
-                        f"**{self.show_name}**\n"
-                        f"Ep {ep_index + 1}: {ep_name}"
-                    ),
-                    color=0x57F287,
-                ),
-                view=None,
-                attachments=[],
-            )
-
-        return cb
-
     def _make_page_cb(self, new_page: int):
         show_name = self.show_name
         episodes = self.episodes
         season_context = self.season_context
         queue_mode = self.queue_mode
+        return_page = self.return_page
 
         async def cb(inter: discord.Interaction) -> None:
             art = core.find_show_art(show_name)
@@ -1041,6 +1263,7 @@ class EpisodeBrowserView(View):
                 new_page,
                 season_context=season_context,
                 queue_mode=queue_mode,
+                return_page=return_page,
             )
             if art:
                 f = discord.File(str(art), filename="poster.jpg")
@@ -1069,6 +1292,7 @@ class EpisodeBrowserView(View):
             seasons,
             root_episodes,
             queue_mode=self.queue_mode,
+            return_page=self.return_page,
         )
 
         if art:
@@ -1081,7 +1305,7 @@ class EpisodeBrowserView(View):
     async def _back_to_shows(self, inter: discord.Interaction) -> None:
         shows = core.get_shows()
         await inter.response.edit_message(
-            embed=show_browser_embed(shows, 0, queue_mode=self.queue_mode),
-            view=ShowBrowserView(shows, 0, queue_mode=self.queue_mode),
+            embed=show_browser_embed(shows, self.return_page, queue_mode=self.queue_mode),
+            view=ShowBrowserView(shows, self.return_page, queue_mode=self.queue_mode),
             attachments=[],
         )

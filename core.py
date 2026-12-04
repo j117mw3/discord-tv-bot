@@ -1,6 +1,5 @@
 # core.py
 from __future__ import annotations
-
 import asyncio
 import json
 import logging
@@ -10,18 +9,14 @@ import re
 import time
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
-
 import discord
 import vlc
-
-
 
 # ─────────────────────────── CALLBACK HOOKS ────────────────────────────────
 
 on_update_panel: Optional[Callable[[], Awaitable[None]]] = None
 on_repost_panel: Optional[Callable[[discord.abc.Messageable], Awaitable[None]]] = None
 on_get_tv_channel: Optional[Callable[[], Awaitable[discord.abc.Messageable]]] = None
-
 
 async def _update_panel_safe() -> None:
     if on_update_panel is not None:
@@ -38,7 +33,6 @@ async def _get_tv_channel_safe():
         raise RuntimeError("on_get_tv_channel callback has not been wired by bot.py")
     return await on_get_tv_channel()
 
-
 # ─────────────────────────── LOGGING ───────────────────────────────────────
 
 logging.basicConfig(
@@ -48,7 +42,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("tv_bot")
 
-
 # ─────────────────────────── CONFIG ────────────────────────────────────────
 
 TV_SHOWS_PATH = r"C:\Shows"
@@ -56,13 +49,12 @@ BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
 GUILD_ID = int(os.getenv("TV_GUILD_ID") or "0")
 TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID") or "0")
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv"}
-EPISODES_PER_PAGE = 21
-SHOWS_PER_PAGE = 20
+EPISODES_PER_PAGE = 25
+SHOWS_PER_PAGE = 25
 STATE_FILE = "tv_state.json"
 SUGGESTIONS_FILE = "suggestions.json"
 HISTORY_FILE = "watch_history.json"
 QUEUE_FILE = "tv_queue.json"
-
 WATCHDOG_INTERVAL = 5
 FULLSCREEN_DELAY = 2.5
 PANEL_REFRESH_DELAY = 0.5
@@ -75,10 +67,7 @@ HISTORY_MAX_DISK = 200
 HISTORY_DISPLAY = 10
 NAV_GUARD_SECONDS = 6
 VLC_END_GRACE_SECONDS = 1.0
-
-
 PANEL_EMBED_TITLE_PREFIX = "📺"
-
 SHUFFLE_OFF = "off"
 SHUFFLE_EPISODES = "episodes"
 SHUFFLE_SHOWS = "shows"
@@ -108,7 +97,6 @@ TRIGGER_LABELS: Dict[str, str] = {
     "restore": "restored",
 }
 
-
 # ─────────────────────────── NATURAL SORT ──────────────────────────────────
 
 def _natural_key(name: str) -> List[object]:
@@ -116,7 +104,6 @@ def _natural_key(name: str) -> List[object]:
         int(c) if c.isdigit() else c.lower()
         for c in re.split(r"(\d+)", name)
     ]
-
 
 # ─────────────────────────── ARTWORK LOOKUP ────────────────────────────────
 
@@ -127,7 +114,6 @@ def find_show_art(show_name: str) -> Optional[Path]:
         if candidate.exists():
             return candidate
     return None
-
 
 # ─────────────────────────── PERSISTENCE — STATE ───────────────────────────
 
@@ -149,7 +135,6 @@ def save_state(player: "TVPlayer") -> None:
         os.replace(tmp, STATE_FILE)
     except Exception as e:
         log.warning("Could not save state: %s", e)
-
 
 def load_state() -> dict:
     try:
@@ -182,7 +167,6 @@ def load_state() -> dict:
 
     return state
 
-
 # ─────────────────────────── PERSISTENCE — SUGGESTIONS ─────────────────────
 
 def load_suggestions() -> List[Dict]:
@@ -193,7 +177,6 @@ def load_suggestions() -> List[Dict]:
     except Exception:
         return []
 
-
 def save_suggestions(suggestions: List[Dict]) -> None:
     tmp = SUGGESTIONS_FILE + ".tmp"
     try:
@@ -202,7 +185,6 @@ def save_suggestions(suggestions: List[Dict]) -> None:
         os.replace(tmp, SUGGESTIONS_FILE)
     except Exception as e:
         log.warning("Could not save suggestions: %s", e)
-
 
 def build_suggestions_embed() -> discord.Embed:
     suggestions = load_suggestions()
@@ -225,7 +207,6 @@ def build_suggestions_embed() -> discord.Embed:
         text="React ✅ / ❌ on suggestion posts in chat to vote  ·  Click below to add yours"
     )
 
-
 # ─────────────────────────── PERSISTENCE — HISTORY ─────────────────────────
 
 def load_history() -> List[Dict]:
@@ -236,7 +217,6 @@ def load_history() -> List[Dict]:
     except Exception:
         return []
 
-
 def _save_history(history: List[Dict]) -> None:
     tmp = HISTORY_FILE + ".tmp"
     try:
@@ -245,7 +225,6 @@ def _save_history(history: List[Dict]) -> None:
         os.replace(tmp, HISTORY_FILE)
     except Exception as e:
         log.warning("Could not save history: %s", e)
-
 
 def log_history(
     show: str,
@@ -270,7 +249,6 @@ def log_history(
     history.append(entry)
     _save_history(history)
     log.debug("[History] %s — %s (%s by %s)", show, ep_name, trigger, user)
-
 
 def build_history_embed() -> discord.Embed:
     history = load_history()
@@ -298,11 +276,9 @@ def build_history_embed() -> discord.Embed:
         text=f"Showing last {HISTORY_DISPLAY} entries (most recent first)"
     )
 
-
 # ─────────────────────────── PERSISTENCE — TV QUEUE ────────────────────────
 
 play_queue: List[Dict] = []
-
 
 def load_queue() -> None:
     global play_queue
@@ -315,7 +291,6 @@ def load_queue() -> None:
     except Exception:
         play_queue = []
 
-
 def save_queue() -> None:
     tmp = QUEUE_FILE + ".tmp"
     try:
@@ -324,7 +299,6 @@ def save_queue() -> None:
         os.replace(tmp, QUEUE_FILE)
     except Exception as e:
         log.warning("Could not save TV queue: %s", e)
-
 
 def add_to_queue(show_name: str, episode_index: int, episode_name: str, added_by: str) -> None:
     play_queue.append(
@@ -344,7 +318,6 @@ def add_to_queue(show_name: str, episode_index: int, episode_name: str, added_by
         added_by,
         len(play_queue),
     )
-
 
 def build_queue_embed() -> discord.Embed:
     if not play_queue:
@@ -366,7 +339,6 @@ def build_queue_embed() -> discord.Embed:
         description=desc,
         color=0x5865F2,
     ).set_footer(text="Queue auto-loads when the current episode ends")
-
 
 # ─────────────────────────── EPISODE COLLECTION ────────────────────────────
 
@@ -414,11 +386,9 @@ def collect_episodes(show_folder: Path) -> List[Path]:
 
     return result
 
-
 # ─────────────────────────── SHOWS CACHE ───────────────────────────────────
 
 shows_cache: Dict[str, List[Path]] = {}
-
 
 def load_shows_cache() -> None:
     global shows_cache
@@ -440,21 +410,24 @@ def load_shows_cache() -> None:
     total_eps = sum(len(v) for v in shows_cache.values())
     log.info("Library loaded — %d shows, %d total episodes", len(shows_cache), total_eps)
 
-
 def get_shows() -> Dict[str, List[Path]]:
     return shows_cache
-
 
 def library_stats() -> str:
     n_shows = len(shows_cache)
     n_eps = sum(len(v) for v in shows_cache.values())
     return f"{n_shows} shows · {n_eps} episodes in library"
 
+def get_show_episode_index(show_name: str, episode_path: Path) -> int:
+    episodes = shows_cache.get(show_name, [])
+    try:
+        return episodes.index(episode_path)
+    except ValueError:
+        return -1
 
 # ─────────────────────────── SEASON DETECTION ──────────────────────────────
 
 SeasonEntry = Tuple[str, List[Path]]
-
 
 def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
     episodes = shows_cache.get(show_name, [])
@@ -477,7 +450,6 @@ def get_show_seasons(show_name: str) -> Tuple[List[SeasonEntry], List[Path]]:
 
     return seasons, root_episodes
 
-
 # ─────────────────────────── TIME / PROGRESS HELPERS ───────────────────────
 
 def format_ms(ms: int) -> str:
@@ -492,18 +464,15 @@ def format_ms(ms: int) -> str:
         return f"{hours}:{minutes:02}:{seconds:02}"
     return f"{minutes:02}:{seconds:02}"
 
-
 def progress_bar(current: int, total: int, size: int = PROGRESS_BAR_SIZE) -> str:
     if total <= 0 or current < 0:
         return "░" * size
     filled = max(0, min(size, round((current / total) * size)))
     return "█" * filled + "░" * (size - filled)
 
-
 # ─────────────────────────── VLC PLAYER ────────────────────────────────────
 
 player_lock = asyncio.Lock()
-
 
 class TVPlayer:
     def __init__(self) -> None:
@@ -641,13 +610,12 @@ class TVPlayer:
         shows = get_shows()
 
         if self.shuffle_mode == SHUFFLE_EPISODES:
-            show_name = self.pick_shuffle_show()
-            if show_name:
-                episodes = shows[show_name]
-                ep_index = random.randint(0, len(episodes) - 1)
+            if self.current_show and self.current_show in shows:
+                episodes = shows[self.current_show]
+                ep_index = self.pick_random_episode_in_current_show()
                 async with player_lock:
-                    self.load_show(show_name, episodes, start_index=ep_index)
-                log_history(show_name, episodes[ep_index].stem, ep_index, "auto:shuffle", user="Auto")
+                    self.load_show(self.current_show, episodes, start_index=ep_index)
+                log_history(self.current_show, episodes[ep_index].stem, ep_index, "auto:shuffle", user="Auto")
 
         elif self.shuffle_mode == SHUFFLE_SHOWS:
             show_name = self.pick_shuffle_show()
@@ -910,6 +878,5 @@ class TVPlayer:
         if not self.episodes:
             return 0
         return random.randint(0, len(self.episodes) - 1)
-
 
 tv = TVPlayer()
