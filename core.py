@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import contextlib
 import json
 import inspect
 import logging
@@ -21,6 +22,7 @@ import vlc
 
 import platform_runtime
 import online_catalog
+import audio_tracks
 try:
     import introdb as introdb_tools
 except Exception:
@@ -3338,6 +3340,9 @@ class TVPlayer:
         self._panel_progress_task: Optional[Any] = None
         self._panel_progress_token: int = 0
         self._started_playback: bool = False
+        self._audio_check_generation = 0
+        self._audio_check_task = None
+        self._audio_check_complete = False
         self._playback_token: int = 0
         self._last_error_handled_token: int = -1
         self._local_error_attempts: Dict[str, Tuple[int, float]] = {}
@@ -3465,6 +3470,7 @@ class TVPlayer:
         self.resume_shuffle_mode = SHUFFLE_OFF
 
     def _cancel_pending_ui_tasks(self) -> None:
+        self._cancel_audio_selection()
         for task_name in ("_fullscreen_task", "_restore_task", "_panel_progress_task"):
             task = getattr(self, task_name, None)
             if task is not None:
@@ -3487,9 +3493,99 @@ class TVPlayer:
             except Exception:
                 pass
 
+    def _cancel_audio_selection(self) -> None:
+        self._audio_check_generation += 1
+        self._audio_check_complete = False
+        task = self._audio_check_task
+        self._audio_check_task = None
+        if task is not None:
+            try:
+                if isinstance(task, asyncio.Task):
+                    task.get_loop().call_soon_threadsafe(task.cancel)
+                else:
+                    task.cancel()
+            except RuntimeError:
+                pass
+
+    def _schedule_audio_selection(self) -> None:
+        if self.current_media_kind != MEDIA_KIND_SHOW or self._audio_check_complete:
+            return
+        if self._audio_check_task is not None and not self._audio_check_task.done():
+            return
+        generation = self._audio_check_generation
+        coro = self._select_english_audio(generation)
+        try:
+            loop = self._loop
+            if loop and loop.is_running():
+                self._audio_check_task = asyncio.run_coroutine_threadsafe(coro, loop)
+            else:
+                self._audio_check_task = asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            coro.close()
+
+    def _try_english_audio(self, generation: int, expected_mrl: str):
+        """Native calls run on a worker, never a Discord or VLC callback thread."""
+        with self._vlc_lock, contextlib.ExitStack() as resources:
+            if generation != self._audio_check_generation or self.current_media_kind != MEDIA_KIND_SHOW or self.player is None:
+                return "stale", expected_mrl
+            media = self.player.get_media()
+            if media is None:
+                return "pending", expected_mrl
+            resources.callback(media.release)
+            mrl = audio_tracks.text(media.get_mrl())
+            if not mrl:
+                return "pending", expected_mrl
+            if expected_mrl and expected_mrl != mrl:
+                return "stale", expected_mrl
+            tracks = audio_tracks.read_tracks(vlc, media, self.player)
+            current_id = self.player.audio_get_track()
+            selected = audio_tracks.choose_english(tracks, current_id)
+            if selected is None:
+                return "pending", mrl
+            if generation != self._audio_check_generation or self.current_media_kind != MEDIA_KIND_SHOW:
+                return "stale", mrl
+            current_media = self.player.get_media()
+            if current_media is not None:
+                resources.callback(current_media.release)
+            if current_media is None or audio_tracks.text(current_media.get_mrl()) != mrl:
+                return "stale", mrl
+            if selected.id == current_id:
+                log.info("[Audio] English already selected: track %s (%s)", selected.id, selected.label or selected.language)
+                return "selected", mrl
+            if self.player.audio_set_track(selected.id) == 0:
+                log.info("[Audio] Selected English track %s (%s)", selected.id, selected.label or selected.language)
+                return "selected", mrl
+            return "rejected", mrl
+
+    async def _select_english_audio(self, generation: int) -> None:
+        mrl = ""
+        last_error = ""
+        for attempt in range(20):
+            if generation != self._audio_check_generation or self.current_media_kind != MEDIA_KIND_SHOW:
+                return
+            try:
+                result, mrl = await asyncio.to_thread(self._try_english_audio, generation, mrl)
+            except Exception as exc:
+                last_error = str(exc)
+                result = "pending"
+            if result == "stale":
+                return
+            if result == "selected":
+                if generation == self._audio_check_generation:
+                    self._audio_check_complete = True
+                return
+            if result == "rejected":
+                last_error = "VLC rejected the English track change"
+            if attempt < 19:
+                await asyncio.sleep(0.5)
+        if generation == self._audio_check_generation and self.current_media_kind == MEDIA_KIND_SHOW:
+            self._audio_check_complete = True
+            log.info("[Audio] Keeping existing audio: %s", last_error or "no identifiable English track became available")
+
     def _begin_playback_attempt(self) -> int:
         """Start a new media attempt and invalidate stale VLC error callbacks."""
         self._cancel_local_error_stable_reset()
+        self._cancel_audio_selection()
         self._playback_token += 1
         self._last_error_handled_token = -1
         self._started_playback = False
@@ -3959,6 +4055,7 @@ class TVPlayer:
                     return
 
     def _reset_to_idle_state(self) -> None:
+        self._cancel_audio_selection()
         self.current_online_episode = None
         self.resume_online_episode = None
         self.online_continuation_paused = False
@@ -4235,6 +4332,7 @@ class TVPlayer:
                 pass
 
     def _release_vlc(self) -> None:
+        self._cancel_audio_selection()
         self._stop_spotify_browser()
 
         with self._vlc_lock:
@@ -4374,6 +4472,7 @@ class TVPlayer:
         self._dispatch(_update_panel_safe())
 
     def _on_vlc_playing(self, event) -> None:
+        self._schedule_audio_selection()
         self._started_playback = True
         self._cancel_stream_start_watchdog()
         if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
@@ -4386,6 +4485,8 @@ class TVPlayer:
             self._dispatch(_update_panel_safe())
 
     def _on_vlc_media_changed(self, event) -> None:
+        self._cancel_audio_selection()
+        self._schedule_audio_selection()
         self._dispatch(_update_panel_safe())
 
     async def _handle_auto_advance(self) -> None:
@@ -5062,6 +5163,7 @@ class TVPlayer:
         save_state(self)
 
     def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> None:
+        self._cancel_audio_selection()
         self.current_online_episode = None
         self.resume_online_episode = None
         self.online_continuation_paused = False
@@ -5104,6 +5206,7 @@ class TVPlayer:
             for ep in episodes:
                 media_mrl = get_episode_playback_mrl(ep)
                 media = self.instance.media_new(media_mrl)
+                media.add_option(":audio-language=eng,en,English")
                 media.add_option(":avcodec-hw=none")
                 media.add_option(":no-avcodec-dr")
                 media.add_option(":no-spu")
@@ -5884,6 +5987,7 @@ class TVPlayer:
         source_type: str = "",
         online_episode: Optional[Dict[str, str]] = None,
     ) -> None:
+        self._cancel_audio_selection()
         self._switch_online_context(online_episode)
         self._playback_token += 1
         self._cancel_stream_start_watchdog()
@@ -5934,6 +6038,7 @@ class TVPlayer:
         youtube_startup_retry: bool = False,
         online_episode: Optional[Dict[str, str]] = None,
     ) -> None:
+        self._cancel_audio_selection()
         if not youtube_startup_retry:
             self._switch_online_context(online_episode)
         if self.current_media_kind == MEDIA_KIND_SHOW:

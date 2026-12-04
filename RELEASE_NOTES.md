@@ -1,12 +1,12 @@
-# 9.0.5 - Online shows and Hell's Kitchen coverage
+# 9.0.6 - English audio selection
 
 ### Added
 
-- Adds online show discovery and expands the Hell's Kitchen episode catalog.
+- Adds audio track selection for supported media sources.
 
-### Changed
+### Fixed
 
-- Improves online show metadata and playback selection.
+- Improves selection of English audio during playback.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.
