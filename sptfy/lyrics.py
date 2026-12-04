@@ -1,6 +1,7 @@
 """
 Karaoke lyrics module – fetches synced lyrics from LRCLIB and displays them in a full‑screen window.
-Audio detection uses VB‑CABLE; visualizer uses Realtime_PyAudio_FFT (Stream_Analyzer).
+Audio detection uses VB‑CABLE on Windows and PulseAudio/PipeWire monitor/input devices on Linux.
+Visualizer uses Realtime_PyAudio_FFT (Stream_Analyzer) when available, with a safe fallback animation.
 Rainbow frequency colors and falling bars.
 Always opens the window immediately; lyrics and album art load asynchronously.
 """
@@ -14,6 +15,11 @@ import queue
 import time
 import sys
 import io
+import os
+import platform
+import contextlib
+import subprocess
+import shutil
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -27,6 +33,463 @@ if str(_current_dir) not in sys.path:
     sys.path.insert(0, str(_current_dir))
 
 log = logging.getLogger("tv_bot")
+
+OS_NAME = platform.system().strip().lower()
+IS_WINDOWS = OS_NAME == "windows"
+IS_LINUX = OS_NAME == "linux"
+WINDOWS_AUDIO_DEVICE_NAME = "CABLE Output"
+LINUX_AUDIO_DEVICE_HINTS = (
+    "monitor",          # PipeWire/PulseAudio sink monitor: system-audio loopback
+    "pipewire",
+    "pulse",
+    "default",
+)
+AUDIO_DEVICE_ENV_VARS = ("SPOTIFY_AUDIO_DEVICE", "TV_AUDIO_DEVICE", "KARAOKE_AUDIO_DEVICE")
+_AUDIO_DEVICE_CACHE: Dict[str, Any] = {"name": "", "index": None, "backend": ""}
+
+
+@contextlib.contextmanager
+def _suppress_native_audio_stderr():
+    """Hide noisy ALSA/JACK probing spam on Linux unless TV_AUDIO_DEBUG=1.
+
+    PyAudio/PortAudio prints directly to native stderr while scanning devices,
+    so normal Python logging filters cannot catch it. This only wraps short
+    device-probing calls; app-level errors are still logged normally.
+    """
+    if not IS_LINUX or os.getenv("TV_AUDIO_DEBUG", "").strip() in {"1", "true", "yes"}:
+        yield
+        return
+
+    try:
+        fd = sys.stderr.fileno()
+    except Exception:
+        yield
+        return
+
+    saved_fd = None
+    devnull = None
+    try:
+        saved_fd = os.dup(fd)
+        devnull = open(os.devnull, "w")
+        os.dup2(devnull.fileno(), fd)
+        yield
+    except Exception:
+        yield
+    finally:
+        try:
+            if saved_fd is not None:
+                os.dup2(saved_fd, fd)
+        except Exception:
+            pass
+        try:
+            if saved_fd is not None:
+                os.close(saved_fd)
+        except Exception:
+            pass
+        try:
+            if devnull is not None:
+                devnull.close()
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _suppress_native_audio_output():
+    """Hide native stdout/stderr spam from pygame/ALSA/JACK during optional FFT init.
+
+    Linux Spotify sync uses parec/PipeWire monitor capture and is not affected by
+    this. Set TV_AUDIO_DEBUG=1 to show the native probing output again.
+    """
+    if not IS_LINUX or os.getenv("TV_AUDIO_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        yield
+        return
+
+    saved_fds = []
+    devnull = None
+    try:
+        devnull = open(os.devnull, "w")
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                fd = stream.fileno()
+                saved = os.dup(fd)
+                os.dup2(devnull.fileno(), fd)
+                saved_fds.append((fd, saved))
+            except Exception:
+                continue
+        yield
+    except Exception:
+        yield
+    finally:
+        for fd, saved in reversed(saved_fds):
+            try:
+                os.dup2(saved, fd)
+            except Exception:
+                pass
+            try:
+                os.close(saved)
+            except Exception:
+                pass
+        try:
+            if devnull is not None:
+                devnull.close()
+        except Exception:
+            pass
+
+
+def _audio_device_override() -> str:
+    for name in AUDIO_DEVICE_ENV_VARS:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _matches_device_override(device_name: str, override: str) -> bool:
+    if not override:
+        return False
+    name = str(device_name or "").strip().lower()
+    override_l = str(override or "").strip().lower()
+    return bool(name and override_l and (override_l == name or override_l in name))
+
+
+def _pactl_default_monitor_name() -> str:
+    """Return the default PulseAudio/PipeWire monitor source name when pactl is available."""
+    if not IS_LINUX:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["pactl", "get-default-sink"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except Exception:
+        return ""
+    sink = (proc.stdout or "").strip()
+    if not sink:
+        return ""
+    return f"{sink}.monitor"
+
+
+def _pactl_list_sources() -> List[str]:
+    """Return PulseAudio/PipeWire source names from pactl, with monitors first."""
+    if not IS_LINUX or shutil.which("pactl") is None:
+        return []
+
+    try:
+        proc = subprocess.run(
+            ["pactl", "list", "short", "sources"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return []
+
+    sources: List[str] = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            name = parts[1].strip()
+            if name:
+                sources.append(name)
+
+    monitors = [s for s in sources if s.lower().endswith(".monitor") or ".monitor" in s.lower()]
+    others = [s for s in sources if s not in monitors]
+    return monitors + others
+
+
+def _pick_pulse_monitor_source() -> str:
+    """Pick the actual Linux system-audio monitor source for Spotify sync.
+
+    This is the Linux equivalent of Windows VB-CABLE. It uses PulseAudio/
+    PipeWire's sink monitor directly instead of relying on PyAudio's generic
+    'pipewire' input, which often maps to a microphone and misses Firefox audio.
+    """
+    if not IS_LINUX:
+        return ""
+
+    override = _audio_device_override()
+    default_monitor = _pactl_default_monitor_name()
+    sources = _pactl_list_sources()
+
+    if override:
+        override_l = override.lower()
+        for source in sources:
+            if override_l == source.lower() or override_l in source.lower():
+                return source
+        # Allow a full pactl source name even if it did not appear in the short list.
+        if ".monitor" in override_l or override_l.startswith("alsa_") or override_l.startswith("bluez_"):
+            return override
+
+    if default_monitor:
+        for source in sources:
+            if source == default_monitor:
+                return source
+        # pactl can still accept the default monitor name even when list parsing failed.
+        return default_monitor
+
+    for source in sources:
+        if ".monitor" in source.lower():
+            return source
+
+    return ""
+
+
+def _wait_for_audio_pactl_linux(
+    *,
+    timeout: float = 15.0,
+    threshold: int = 500,
+    require_fresh_audio: bool = False,
+    close_event: Optional[threading.Event] = None,
+    generation: int = 0,
+) -> Optional[bool]:
+    """Detect Linux system audio by reading the PulseAudio/PipeWire monitor with parec.
+
+    Returns True/False when the monitor could be opened, and None when this
+    backend is unavailable so callers can try sounddevice/PyAudio fallback.
+    """
+    if not IS_LINUX or shutil.which("parec") is None:
+        return None
+
+    source_name = _pick_pulse_monitor_source()
+    if not source_name:
+        return None
+
+    try:
+        timeout = max(1.0, float(timeout or 15.0))
+    except Exception:
+        timeout = 15.0
+
+    cmd = [
+        "parec",
+        "--device",
+        source_name,
+        "--format",
+        "s16le",
+        "--rate",
+        "44100",
+        "--channels",
+        "1",
+        "--raw",
+    ]
+
+    log.info(f"Linux Spotify audio detection using monitor: {source_name}")
+    _AUDIO_DEVICE_CACHE.update({"name": source_name, "index": None, "backend": "parec"})
+
+    try:
+        import numpy as np
+    except Exception:
+        return None
+
+    proc = None
+    try:
+        stderr_target = subprocess.DEVNULL if os.getenv("TV_AUDIO_DEBUG", "").strip().lower() not in {"1", "true", "yes"} else None
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=stderr_target,
+            bufsize=0,
+        )
+    except Exception as e:
+        log.debug(f"Could not start parec monitor capture on {source_name}: {e}")
+        return None
+
+    start_wall = time.time()
+    start_mono = time.monotonic()
+    armed = not bool(require_fresh_audio)
+    quiet_since: Optional[float] = None
+    forced_arm_logged = False
+    quiet_arm_logged = False
+
+    if require_fresh_audio:
+        log.info("Fresh Spotify audio gate enabled after skip; waiting for old audio tail to clear")
+
+    try:
+        while time.time() - start_wall < timeout:
+            if close_event is not None and close_event.is_set():
+                return False
+            if generation and not _is_latest_lyrics_generation(generation):
+                return False
+            if proc.poll() is not None:
+                return None
+
+            try:
+                chunk = proc.stdout.read(4096) if proc.stdout is not None else b""
+            except Exception:
+                return None
+
+            if not chunk:
+                time.sleep(0.02)
+                continue
+
+            try:
+                data = np.frombuffer(chunk, dtype=np.int16)
+                level = int(np.max(np.abs(data))) if data.size else 0
+            except Exception:
+                level = 0
+
+            now_mono = time.monotonic()
+
+            if not armed:
+                if level <= threshold:
+                    if quiet_since is None:
+                        quiet_since = now_mono
+                    elif now_mono - quiet_since >= FRESH_AUDIO_QUIET_SECONDS:
+                        armed = True
+                        if not quiet_arm_logged:
+                            quiet_arm_logged = True
+                            log.info(f"Fresh Spotify audio gate armed after {now_mono - start_mono:.2f}s quiet reset")
+                else:
+                    quiet_since = None
+
+                if not armed and now_mono - start_mono >= FRESH_AUDIO_MAX_ARM_WAIT_SECONDS:
+                    armed = True
+                    if not forced_arm_logged:
+                        forced_arm_logged = True
+                        log.warning("Fresh Spotify audio gate timed out waiting for silence; arming anyway")
+                continue
+
+            if level > threshold:
+                log.info(f"Audio detected on {source_name} after {time.time() - start_wall:.2f}s")
+                return True
+
+        log.warning(f"No audio detected on {source_name} within {timeout}s")
+        return False
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def _device_name_from_sounddevice_index(sd: Any, index: Optional[int]) -> str:
+    if index is None:
+        return ""
+    try:
+        info = sd.query_devices(index)
+        if isinstance(info, dict):
+            return str(info.get("name") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _pick_sounddevice_input_device(sd: Any) -> tuple[Optional[int], str]:
+    """Pick the best input/monitor device for Spotify lyrics sync."""
+    override = _audio_device_override()
+    pactl_monitor = _pactl_default_monitor_name()
+
+    try:
+        devices = sd.query_devices()
+    except Exception:
+        devices = []
+
+    best_monitor: tuple[Optional[int], str] = (None, "")
+    best_input: tuple[Optional[int], str] = (None, "")
+
+    for idx, device in enumerate(devices or []):
+        try:
+            if int(device.get("max_input_channels") or 0) <= 0:
+                continue
+            name = str(device.get("name") or "").strip()
+            lowered = name.lower()
+        except Exception:
+            continue
+
+        if override and _matches_device_override(name, override):
+            return idx, name
+
+        if pactl_monitor and (_matches_device_override(name, pactl_monitor) or lowered == pactl_monitor.lower()):
+            return idx, name
+
+        if best_input[0] is None:
+            best_input = (idx, name)
+
+        if any(hint in lowered for hint in LINUX_AUDIO_DEVICE_HINTS):
+            # Prefer actual monitor sources over generic pulse/default entries.
+            if "monitor" in lowered:
+                return idx, name
+            if best_monitor[0] is None:
+                best_monitor = (idx, name)
+
+    if best_monitor[0] is not None:
+        return best_monitor
+
+    try:
+        default_input = sd.default.device[0]
+        if default_input is not None and int(default_input) >= 0:
+            return int(default_input), _device_name_from_sounddevice_index(sd, int(default_input)) or f"device {default_input}"
+    except Exception:
+        pass
+
+    return best_input
+
+
+def _pick_pyaudio_input_device(p: Any, requested_name: str = "") -> tuple[Optional[int], str]:
+    """Pick PyAudio input device. Windows defaults to CABLE Output; Linux picks monitor/input."""
+    override = _audio_device_override()
+    requested = override or requested_name or (WINDOWS_AUDIO_DEVICE_NAME if IS_WINDOWS else "")
+    pactl_monitor = _pactl_default_monitor_name()
+    best_monitor: tuple[Optional[int], str] = (None, "")
+    best_input: tuple[Optional[int], str] = (None, "")
+
+    try:
+        count = int(p.get_device_count())
+    except Exception:
+        count = 0
+
+    for i in range(count):
+        try:
+            dev = p.get_device_info_by_index(i)
+            if int(dev.get("maxInputChannels") or 0) <= 0:
+                continue
+            name = str(dev.get("name") or "").strip()
+            lowered = name.lower()
+        except Exception:
+            continue
+
+        if requested and _matches_device_override(name, requested):
+            return i, name
+
+        if IS_LINUX:
+            if pactl_monitor and (_matches_device_override(name, pactl_monitor) or lowered == pactl_monitor.lower()):
+                return i, name
+            if best_input[0] is None:
+                best_input = (i, name)
+            if any(hint in lowered for hint in LINUX_AUDIO_DEVICE_HINTS):
+                if "monitor" in lowered:
+                    return i, name
+                if best_monitor[0] is None:
+                    best_monitor = (i, name)
+        elif best_input[0] is None:
+            best_input = (i, name)
+
+    if best_monitor[0] is not None:
+        return best_monitor
+    return best_input
+
+
+def get_karaoke_audio_device_name() -> str:
+    """Human-readable preferred device name for logs/visualizer setup."""
+    override = _audio_device_override()
+    if override:
+        return override
+    cached_name = str(_AUDIO_DEVICE_CACHE.get("name") or "").strip()
+    if cached_name:
+        return cached_name
+    if IS_WINDOWS:
+        return WINDOWS_AUDIO_DEVICE_NAME
+    monitor = _pick_pulse_monitor_source() or _pactl_default_monitor_name()
+    return monitor or "Linux monitor/default input"
+
 
 # ===== USER ADJUSTABLE OFFSET =====
 LYRICS_OFFSET_SECONDS = 0.6
@@ -389,7 +852,7 @@ def _parse_lrc_string(lrc_string: str) -> List[Dict[str, Any]]:
     return normalize_lyrics_lines(parsed)
 
 
-def fetch_synced_lyrics(artist: str, title: str) -> List[Dict[str, Any]]:
+def fetch_synced_lyrics(artist: str, title: str, duration_ms: Optional[int] = None) -> List[Dict[str, Any]]:
     """Fetch synced lyrics via syncedlyrics/LRCLIB. Returns empty list if none found.
 
     Tries a few safe query variants because some Spotify metadata returns the
@@ -452,45 +915,75 @@ def fetch_synced_lyrics(artist: str, title: str) -> List[Dict[str, Any]]:
 
 
 def _wait_for_audio(
-    device_name: str = "CABLE Output",
+    device_name: str = WINDOWS_AUDIO_DEVICE_NAME,
     timeout: float = 15.0,
     *,
     require_fresh_audio: bool = False,
     close_event: Optional[threading.Event] = None,
     generation: int = 0,
 ) -> bool:
-    """Wait until audio is detected on the given VB-CABLE device.
+    """Wait until Spotify/system audio is detected.
 
-    If require_fresh_audio=True, the detector first waits for the input to go
-    quiet for a short moment. This prevents a manual skip from syncing the next
-    song to the tail of the previous Spotify browser audio.
+    Windows keeps the original VB-CABLE/PyAudio path. Linux first uses
+    sounddevice against a PulseAudio/PipeWire monitor/input device, which is the
+    Linux equivalent of listening to CABLE Output. If that is unavailable, it
+    falls back to the old PyAudio path and then to the timed buffer.
     """
+    if IS_LINUX:
+        pulse_detected = _wait_for_audio_pactl_linux(
+            timeout=timeout,
+            require_fresh_audio=require_fresh_audio,
+            close_event=close_event,
+            generation=generation,
+        )
+        if pulse_detected is True:
+            return True
+        if pulse_detected is False:
+            # The real system-audio monitor existed but no sound was seen.
+            # Try the older backends too, in case the user routed Firefox to a
+            # non-default sink or manually picked a PyAudio source.
+            pass
+
+        detected = _wait_for_audio_sounddevice_linux(
+            timeout=timeout,
+            require_fresh_audio=require_fresh_audio,
+            close_event=close_event,
+            generation=generation,
+        )
+        if detected:
+            return True
+        # Fall through to PyAudio as a backup in case sounddevice is unavailable
+        # but PyAudio can still see a monitor/default input.
+
     try:
         import numpy as np
         import pyaudio
 
-        p = pyaudio.PyAudio()
-        device_index = None
-        for i in range(p.get_device_count()):
-            dev = p.get_device_info_by_index(i)
-            if device_name.lower() in dev["name"].lower() and dev["maxInputChannels"] > 0:
-                device_index = i
-                break
+        with _suppress_native_audio_stderr():
+            p = pyaudio.PyAudio()
+            device_index, picked_name = _pick_pyaudio_input_device(p, device_name)
 
         if device_index is None:
-            p.terminate()
-            log.warning(f"Could not find audio device '{device_name}', using fallback buffer")
+            requested = _audio_device_override() or (device_name if IS_WINDOWS else "Linux monitor/default input")
+            try:
+                p.terminate()
+            except Exception:
+                pass
+            log.warning(f"Could not find audio device '{requested}', using fallback buffer")
             return False
 
-        stream = p.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=44100,
-            input=True,
-            input_device_index=device_index,
-            frames_per_buffer=1024,
-            stream_callback=None,
-        )
+        _AUDIO_DEVICE_CACHE.update({"name": picked_name, "index": device_index, "backend": "pyaudio"})
+
+        with _suppress_native_audio_stderr():
+            stream = p.open(
+                format=pyaudio.paInt16,
+                channels=1,
+                rate=44100,
+                input=True,
+                input_device_index=device_index,
+                frames_per_buffer=1024,
+                stream_callback=None,
+            )
 
         start_time = time.time()
         start_mono = time.monotonic()
@@ -501,9 +994,7 @@ def _wait_for_audio(
         quiet_arm_logged = False
 
         if require_fresh_audio:
-            log.info(
-                "Fresh Spotify audio gate enabled after skip; waiting for old audio tail to clear"
-            )
+            log.info("Fresh Spotify audio gate enabled after skip; waiting for old audio tail to clear")
 
         try:
             while time.time() - start_time < timeout:
@@ -524,35 +1015,34 @@ def _wait_for_audio(
                             armed = True
                             if not quiet_arm_logged:
                                 quiet_arm_logged = True
-                                log.info(
-                                    f"Fresh Spotify audio gate armed after {now_mono - start_mono:.2f}s quiet reset"
-                                )
+                                log.info(f"Fresh Spotify audio gate armed after {now_mono - start_mono:.2f}s quiet reset")
                     else:
                         quiet_since = None
 
-                    if (
-                        not armed
-                        and now_mono - start_mono >= FRESH_AUDIO_MAX_ARM_WAIT_SECONDS
-                    ):
+                    if not armed and now_mono - start_mono >= FRESH_AUDIO_MAX_ARM_WAIT_SECONDS:
                         armed = True
                         if not forced_arm_logged:
                             forced_arm_logged = True
-                            log.warning(
-                                "Fresh Spotify audio gate timed out waiting for silence; arming anyway"
-                            )
+                            log.warning("Fresh Spotify audio gate timed out waiting for silence; arming anyway")
 
                     time.sleep(0.05)
                     continue
 
                 if level > threshold:
-                    log.info(f"Audio detected on {device_name} after {time.time() - start_time:.2f}s")
+                    log.info(f"Audio detected on {picked_name or device_name} after {time.time() - start_time:.2f}s")
                     return True
                 time.sleep(0.05)
         finally:
-            stream.close()
-            p.terminate()
+            try:
+                stream.close()
+            except Exception:
+                pass
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
-        log.warning(f"No audio detected on {device_name} within {timeout}s")
+        log.warning(f"No audio detected on {picked_name or device_name} within {timeout}s")
         return False
 
     except ImportError:
@@ -562,12 +1052,127 @@ def _wait_for_audio(
         log.warning(f"Audio detection error: {e}, using fallback buffer")
         return False
 
+
+def _wait_for_audio_sounddevice_linux(
+    *,
+    timeout: float = 15.0,
+    threshold: float = 0.004,
+    require_fresh_audio: bool = False,
+    close_event: Optional[threading.Event] = None,
+    generation: int = 0,
+) -> bool:
+    """Linux audio detector using sounddevice + PulseAudio/PipeWire monitor sources."""
+    if not IS_LINUX:
+        return False
+
+    try:
+        import numpy as np
+        import sounddevice as sd
+    except Exception as e:
+        log.debug(f"Linux sounddevice audio detection unavailable: {e}")
+        return False
+
+    try:
+        timeout = max(1.0, float(timeout or 15.0))
+    except Exception:
+        timeout = 15.0
+
+    try:
+        audio_threshold = max(0.0001, float(threshold or 0.004))
+    except Exception:
+        audio_threshold = 0.004
+
+    with _suppress_native_audio_stderr():
+        device_index, device_label = _pick_sounddevice_input_device(sd)
+
+    if device_index is None:
+        log.warning("Could not find Linux monitor/default input for Spotify audio; using fallback buffer")
+        return False
+
+    _AUDIO_DEVICE_CACHE.update({"name": device_label, "index": device_index, "backend": "sounddevice"})
+    log.info(f"Linux Spotify audio detection using input: {device_label} ({device_index})")
+
+    event = threading.Event()
+    detected_at: Dict[str, float] = {"value": 0.0}
+    quiet_since: Dict[str, Optional[float]] = {"value": None}
+    quiet_ready: Dict[str, bool] = {"value": not bool(require_fresh_audio)}
+    started_at = time.monotonic()
+    forced_arm_logged = {"value": False}
+    quiet_arm_logged = {"value": False}
+
+    if require_fresh_audio:
+        log.info("Fresh Spotify audio gate enabled after skip; waiting for old audio tail to clear")
+
+    def callback(indata: Any, frames: int, time_info: Any, status: Any) -> None:
+        if event.is_set():
+            return
+        try:
+            rms = float(np.sqrt(np.mean(np.square(indata))))
+        except Exception:
+            return
+
+        now = time.monotonic()
+
+        if not quiet_ready["value"]:
+            if rms < (audio_threshold * 0.5):
+                if quiet_since["value"] is None:
+                    quiet_since["value"] = now
+                elif now - float(quiet_since["value"] or now) >= FRESH_AUDIO_QUIET_SECONDS:
+                    quiet_ready["value"] = True
+                    if not quiet_arm_logged["value"]:
+                        quiet_arm_logged["value"] = True
+                        log.info(f"Fresh Spotify audio gate armed after {now - started_at:.2f}s quiet reset")
+            else:
+                quiet_since["value"] = None
+
+            if not quiet_ready["value"] and now - started_at >= FRESH_AUDIO_MAX_ARM_WAIT_SECONDS:
+                quiet_ready["value"] = True
+                if not forced_arm_logged["value"]:
+                    forced_arm_logged["value"] = True
+                    log.warning("Fresh Spotify audio gate timed out waiting for silence; arming anyway")
+            return
+
+        if rms >= audio_threshold:
+            detected_at["value"] = now
+            event.set()
+
+    try:
+        with _suppress_native_audio_stderr():
+            stream_ctx = sd.InputStream(
+                device=device_index,
+                channels=1,
+                callback=callback,
+                blocksize=1024,
+            )
+            stream_ctx.__enter__()
+        try:
+            while time.monotonic() - started_at < timeout:
+                if close_event is not None and close_event.is_set():
+                    return False
+                if generation and not _is_latest_lyrics_generation(generation):
+                    return False
+                if event.wait(timeout=0.05):
+                    elapsed = float(detected_at.get("value") or time.monotonic()) - started_at
+                    log.info(f"Audio detected on {device_label} after {elapsed:.2f}s")
+                    return True
+        finally:
+            try:
+                stream_ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+    except Exception as e:
+        log.warning(f"Linux audio detection failed on {device_label}: {e}; using fallback buffer")
+        return False
+
+    log.warning(f"No audio detected on {device_label} within {timeout}s")
+    return False
+
 class FFTAudioMonitor:
     """
     Uses Stream_Analyzer from src.stream_analyzer to get real‑time FFT data.
     Provides smoothed bar levels and raw FFT for the visualizer.
     """
-    def __init__(self, device_name: str = "CABLE Output", bar_count: int = VISUALIZER_BAR_COUNT):
+    def __init__(self, device_name: Optional[str] = None, bar_count: int = VISUALIZER_BAR_COUNT):
         self.bar_count = bar_count
         self.levels = [0.0] * bar_count
         self.raw_fft = []
@@ -577,7 +1182,7 @@ class FFTAudioMonitor:
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._analyzer = None
-        self._device_name = device_name
+        self._device_name = device_name or get_karaoke_audio_device_name()
 
     def start(self) -> bool:
         if self.running:
@@ -604,31 +1209,45 @@ class FFTAudioMonitor:
 
     def _run(self):
         try:
+            # On Linux, the actual Spotify sync now uses PulseAudio/PipeWire monitor
+            # capture through parec. The optional Stream_Analyzer visualizer still
+            # goes through PyAudio/ALSA and can spam the terminal while probing fake
+            # surround/SPDIF/JACK devices. Keep Linux clean by default and use the
+            # built-in fallback visualizer animation unless explicitly enabled.
+            linux_real_fft = os.getenv("KARAOKE_REAL_FFT", "").strip().lower() in {"1", "true", "yes", "on"}
+            if IS_LINUX and not linux_real_fft:
+                self.available = False
+                log.info("Linux karaoke visualizer using quiet fallback animation. Set KARAOKE_REAL_FFT=1 to try PyAudio FFT.")
+                self._fallback_animation()
+                return
+
             import numpy as np
             import pyaudio
-            from src.stream_analyzer import Stream_Analyzer
 
-            p = pyaudio.PyAudio()
-            device_index = None
-            for i in range(p.get_device_count()):
-                dev = p.get_device_info_by_index(i)
-                if self._device_name.lower() in dev["name"].lower() and dev["maxInputChannels"] > 0:
-                    device_index = i
-                    break
-            p.terminate()
+            with _suppress_native_audio_stderr():
+                p = pyaudio.PyAudio()
+                device_index, picked_name = _pick_pyaudio_input_device(p, self._device_name)
+                p.terminate()
 
-            self._analyzer = Stream_Analyzer(
-                device=device_index,
-                rate=None,
-                FFT_window_size_ms=60,
-                updates_per_second=500,
-                smoothing_length_ms=50,
-                n_frequency_bins=self.bar_count,
-                visualize=False,
-                verbose=False,
-                height=VISUALIZER_HEIGHT,
-                window_ratio=24/9
-            )
+            if picked_name:
+                self._device_name = picked_name
+
+            # Stream_Analyzer imports pygame and initializes PortAudio. Suppress its
+            # native stdout/stderr chatter unless audio debugging is explicitly on.
+            with _suppress_native_audio_output():
+                from src.stream_analyzer import Stream_Analyzer
+                self._analyzer = Stream_Analyzer(
+                    device=device_index,
+                    rate=None,
+                    FFT_window_size_ms=60,
+                    updates_per_second=500,
+                    smoothing_length_ms=50,
+                    n_frequency_bins=self.bar_count,
+                    visualize=False,
+                    verbose=False,
+                    height=VISUALIZER_HEIGHT,
+                    window_ratio=24/9
+                )
             self.available = True
             log.info(f"FFTAudioMonitor started on device '{self._device_name}'")
 
@@ -858,7 +1477,7 @@ def _launch_karaoke_window_on_ui_thread(
     root.attributes("-topmost", True)
     root.config(bg="black")
 
-    audio_monitor = FFTAudioMonitor(device_name="CABLE Output", bar_count=VISUALIZER_BAR_COUNT)
+    audio_monitor = FFTAudioMonitor(device_name=get_karaoke_audio_device_name(), bar_count=VISUALIZER_BAR_COUNT)
     _current_karaoke_window = root
     _current_karaoke_close_event = close_event
     _current_karaoke_audio_monitor = audio_monitor

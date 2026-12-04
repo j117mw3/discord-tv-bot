@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import logging
 import time
+import os
+import platform
+import subprocess
 from typing import Any, Callable, Dict, List, Optional
 
 try:
@@ -13,7 +16,8 @@ except ImportError:
 
 log = logging.getLogger("tv_bot")
 
-
+OS_NAME = platform.system().strip().lower()
+IS_LINUX = OS_NAME == "linux"
 AUDIO_DEVICE_NAME_HINTS = (
     "cable output",
     "vb-audio",
@@ -22,30 +26,87 @@ AUDIO_DEVICE_NAME_HINTS = (
     "stereo mix",
     "loopback",
     "blackhole",
+    # Linux PipeWire/PulseAudio equivalents:
+    "monitor",
+    "pipewire",
+    "pulse",
+    "default",
 )
+AUDIO_DEVICE_ENV_VARS = ("SPOTIFY_AUDIO_DEVICE", "TV_AUDIO_DEVICE", "KARAOKE_AUDIO_DEVICE")
+
+
+def _audio_device_override() -> str:
+    for name in AUDIO_DEVICE_ENV_VARS:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _matches_device_override(device_name: str, override: str) -> bool:
+    name = str(device_name or "").strip().lower()
+    override_l = str(override or "").strip().lower()
+    return bool(name and override_l and (override_l == name or override_l in name))
+
+
+def _pactl_default_monitor_name() -> str:
+    if not IS_LINUX:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["pactl", "get-default-sink"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except Exception:
+        return ""
+    sink = (proc.stdout or "").strip()
+    return f"{sink}.monitor" if sink else ""
 
 
 def _find_virtual_audio_input_device(sd: Any) -> Optional[int]:
-    """Best-effort lookup for the same kind of loopback/virtual input used by karaoke."""
+    """Best-effort lookup for a loopback/monitor input used by Spotify progress sync."""
     try:
         devices = sd.query_devices()
     except Exception:
         return None
 
+    override = _audio_device_override()
+    pactl_monitor = _pactl_default_monitor_name()
     best_fallback: Optional[int] = None
+    best_hint: Optional[int] = None
+
     for idx, device in enumerate(devices):
         try:
             if int(device.get("max_input_channels") or 0) <= 0:
                 continue
-            name = str(device.get("name") or "").lower()
+            name = str(device.get("name") or "").strip()
+            lowered = name.lower()
         except Exception:
             continue
+
+        if override and _matches_device_override(name, override):
+            log.info("Spotify progress audio detection using override input: %s", name)
+            return idx
+
+        if pactl_monitor and (_matches_device_override(name, pactl_monitor) or lowered == pactl_monitor.lower()):
+            log.info("Spotify progress audio detection using default monitor input: %s", name)
+            return idx
 
         if best_fallback is None:
             best_fallback = idx
 
-        if any(hint in name for hint in AUDIO_DEVICE_NAME_HINTS):
-            return idx
+        if any(hint in lowered for hint in AUDIO_DEVICE_NAME_HINTS):
+            if "monitor" in lowered:
+                log.info("Spotify progress audio detection using monitor input: %s", name)
+                return idx
+            if best_hint is None:
+                best_hint = idx
+
+    if best_hint is not None:
+        return best_hint
 
     try:
         default_input = sd.default.device[0]

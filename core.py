@@ -7,7 +7,6 @@ import os
 import random
 import re
 import time
-import ctypes
 import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeAlias
@@ -16,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 import discord
 import vlc
 
+import platform_runtime
 from yt import yt_core as yt_tools
 from sptfy import sptfy_core as spotify_tools
 
@@ -51,7 +51,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("tv_bot")
 
-TV_SHOWS_PATH = r"C:\Shows"
+TV_SHOWS_PATH = platform_runtime.get_default_shows_path()
+SPOTIFY_BROWSER_LABEL = platform_runtime.SPOTIFY_BROWSER_LABEL
 BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
 GUILD_ID = int(os.getenv("TV_GUILD_ID", "0") or "0")
 TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID", "0") or "0")
@@ -2488,6 +2489,27 @@ class TVPlayer:
             "--no-snapshot-preview",
         ]
 
+        # Linux Mint/mini-PC fix:
+        # VLC can still probe EGL/VA-API/DRI3 video paths even with hardware
+        # decoding disabled, which creates noisy libEGL/libva warnings and can
+        # cause black/unstable output on machines without working GPU drivers.
+        # Force a plain X11 software video output on Linux by default. Windows
+        # keeps the exact old behavior. Set VLC_LINUX_VOUT=auto to let VLC choose.
+        if getattr(platform_runtime, "IS_LINUX", False):
+            linux_vout = os.getenv("VLC_LINUX_VOUT", "xcb_x11").strip()
+            if linux_vout and linux_vout.lower() not in {"auto", "default"}:
+                options.append(f"--vout={linux_vout}")
+            if os.getenv("VLC_LINUX_DISABLE_DIRECT_RENDERING", "1").strip().lower() not in {"0", "false", "no", "off"}:
+                options.append("--no-avcodec-dr")
+
+        extra_vlc_options = os.getenv("TV_BOT_EXTRA_VLC_OPTIONS", "").strip()
+        if extra_vlc_options:
+            try:
+                import shlex
+                options.extend(shlex.split(extra_vlc_options))
+            except Exception as e:
+                log.warning("Could not parse TV_BOT_EXTRA_VLC_OPTIONS: %s", e)
+
         if stream_mode:
             options.extend([
                 "--network-caching=8000",
@@ -2901,33 +2923,8 @@ class TVPlayer:
 
         return await self._play_next_queue_item(resume_previous=False)
 
-    async def stop_stream(self) -> bool:
-        if self.current_media_kind != MEDIA_KIND_STREAM:
-            return False
-
-        was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
-        self._cancel_stream_start_watchdog()
-        self._stop_spotify_browser()
-        spotify_tools.close_current_karaoke(invalidate_pending=True)
-        if was_spotify_stream:
-            self._ensure_vlc(stream_mode=False)
-
-        try:
-            async with player_lock:
-                if self.player is not None:
-                    self.player.stop()
-        except Exception:
-            pass
-
-        self._stream_started_at = 0.0
-        self._ignore_stream_end_until = 0.0
-        self.last_error = None
-
-        if await self._play_next_queue_item(resume_previous=True):
-            channel = await _get_tv_channel_safe()
-            await _repost_panel_safe(channel)
-            return True
-
+    def _clear_current_stream_state_after_stop(self) -> None:
+        """Return the player to local-TV idle state after a stream was stopped."""
         self._ensure_vlc(stream_mode=False)
         self.current_media_kind = MEDIA_KIND_SHOW
         self.current_show = None
@@ -2941,6 +2938,82 @@ class TVPlayer:
         self.episodes = []
         self.current_index = 0
         self._cancel_panel_progress_updates()
+
+    def _cleanup_current_stream_before_stop(self) -> None:
+        """Clean stream-only resources before either resuming local media or going idle."""
+        was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
+
+        self._cancel_spotify_end_task()
+        self._cancel_stream_start_watchdog()
+        self._stop_spotify_browser()
+        spotify_tools.close_current_karaoke(invalidate_pending=True)
+        self._stream_started_at = 0.0
+        self._ignore_stream_end_until = 0.0
+        self.last_error = None
+        self._force_fresh_spotify_audio_on_next_start = True
+
+        if was_spotify_stream:
+            self._ensure_vlc(stream_mode=False)
+
+    async def stop_stream_and_resume_local(self, *, clear_queue_items: bool = True) -> bool:
+        """Manual Stop for Spotify/YouTube mode: stop the stream and resume the saved local file.
+
+        This is intentionally different from the automatic stream-end path. Auto-end
+        can continue queued streams, but a user pressing Stop expects to leave stream
+        mode and return to the last local show/episode they interrupted.
+        """
+        if self.current_media_kind != MEDIA_KIND_STREAM:
+            return False
+
+        source_type = str(self.current_stream_source_type or "").strip().lower()
+        should_resume_local = source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}
+
+        if clear_queue_items:
+            clear_queue(cancel_prefetch=True)
+        else:
+            cancel_queue_prefetch_tasks()
+
+        self._cleanup_current_stream_before_stop()
+        self._cancel_pending_ui_tasks()
+
+        try:
+            async with player_lock:
+                if self.player is not None:
+                    self.player.stop()
+        except Exception:
+            pass
+
+        if should_resume_local and await self._resume_previous_local_video():
+            try:
+                channel = await _get_tv_channel_safe()
+                await _repost_panel_safe(channel)
+            except Exception as e:
+                log.warning("Could not repost panel after manual stream stop resume: %s", e)
+            return True
+
+        self._clear_current_stream_state_after_stop()
+        save_state(self)
+        return True
+
+    async def stop_stream(self) -> bool:
+        if self.current_media_kind != MEDIA_KIND_STREAM:
+            return False
+
+        self._cleanup_current_stream_before_stop()
+
+        try:
+            async with player_lock:
+                if self.player is not None:
+                    self.player.stop()
+        except Exception:
+            pass
+
+        if await self._play_next_queue_item(resume_previous=True):
+            channel = await _get_tv_channel_safe()
+            await _repost_panel_safe(channel)
+            return True
+
+        self._clear_current_stream_state_after_stop()
         save_state(self)
         return True
 
@@ -3059,66 +3132,8 @@ class TVPlayer:
         if self.get_time_ms() > 0:
             save_state(self)
 
-    def _get_player_hwnd(self) -> Optional[int]:
-        if self.player is None:
-            return None
-
-        try:
-            hwnd = self.player.get_hwnd()
-            if hwnd:
-                return int(hwnd)
-        except Exception:
-            pass
-
-        return None
-
     def _bring_vlc_to_front(self) -> bool:
-        hwnd = self._get_player_hwnd()
-        if not hwnd:
-            return False
-
-        try:
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-
-            SW_RESTORE = 9
-            HWND_TOPMOST = -1
-            HWND_NOTOPMOST = -2
-            SWP_NOMOVE = 0x0002
-            SWP_NOSIZE = 0x0001
-            SWP_SHOWWINDOW = 0x0040
-
-            fg_hwnd = user32.GetForegroundWindow()
-            current_thread_id = kernel32.GetCurrentThreadId()
-            fg_thread_id = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-            target_thread_id = user32.GetWindowThreadProcessId(hwnd, None)
-
-            user32.ShowWindow(hwnd, SW_RESTORE)
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-
-            attached_fg = False
-            attached_target = False
-
-            if fg_thread_id and fg_thread_id != current_thread_id:
-                attached_fg = bool(user32.AttachThreadInput(current_thread_id, fg_thread_id, True))
-            if target_thread_id and target_thread_id != current_thread_id:
-                attached_target = bool(user32.AttachThreadInput(current_thread_id, target_thread_id, True))
-
-            user32.BringWindowToTop(hwnd)
-            ok = bool(user32.SetForegroundWindow(hwnd))
-            user32.SetFocus(hwnd)
-            user32.SetActiveWindow(hwnd)
-
-            if attached_fg:
-                user32.AttachThreadInput(current_thread_id, fg_thread_id, False)
-            if attached_target:
-                user32.AttachThreadInput(current_thread_id, target_thread_id, False)
-
-            return ok or bool(user32.GetForegroundWindow() == hwnd)
-        except Exception as e:
-            log.warning("Could not bring VLC to front: %s", e)
-            return False
+        return platform_runtime.bring_vlc_to_front(self.player, log)
 
     def _set_fullscreen(self) -> None:
         async def _do() -> None:

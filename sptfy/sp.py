@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import platform
+import signal
 import shutil
 import subprocess
 import sys
@@ -19,6 +21,11 @@ from typing import Any, Dict, List, Optional
 from spotify_scraper import SpotifyClient
 
 log = logging.getLogger("tv_bot")
+
+OS_NAME = platform.system().strip().lower()
+IS_WINDOWS = OS_NAME == "windows"
+IS_LINUX = OS_NAME == "linux"
+SPOTIFY_BROWSER_LABEL = "Firefox" if IS_LINUX else "Edge"
 
 SPOTIFY_OPEN_TRACK_URL = "https://open.spotify.com/track/{track_id}"
 SPOTIFY_OPEN_PLAYLIST_URL = "https://open.spotify.com/playlist/{playlist_id}"
@@ -877,6 +884,143 @@ def get_collection_metadata(collection_url: str) -> Dict[str, Any]:
     return get_playlist_metadata(collection_url)
 
 
+
+def _find_firefox_executable() -> str:
+    """Find Firefox for Linux Spotify playback.
+
+    Set SPOTIFY_BROWSER to a custom Firefox-compatible executable if needed.
+    """
+    candidates = [
+        os.getenv("SPOTIFY_BROWSER", ""),
+        shutil.which("firefox"),
+        shutil.which("firefox-esr"),
+        shutil.which("firefox-bin"),
+        "/usr/bin/firefox",
+        "/snap/bin/firefox",
+        "/var/lib/flatpak/exports/bin/org.mozilla.firefox",
+        os.path.expanduser("~/.local/share/flatpak/exports/bin/org.mozilla.firefox"),
+    ]
+
+    for item in candidates:
+        if not item:
+            continue
+        item = str(item).strip()
+        p = Path(item)
+        if p.exists() or shutil.which(item):
+            return str(p if p.exists() else item)
+
+    raise RuntimeError("Firefox was not found. Install Firefox or set SPOTIFY_BROWSER=/path/to/firefox.")
+
+
+def _spotify_firefox_profile_dir() -> Path:
+    """Dedicated persistent Firefox profile for Spotify.
+
+    The first time this opens, log into Spotify once in the Firefox window. The
+    profile is kept so future queued tracks can keep using that login.
+    """
+    override = os.getenv("SPOTIFY_FIREFOX_PROFILE", "").strip()
+    if override:
+        profile_dir = Path(override).expanduser()
+    else:
+        profile_dir = Path.cwd() / "spotify_firefox_profile"
+
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    return profile_dir
+
+
+def _open_spotify_in_firefox(url: str, auto_close_after_ms: int = 0) -> Dict[str, Any]:
+    firefox = _find_firefox_executable()
+    profile_dir = _spotify_firefox_profile_dir()
+
+    cmd = [
+        firefox,
+        "--no-remote",
+        "--new-instance",
+        "--profile",
+        str(profile_dir),
+        "--new-window",
+        url,
+    ]
+
+    launcher_proc = None
+    try:
+        launcher_proc = subprocess.Popen(
+            cmd,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        log.info("Opened Spotify in Firefox using profile: %s", profile_dir)
+
+        browser_info: Dict[str, Any] = {
+            "browser": "firefox",
+            "platform": "linux",
+            "launcher_proc": launcher_proc,
+            "pid": launcher_proc.pid,
+            "profile_dir": str(profile_dir),
+        }
+
+        if auto_close_after_ms > 0:
+            def close_later() -> None:
+                time.sleep(auto_close_after_ms / 1000.0)
+                close_spotify_browser(browser_info)
+                log.info("Auto-closed Firefox browser after %.1fs", auto_close_after_ms / 1000.0)
+
+            threading.Thread(target=close_later, daemon=True).start()
+
+        return browser_info
+    except Exception as e:
+        if launcher_proc and launcher_proc.poll() is None:
+            try:
+                launcher_proc.terminate()
+            except Exception:
+                pass
+        raise RuntimeError(f"Could not open Spotify in Firefox: {e}") from e
+
+
+def _close_spotify_firefox_browser(browser_info: Optional[Dict[str, Any]]) -> None:
+    if not browser_info:
+        return
+
+    proc = browser_info.get("launcher_proc")
+    pid = None
+    try:
+        pid = int(browser_info.get("pid") or (proc.pid if proc else 0) or 0)
+    except Exception:
+        pid = None
+
+    if proc is not None and proc.poll() is not None:
+        return
+
+    # Because Firefox was launched with start_new_session=True, killing the
+    # process group closes only the bot's dedicated Spotify Firefox instance.
+    if pid:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            log.info("Terminated Spotify Firefox process group (PID %s)", pid)
+        except Exception as e:
+            log.debug("Firefox SIGTERM failed: %s", e)
+
+    if proc is not None:
+        try:
+            proc.wait(timeout=5)
+            return
+        except Exception:
+            pass
+
+    if pid:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            log.info("Killed Spotify Firefox process group (PID %s)", pid)
+        except Exception as e:
+            log.debug("Firefox SIGKILL failed: %s", e)
+
+    if proc is not None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
 def _find_edge_executable() -> str:
     candidates = [
         shutil.which("msedge"),
@@ -1030,6 +1174,15 @@ def _terminate_process(pid: int) -> bool:
 
 
 def open_spotify_in_edge_minimized(url: str, auto_close_after_ms: int = 0) -> Dict[str, Any]:
+    """Open Spotify playback in the correct browser for the current OS.
+
+    Function name stays the same so the rest of the bot does not change:
+    - Windows: Microsoft Edge app window, original behavior.
+    - Linux: Firefox with a dedicated persistent Spotify profile.
+    """
+    if IS_LINUX:
+        return _open_spotify_in_firefox(url, auto_close_after_ms=auto_close_after_ms)
+
     edge = _find_edge_executable()
     cmd = [edge, "--new-window", f"--app={url}"]
 
@@ -1075,6 +1228,8 @@ def open_spotify_in_edge_minimized(url: str, auto_close_after_ms: int = 0) -> Di
             def close_later():
                 time.sleep(auto_close_after_ms / 1000.0)
                 close_spotify_browser({
+                    "browser": "edge",
+                    "platform": "windows",
                     "launcher_proc": launcher_proc,
                     "actual_pid": actual_pid,
                     "hwnd": hwnd,
@@ -1083,6 +1238,8 @@ def open_spotify_in_edge_minimized(url: str, auto_close_after_ms: int = 0) -> Di
             threading.Thread(target=close_later, daemon=True).start()
 
         return {
+            "browser": "edge",
+            "platform": "windows",
             "launcher_proc": launcher_proc,
             "actual_pid": actual_pid,
             "hwnd": hwnd,
@@ -1092,9 +1249,12 @@ def open_spotify_in_edge_minimized(url: str, auto_close_after_ms: int = 0) -> Di
             launcher_proc.terminate()
         raise RuntimeError(f"Could not open Spotify in Edge: {e}") from e
 
-
 def close_spotify_browser(browser_info: Optional[Dict[str, Any]]) -> None:
     if not browser_info:
+        return
+
+    if str(browser_info.get("browser") or "").lower() == "firefox" or str(browser_info.get("platform") or "").lower() == "linux":
+        _close_spotify_firefox_browser(browser_info)
         return
 
     launcher_proc = browser_info.get("launcher_proc")

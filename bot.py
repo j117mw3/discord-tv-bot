@@ -23,7 +23,7 @@ _last_panel_state_signature: Optional[tuple] = None
 _last_panel_edit_at: float = 0.0
 
 PANEL_EDIT_MIN_INTERVAL_SECONDS = 1.5
-PANEL_PROGRESS_BUCKET_MS = 6_000
+PANEL_PROGRESS_BUCKET_MS = 15_000
 DISCORD_RETRY_ATTEMPTS = 10
 DISCORD_RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0)
 
@@ -163,7 +163,7 @@ def _panel_progress_bucket() -> Optional[int]:
     if current_ms < 0:
         return None
 
-    # For normal videos/songs, this changes every 5 seconds. If a live stream has
+    # For normal videos/songs, this changes every 15 seconds. If a live stream has
     # no known length, still use elapsed time so the panel can refresh if needed.
     if length_ms <= 0 and core.tv.current_media_kind != core.MEDIA_KIND_STREAM:
         return None

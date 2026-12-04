@@ -1219,7 +1219,7 @@ def build_embed() -> discord.Embed:
 
     if is_stream:
         if getattr(core.tv, "current_stream_source_type", "") == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
-            footer += "  ·  Spotify metadata from Web API · playback opened in Edge"
+            footer += f"  ·  Spotify metadata from Web API · playback opened in {getattr(core, 'SPOTIFY_BROWSER_LABEL', 'browser')}"
         else:
             footer += "  ·  Stream loaded from Streams.json"
     e.set_footer(text=footer)
@@ -1562,7 +1562,7 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     notice_title = "⏭  Stream Queued Next" if moved_next_count else "📑  Stream Queued"
                     notice_name = derived_name
                 elif source_type == core.STREAM_SOURCE_SPOTIFY:
-                    queue_note = "Spotify metadata is saved now. It will open in Edge when its turn comes."
+                    queue_note = f"Spotify metadata is saved now. It will open in {getattr(core, 'SPOTIFY_BROWSER_LABEL', 'the browser')} when its turn comes."
                     notice_title = "⏭  Stream Queued Next" if moved_next_count else "📑  Stream Queued"
                     notice_name = derived_name
                 else:
@@ -1957,7 +1957,7 @@ class ShowsMenu(Select):
             discord.SelectOption(
                 label="Refresh Library",
                 value="refresh",
-                description="Rescan C:\\Shows",
+                description=f"Rescan {core.TV_SHOWS_PATH}",
                 emoji="🔄",
             ),
             discord.SelectOption(
@@ -2273,7 +2273,7 @@ class MainControlView(View):
                     discord.SelectOption(
                         label="Refresh Library",
                         value="refresh",
-                        description="Rescan C:\\Shows",
+                        description=f"Rescan {core.TV_SHOWS_PATH}",
                         emoji="🔄",
                     ),
                     discord.SelectOption(
@@ -2344,7 +2344,11 @@ class MainControlView(View):
             STREAM_SKIP_IN_PROGRESS = False
             STREAM_START_IN_PROGRESS = False
 
-            await core.tv.stop_everything(clear_queue_items=True)
+            source_type = str(getattr(core.tv, "current_stream_source_type", "") or "").strip().lower()
+            if source_type in {getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"), getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube")}:
+                await core.tv.stop_stream_and_resume_local(clear_queue_items=True)
+            else:
+                await core.tv.stop_everything(clear_queue_items=True)
 
             if update_panel is not None:
                 await update_panel()
@@ -3320,7 +3324,7 @@ class StreamSelect(Select):
             source_type = str(stream.get("source_type", "")).lower()
             desc = "Play this live stream"
             if source_type == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
-                desc = "Open Spotify in Edge and show metadata"
+                desc = f"Open Spotify in {getattr(core, 'SPOTIFY_BROWSER_LABEL', 'browser')} and show metadata"
             elif source_type == getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube"):
                 desc = "Resolve via yt-dlp then play in VLC"
             options.append(

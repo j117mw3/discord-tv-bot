@@ -1,20 +1,26 @@
-# Discord TV Bot 7.2.3
+# Discord TV Bot 8.0.0
 
-## Cookie fallback after Android VR failures
+## Windows and Linux runtime support
 
-This patch makes YouTube extraction more resilient by trying the local cookie file after any failed Android VR attempt, including timeouts and empty output.
+Version 8 introduces a platform abstraction so the bot can run on Linux as well as Windows. It keeps the Windows Edge workflow and adds Firefox-based Spotify playback, Linux audio-device discovery, and Linux VLC focus handling.
 
-### Fixed
+### Highlights
 
-- Run cookie fallback for timeout, non-zero exit, empty output, and sign-in failures.
-- Preserve the original Android VR failure alongside the fallback error for useful logs.
-- Apply the same fallback behavior to metadata, playlist, and playable-URL resolution.
+- Run on Linux with `run_bot.sh`, Firefox, PipeWire/PulseAudio monitor inputs, and VLC.
+- Use a dedicated Firefox profile for Spotify login and controlled cleanup.
+- Detect platform-specific default show paths and browser labels.
+- Bring VLC forward with Windows APIs or Linux `wmctrl`/`xdotool` fallbacks.
+- Improve cross-platform karaoke window, audio-device, and process handling.
+- Include a Linux setup guide and a real pip `requirements.txt`.
 
-### Upgrade notes
+### Breaking/upgrade notes
 
-- Drop-in update for 7.2.2; no state migration is required.
-- No cookie file is included. If required, export your own Netscape-format cookies to `yt/cookies.txt` and never upload or share them.
+- This is a major release because launcher, browser, audio, and window-management behavior now depends on the host OS.
+- Windows defaults to `C:\\Shows`; Linux defaults to `~/Videos`. Override with `TV_SHOWS_PATH`.
+- Linux Spotify users must sign in once through the dedicated Firefox profile.
+- No Discord token or YouTube cookie file is bundled. Set `TV_BOT_TOKEN` and `TV_CHANNEL_ID` yourself and keep any `yt/cookies.txt` private.
 
 ### Install and run
 
-Install with `python -m pip install -r requirements.txt`, set `TV_BOT_TOKEN` and `TV_CHANNEL_ID`, then launch `run_bot.bat`.
+- Windows: install Python 3.11 and VLC, run `python -m pip install -r requirements.txt`, set `TV_BOT_TOKEN` and `TV_CHANNEL_ID`, then run `run_bot.bat`.
+- Linux: follow `LINUX_SETUP.txt`, export `TV_BOT_TOKEN` and `TV_CHANNEL_ID`, then run `chmod +x run_bot.sh && ./run_bot.sh`.
