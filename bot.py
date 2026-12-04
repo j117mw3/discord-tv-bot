@@ -627,6 +627,7 @@ async def on_ready() -> None:
             core.log.warning("TV channel is not available yet. Panel will retry from watchdog: %s", e)
 
         state = core.load_state()
+        core.tv.last_local_episode = state.get("last_local_episode")
         try:
             core.apply_tv_settings(state.get("volume", core.VLC_DEFAULT_VOLUME))
         except OSError:

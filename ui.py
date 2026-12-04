@@ -3123,8 +3123,6 @@ def show_browser_embed(
     )
     if core.tv.current_show and not queue_mode:
         footer += "  ·  ▶ = current show"
-    if not queue_mode:
-        footer += "  ·  Intro/Outro buttons: green = watch, red = skip"
     e.set_footer(text=footer)
     return e
 
@@ -3248,6 +3246,34 @@ class ShowSelect(Select):
         )
 
 
+def _find_previous_local_episode() -> Optional[tuple[str, Path]]:
+    shows = core.get_shows()
+    active = core.tv.get_started_local_episode()
+    reference = active or core.tv.last_local_episode
+    if reference:
+        show, path = reference
+        path = Path(path)
+        if path in shows.get(show, ()):
+            return show, path
+        return None
+
+    # Older state files have no last-episode pointer. Use an unambiguous
+    # episode stem from history rather than a possibly reordered index.
+    for entry in reversed(_load_history_entries()):
+        if _history_entry_stream_url(entry) or entry.get("online_episode"):
+            continue
+        show = _history_entry_show_name(entry)
+        if show == online_catalog.SHOW_NAME or show.startswith("Stream · "):
+            continue
+        episodes = shows.get(show, [])
+        stem = _history_entry_episode_name(entry)
+        matching = [episode for episode in episodes if episode.stem == stem]
+        if len(matching) == 1:
+            return show, matching[0]
+        return None
+    return None
+
+
 class ShowBrowserView(View):
     def __init__(self, shows: dict[str, List[Path]], page: int = 0, queue_mode: bool = False) -> None:
         super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
@@ -3278,10 +3304,46 @@ class ShowBrowserView(View):
             suggestions_btn.callback = self._open_suggestions
             self.add_item(suggestions_btn)
 
+            previous_btn = Button(label="Previous", style=discord.ButtonStyle.secondary, row=nav_row)
+            previous_btn.callback = self._open_previous
+            self.add_item(previous_btn)
         else:
             add_stream_btn = Button(label="➕ Add Stream", style=discord.ButtonStyle.primary, row=nav_row)
             add_stream_btn.callback = self._open_add_stream
             self.add_item(add_stream_btn)
+
+    async def _open_previous(self, inter: discord.Interaction) -> None:
+        if not await _defer_component_interaction_safely(inter, "previous local episode"):
+            return
+
+        destination = await asyncio.to_thread(_find_previous_local_episode)
+        if destination is None:
+            await inter.followup.send("Your last local episode is unavailable in the library.", ephemeral=True)
+            return
+
+        show_name, episode = destination
+        seasons, root_episodes = core.get_show_seasons(show_name)
+        context = (seasons, root_episodes) if seasons else None
+        episodes, season_page = root_episodes, 0
+        for index, (_, season_episodes) in enumerate(seasons, start=bool(root_episodes)):
+            if episode in season_episodes:
+                episodes, season_page = season_episodes, index // 25
+                break
+        if episode not in episodes:
+            await inter.followup.send("Your last local episode is unavailable in the library.", ephemeral=True)
+            return
+
+        page = episodes.index(episode) // core.EPISODES_PER_PAGE
+        await _edit_component_message_safely(
+            inter,
+            action_name="previous local episode",
+            embed=episode_browser_embed(show_name, episodes, page, previous_episode=episode),
+            view=EpisodeBrowserView(
+                show_name, episodes, page, season_context=context,
+                return_page=self.page, season_page=season_page, previous_episode=episode,
+            ),
+            attachments=[],
+        )
 
     def _make_page_cb(self, new_page: int):
         async def cb(inter: discord.Interaction) -> None:
@@ -3584,18 +3646,20 @@ def episode_browser_embed(
     episodes: List[Path],
     page: int,
     queue_mode: bool = False,
+    previous_episode: Optional[Path] = None,
 ) -> discord.Embed:
     total_pg = max(1, (len(episodes) + core.EPISODES_PER_PAGE - 1) // core.EPISODES_PER_PAGE)
     start = page * core.EPISODES_PER_PAGE
     end = min(start + core.EPISODES_PER_PAGE, len(episodes))
-    current_ep = core.tv.get_current_ep_index() if core.tv.current_show == show_name else -1
+    current_index = core.tv.get_current_ep_index() if core.tv.current_show == show_name else -1
+    current_episode = core.tv.episodes[current_index] if 0 <= current_index < len(core.tv.episodes) else None
 
     lines = []
     current_season_header: Optional[str] = None
 
     for i, ep in enumerate(episodes[start:end]):
         abs_i = start + i
-        marker = "▶ " if abs_i == current_ep and not queue_mode else ""
+        marker = "▶ " if ep == current_episode and not queue_mode else ""
         pretty_code, pretty_title = _parse_episode_display_name(ep.stem)
 
         season_header = None
@@ -3607,7 +3671,8 @@ def episode_browser_embed(
             lines.append(f"\n**{season_header}**")
 
         number_label = pretty_code if pretty_code else f"Ep {abs_i + 1}"
-        lines.append(f"`{number_label}` {marker}{pretty_title[:75]}")
+        previous_label = "  ·  **Last watched**" if ep == previous_episode else ""
+        lines.append(f"`{number_label}` {marker}{pretty_title[:75]}{previous_label}")
 
     prefix = "📑" if queue_mode else "📺"
     e = discord.Embed(
@@ -3621,7 +3686,7 @@ def episode_browser_embed(
         if queue_mode else
         f"{len(episodes)} episodes total — select an episode below to play"
     )
-    if current_ep >= 0 and not queue_mode:
+    if current_episode in episodes and not queue_mode:
         footer += "  ·  ▶ = now playing"
     e.set_footer(text=footer)
     return e
@@ -3751,6 +3816,7 @@ class EpisodeBrowserView(View):
         queue_mode: bool = False,
         return_page: int = 0,
         season_page: int = 0,
+        previous_episode: Optional[Path] = None,
     ) -> None:
         super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.show_name = show_name
@@ -3760,6 +3826,7 @@ class EpisodeBrowserView(View):
         self.queue_mode = queue_mode
         self.return_page = return_page
         self.season_page = season_page
+        self.previous_episode = previous_episode
 
         if episodes:
             self.add_item(
@@ -3807,7 +3874,9 @@ class EpisodeBrowserView(View):
         async def cb(inter: discord.Interaction) -> None:
             if not await _defer_component_interaction_safely(inter, "episode browser page"):
                 return
-            embed = episode_browser_embed(show_name, episodes, new_page, queue_mode=queue_mode)
+            embed = episode_browser_embed(
+                show_name, episodes, new_page, queue_mode=queue_mode, previous_episode=self.previous_episode,
+            )
             view = EpisodeBrowserView(
                 show_name,
                 episodes,
@@ -3816,6 +3885,7 @@ class EpisodeBrowserView(View):
                 queue_mode=queue_mode,
                 return_page=return_page,
                 season_page=self.season_page,
+                previous_episode=self.previous_episode,
             )
             await _edit_component_message_safely(
                 inter,

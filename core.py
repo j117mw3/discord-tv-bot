@@ -376,12 +376,15 @@ def find_show_art(show_name: str) -> Optional[Path]:
 
 
 def save_state(player: "TVPlayer") -> None:
+    if episode := player.get_started_local_episode():
+        player.last_local_episode = (episode[0], str(episode[1]))
     pos_ms = max(0, player.get_time_ms())
     state = {
         "online_episode": player.current_online_episode,
         "resume_online_episode": player.resume_online_episode,
         "online_continuation_paused": player.online_continuation_paused,
         "media_kind": player.current_media_kind,
+        "last_local_episode": player.last_local_episode,
         "show": player.current_show,
         "episode": player.current_index,
         "episode_stem": player.get_current_ep_name() or "",
@@ -439,6 +442,11 @@ def load_state() -> dict:
         return {}
 
     state: dict = {}
+
+    last_local_episode = raw.get("last_local_episode")
+    if (isinstance(last_local_episode, list) and len(last_local_episode) == 2
+            and all(isinstance(value, str) and value for value in last_local_episode)):
+        state["last_local_episode"] = tuple(last_local_episode)
 
     context = raw.get("online_episode")
     if isinstance(context, dict) and context.get("show_id") == online_catalog.SHOW_ID and online_catalog.catalog.get(context.get("episode_id", "")):
@@ -3362,6 +3370,7 @@ class TVPlayer:
         self._vlc_lock = threading.RLock()
         self.current_show: Optional[str] = None
         self.current_media_kind: str = MEDIA_KIND_SHOW
+        self.last_local_episode: Optional[Tuple[str, str]] = None
         self.current_stream_category: Optional[str] = None
         self.current_stream_name: Optional[str] = None
         self.current_stream_title: Optional[str] = None
@@ -3525,6 +3534,23 @@ class TVPlayer:
                 await self.stop_everything(clear_queue_items=False)
             return False
 
+    def get_started_local_episode(self) -> Optional[Tuple[str, Path]]:
+        if self.current_media_kind != MEDIA_KIND_SHOW:
+            return None
+        with self._vlc_lock:
+            if (self.current_media_kind != MEDIA_KIND_SHOW or not self._started_playback
+                    or not self.current_show or self.player is None):
+                return None
+            try:
+                if self.player.get_state() not in (vlc.State.Playing, vlc.State.Paused, vlc.State.Ended):
+                    return None
+                index = self.get_actual_ep_index()
+                if 0 <= index < len(self.episodes):
+                    return self.current_show, self.episodes[index]
+            except Exception:
+                return None
+        return None
+
     def _save_current_show_bookmark(self) -> None:
         if self.current_media_kind != MEDIA_KIND_SHOW or not self.current_show:
             return
@@ -3547,6 +3573,7 @@ class TVPlayer:
                     return
                 if position_ms < 0 or self.get_actual_ep_index() != index:
                     return
+                self.last_local_episode = (self.current_show, str(self.episodes[index]))
                 if state == vlc.State.Ended:
                     index += 1
 
@@ -7009,6 +7036,10 @@ class TVPlayer:
             current_mrl = self._normalize_media_location(media.get_mrl())
         except Exception:
             return -1
+        finally:
+            release = getattr(media, "release", None)
+            if release is not None:
+                release()
 
         for i, ep in enumerate(self.episodes):
             candidates = [get_episode_playback_mrl(ep), str(ep)]
