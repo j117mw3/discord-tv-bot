@@ -1036,7 +1036,6 @@ def get_youtube_stdout_stream_commands(url: str) -> List[Tuple[str, List[str]]]:
     common = [
         "--no-playlist",
         "--no-progress",
-        "--no-warnings",
         "--extractor-args", "youtube:player_client=mweb",
         "--format", YOUTUBE_STDOUT_FORMAT_SELECTOR,
         "--format-sort", YOUTUBE_FORMAT_SORT_1080,

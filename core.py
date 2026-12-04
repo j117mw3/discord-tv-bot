@@ -5757,10 +5757,18 @@ class TVPlayer:
         def drain_stderr():
             try:
                 for raw in iter(process.stderr.readline, b""):
-                    # Preserve only a transport classification, never signed URLs.
-                    if b"403" in raw or b"Forbidden" in raw:
-                        errors.append("HTTP 403")
-                        del errors[:-1]
+                    # Keep fixed labels only. Downloader output may include credentials.
+                    line = raw.lower()
+                    category = None
+                    if b"http error 403" in line or b"403 forbidden" in line:
+                        category = "HTTP 403"
+                    elif (b"challenge solving failed" in line
+                          or b"error solving " in line and b"challenge" in line):
+                        category = "YouTube JavaScript challenge solver failed"
+                    elif b"requested format is not available" in line:
+                        category = "requested combined format unavailable"
+                    if category and category not in errors:
+                        errors.append(category)
             except (OSError, ValueError):
                 pass
 
@@ -5772,8 +5780,12 @@ class TVPlayer:
             self._youtube_retained_stream = cache
             cache.wait_ready(timeout)
         except Exception as exc:
+            if process.poll() is not None:
+                # The producer can exit before its stderr reader sees the last line.
+                thread.join(timeout=0.5)
             self._stop_youtube_remux_bridge()
-            raise RuntimeError(f"YouTube retained transport failed: {errors[0] if errors else exc}") from exc
+            categories = ", ".join(errors)
+            raise RuntimeError(f"YouTube retained transport failed: {categories or exc}") from exc
         self._youtube_remux_url = "retained://youtube"
         log.info("[YouTube] Retained-data input ready; native seeking stays in the same media")
         return self._youtube_remux_url
@@ -5794,6 +5806,7 @@ class TVPlayer:
                 return self._prepare_youtube_retained_stream(process, 15.0)
             except RuntimeError as exc:
                 last_error = str(exc)
+                log.warning("[YouTube] Retained yt-dlp attempt failed (%s): %s", label, last_error)
         raise RuntimeError(last_error)
 
     def _start_youtube_remux_bridge(

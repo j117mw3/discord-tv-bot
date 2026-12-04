@@ -1,8 +1,8 @@
-# 9.0.13 - Previous Show control
+# 9.0.14 - YouTube diagnostics and VOD controls
 
 ### Added
 
-- Adds a Previous Show action for returning to the earlier show selection.
+- Adds YouTube playback diagnostics and video-on-demand controls.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.

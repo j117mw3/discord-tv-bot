@@ -57,11 +57,11 @@ def source_for(url, metadata, settings):
             if match:
                 return ("chat", match[1])
         video = youtube_id(url) if settings.comments else None
-        if not video or metadata.get("live_status") != "not_live":
+        if not video or metadata.get("live_status") in {"is_live", "is_upcoming"}:
             return None
         duration = float(metadata["duration"])
-        width, height = int(metadata["width"]), int(metadata["height"])
-        if 0 < duration <= 180 and 0 < width <= height:
+        width, height = int(metadata.get("width") or 16), int(metadata.get("height") or 9)
+        if math.isfinite(duration) and duration > 0 and width > 0 and height > 0:
             return ("comments", video, duration, width, height)
     except (ValueError, KeyError, TypeError, OverflowError):
         return None
@@ -289,7 +289,7 @@ class Overlays:
                 if len(self.comment_cache) > 128:
                     self.comment_cache.popitem(last=False)
             except (OSError, RuntimeError, asyncio.TimeoutError, ValueError, TypeError, AttributeError):
-                log.info("YouTube Shorts comments fetch failed")
+                log.info("YouTube comments fetch failed")
                 await report("Could not load")
                 return
         await report("Ready" if self.comments else "No comments available")
