@@ -42,7 +42,11 @@ ANDROID_VR_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/91.0.4472.114 Mobile Safari/537.36"
 )
-ANDROID_VR_EXTRACTOR_ARGS = ["--extractor-args", "youtube:client=android_vr"]
+# Updated extractor arguments – no custom User-Agent, no --remote-components
+ANDROID_VR_EXTRACTOR_ARGS = [
+    "--extractor-args", "youtube:client=android_vr",
+    "--extractor-args", "youtube:player_client=android_vr",
+]
 
 
 def is_youtube_url(url: str) -> bool:
@@ -264,7 +268,6 @@ def get_youtube_playlist_items(
 
 def _yt_dlp_command_base(use_android_vr: bool = False) -> List[str]:
     """Return base command list for yt-dlp with optional Android VR client."""
-    remote_args = ["--remote-components", "ejs:npm"]
     base = []
     if importlib.util.find_spec("yt_dlp") is not None:
         base = [sys.executable, "-m", "yt_dlp"]
@@ -276,10 +279,10 @@ def _yt_dlp_command_base(use_android_vr: bool = False) -> List[str]:
                 "or make sure the standalone yt-dlp executable is on PATH."
             )
         base = [yt_dlp_exe]
-    base.extend(remote_args)
+    # Removed --remote-components ejs:npm
     if use_android_vr:
         base.extend(ANDROID_VR_EXTRACTOR_ARGS)
-        base.extend(["--user-agent", ANDROID_VR_USER_AGENT])
+        # No --user-agent – yt-dlp sets the correct one for android_vr
     return base
 
 
