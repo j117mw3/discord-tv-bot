@@ -53,7 +53,7 @@ class Subtitles:
         self.scanned = False
         self.sidecars = []
 
-    def apply(self, vlc, player, enabled, token, local_path=None):
+    def apply(self, vlc, player, enabled, token, local_path=None, youtube_path=None):
         media = player.get_media()
         if media is None:
             return
@@ -77,6 +77,12 @@ class Subtitles:
             tracks = read_tracks(vlc, media, player, subtitles=True)
             english = next((track.id for track in tracks if is_english(track)), None)
             available = [track.id for track in tracks]
+            if not self.attached and youtube_path is not None:
+                if player.add_slave(vlc.MediaSlaveType.subtitle, youtube_path.resolve().as_uri(), True) == 0:
+                    self.pre_attach_ids = set(available)
+                    self.attached = True
+                    return True
+                return False
             if english is None and not self.attached:
                 if not self.scanned:
                     self.sidecars = matching_sidecars(local_path or local_media_path(key[1]))
@@ -91,7 +97,8 @@ class Subtitles:
             if self.attached and self.sidecar_id not in available:
                 added = [track_id for track_id in available if track_id not in self.pre_attach_ids]
                 self.sidecar_id = selected if selected in added else next(iter(added), None)
-            choice = next((track_id for track_id in (english, self.sidecar_id, self.default_id, *available)
+            preferred = (self.sidecar_id, english) if youtube_path is not None else (english, self.sidecar_id)
+            choice = next((track_id for track_id in (*preferred, self.default_id, *available)
                            if track_id in available), None)
             if choice is not None and choice != selected:
                 player.video_set_spu(choice)

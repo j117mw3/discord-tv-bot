@@ -15,11 +15,36 @@ from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 
+from yt import features
+
 log = logging.getLogger(__name__)
 SHARE_ID = re.compile(r"/live/([0-9a-f]{32})\.m3u8")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 TEXT_LIMIT = 240
 CHAT_RETENTION = 150
+
+
+def youtube_id(url):
+    try:
+        parsed = urlsplit(url or "")
+        if (parsed.scheme not in {"http", "https"} or parsed.username or parsed.password
+                or parsed.port not in (None, 80, 443)):
+            return None
+        if parsed.hostname == "youtu.be":
+            video = parsed.path.strip("/")
+        elif parsed.hostname in {"www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com"}:
+            if parsed.path == "/watch":
+                values = parse_qs(parsed.query).get("v", [])
+                video = values[0] if len(values) == 1 else ""
+            elif parsed.path.startswith(("/shorts/", "/live/")):
+                video = parsed.path.split("/")[-1]
+            else:
+                video = ""
+        else:
+            return None
+        return video if VIDEO_ID.fullmatch(video) else None
+    except (ValueError, TypeError):
+        return None
 
 
 def source_for(url, metadata, settings):
@@ -31,17 +56,8 @@ def source_for(url, metadata, settings):
             match = SHARE_ID.fullmatch(source.path)
             if match:
                 return ("chat", match[1])
-        if not settings.comments or source.hostname not in {"www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"}:
-            return None
-        if source.hostname == "youtu.be":
-            video = source.path.strip("/")
-        elif source.path.startswith("/shorts/"):
-            video = source.path.removeprefix("/shorts/")
-        elif source.path == "/watch":
-            video = parse_qs(source.query).get("v", [""])[0]
-        else:
-            return None
-        if not VIDEO_ID.fullmatch(video) or metadata.get("live_status") != "not_live":
+        video = youtube_id(url) if settings.comments else None
+        if not video or metadata.get("live_status") != "not_live":
             return None
         duration = float(metadata["duration"])
         width, height = int(metadata["width"]), int(metadata["height"])
@@ -170,8 +186,10 @@ class OverlayDisplay:
 
 
 class Overlays:
-    def __init__(self, snapshot, preferences, display=None):
+    def __init__(self, snapshot, preferences, display=None, status=None):
         self.snapshot = snapshot
+        self.status = status
+        self.comment_cache = OrderedDict()
         self.preferences = preferences
         self.display = display or OverlayDisplay()
         endpoint = os.getenv("GOONFLIX_OVERLAY_URL", "https://gf.xevio.org").rstrip("/")
@@ -188,7 +206,7 @@ class Overlays:
         self.comments = []
 
     async def run(self):
-        if not self.endpoint or not sys.platform.startswith("linux") or not os.getenv("DISPLAY"):
+        if not sys.platform.startswith("linux") or not os.getenv("DISPLAY"):
             return
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         feed = None
@@ -211,7 +229,7 @@ class Overlays:
                         self.chat = Chat()
                         self.comments = []
                         current = key
-                        feed = asyncio.create_task(self._receive(session, key[1])) if key else None
+                        feed = asyncio.create_task(self._receive(session, key[1], key[0])) if key else None
                     frame = {}
                     if key:
                         source = key[1]
@@ -240,26 +258,50 @@ class Overlays:
                     await asyncio.gather(feed, return_exceptions=True)
                 await self.display.close()
 
-    async def _receive(self, session, source):
+    async def _receive(self, session, source, playback_token):
         if source[0] == "comments":
-            await self._receive_comments(session, source[1])
-            return
-        await self._receive_chat(session, source[1])
+            await self._receive_comments(session, source[1], playback_token)
+        elif self.endpoint:
+            await self._receive_chat(session, source[1])
 
-    async def _receive_comments(self, session, video):
-        try:
-            async with session.get(f"{self.endpoint}/overlays/youtube/{video}/comments",
-                                   timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False) as response:
-                if response.status != 200:
-                    return
-                body = await read_limited(response.content, 64 * 1024)
-                comments = json.loads(body).get("comments", [])
-                self.comments = [
-                    (safe_text(record.get("name"), 32), safe_text(record.get("text"), 170))
-                    for record in comments[:10] if isinstance(record, dict) and safe_text(record.get("text"), 170)
-                ]
-        except (aiohttp.ClientError, OSError, ValueError, TypeError, AttributeError, TimeoutError):
-            log.debug("Comment overlay feed unavailable")
+    async def _receive_comments(self, session, video, playback_token=None):
+        async def report(message):
+            if self.status is not None:
+                await self.status("Comments", playback_token, message)
+
+        await report("Loading")
+        cached = self.comment_cache.get(video)
+        if cached and time.monotonic() < cached[0]:
+            self.comments = cached[1]
+        else:
+            try:
+                try:
+                    records = await self._server_comments(session, video) if self.endpoint else None
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, TypeError, AttributeError):
+                    records = None
+                if records is None:
+                    records = await features.comments(video)
+                sanitized = [(safe_text(record.get("name"), 32), safe_text(record.get("text"), 170))
+                             for record in records if isinstance(record, dict)]
+                self.comments = [(name, text) for name, text in sanitized if text][:10]
+                self.comment_cache[video] = (time.monotonic() + 300, self.comments)
+                self.comment_cache.move_to_end(video)
+                if len(self.comment_cache) > 128:
+                    self.comment_cache.popitem(last=False)
+            except (OSError, RuntimeError, asyncio.TimeoutError, ValueError, TypeError, AttributeError):
+                log.info("YouTube Shorts comments fetch failed")
+                await report("Could not load")
+                return
+        await report("Ready" if self.comments else "No comments available")
+
+    async def _server_comments(self, session, video):
+        async with session.get(f"{self.endpoint}/overlays/youtube/{video}/comments",
+                               timeout=aiohttp.ClientTimeout(total=5), allow_redirects=False) as response:
+            if response.status != 200:
+                return None
+            body = await read_limited(response.content, 64 * 1024)
+            records = json.loads(body).get("comments")
+            return records if isinstance(records, list) else None
 
     async def _receive_chat(self, session, share):
         retry = 1

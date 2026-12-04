@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,7 +24,7 @@ import vlc
 import gf2_media
 import tv_settings
 from tv_audio import StreamGain
-from tv_overlays import source_for
+from tv_overlays import source_for, youtube_id
 from tv_subtitles import Subtitles
 from dataclasses import asdict
 import platform_runtime
@@ -34,6 +35,7 @@ try:
     import introdb as introdb_tools
 except Exception:
     introdb_tools = None
+from yt import features as youtube_features
 from yt import yt_core as yt_tools
 from sptfy import sptfy_core as spotify_tools
 
@@ -3392,6 +3394,12 @@ class TVPlayer:
         self._reported_filter_unavailable = False
         self._normalization_checked_token = None
         self._normalization_failed_token = None
+        self._youtube_status = {}
+        self._caption_key = None
+        self._caption_task = None
+        self._caption_directory = None
+        self._caption_file = None
+        self._volume_checked_token = None
         self._subtitles = Subtitles()
         self._subtitles_pending = False
         self._subtitles_dirty = False
@@ -3712,6 +3720,7 @@ class TVPlayer:
         self._bind_terminal_events()
         self._last_error_handled_token = -1
         self._started_playback = False
+        self._dispatch(self._sync_youtube_caption_job(), "caption playback change")
         return self._playback_token
 
     def _current_local_episode_key(self) -> str:
@@ -4655,7 +4664,79 @@ class TVPlayer:
     def schedule_subtitles(self) -> None:
         self._dispatch(self._refresh_subtitles(), "subtitle selection")
 
+    def _youtube_feature_key(self):
+        if (not self._started_playback or self.current_media_kind != MEDIA_KIND_STREAM
+                or self.current_stream_source_type != STREAM_SOURCE_YOUTUBE):
+            return None
+        video = youtube_id(self.current_stream_original_url)
+        return (self._playback_token, video) if video else None
+
+    def youtube_feature_status(self) -> list[str]:
+        key = self._youtube_feature_key()
+        if key is None:
+            return []
+        statuses = []
+        for name, enabled in (("Subtitles", settings.subtitles), ("Comments", settings.comments)):
+            if not enabled:
+                continue
+            record = self._youtube_status.get(name)
+            if record and record[0] == key[0]:
+                statuses.append(f"{name}  {record[1]}")
+            elif name == "Comments" and source_for(self.current_stream_original_url, self._overlay_metadata, settings) is None:
+                statuses.append("Comments  Unavailable for this video")
+        return statuses
+
+    async def set_youtube_feature_status(self, name, token, message):
+        key = self._youtube_feature_key()
+        if key is None or key[0] != token or self._youtube_status.get(name) == (token, message):
+            return
+        self._youtube_status[name] = (token, message)
+        self._dispatch(_update_panel_safe(), "YouTube feature status")
+
+    def _clear_youtube_caption(self):
+        task, self._caption_task = self._caption_task, None
+        if task is not None and not task.done():
+            task.cancel()
+        self._caption_key = None
+        self._caption_file = None
+        if self._caption_directory is not None:
+            self._caption_directory.cleanup()
+            self._caption_directory = None
+        return task
+
+    async def _sync_youtube_caption_job(self) -> None:
+        key = self._youtube_feature_key()
+        if self._caption_key is not None and self._caption_key != key:
+            self._clear_youtube_caption()
+        if not settings.subtitles:
+            if self._caption_task is not None and not self._caption_task.done():
+                self._clear_youtube_caption()
+            return
+        if key is not None and self._caption_key != key:
+            self._caption_key = key
+            task = self._caption_task = asyncio.create_task(self._fetch_youtube_caption(key))
+            task.add_done_callback(lambda done: _log_background_result(done, "YouTube captions"))
+
+    async def _fetch_youtube_caption(self, key) -> None:
+        token, video = key
+        await self.set_youtube_feature_status("Subtitles", token, "Loading")
+        try:
+            content = await youtube_features.captions(video)
+            if key != self._youtube_feature_key() or not settings.subtitles:
+                return
+            if content is None:
+                await self.set_youtube_feature_status("Subtitles", token, "No English captions available")
+                return
+            self._caption_directory = tempfile.TemporaryDirectory(prefix="goonflix-vlc-caption-", ignore_cleanup_errors=True)
+            path = Path(self._caption_directory.name) / "English.vtt"
+            path.write_bytes(content)
+            self._caption_file = path
+            await self._refresh_subtitles()
+        except (OSError, RuntimeError, ValueError, asyncio.TimeoutError):
+            await self.set_youtube_feature_status("Subtitles", token, "Could not load")
+
     async def _refresh_subtitles(self) -> None:
+        await self._sync_youtube_caption_job()
         self._subtitles_dirty = True
         if self._subtitles_pending:
             return
@@ -4666,7 +4747,10 @@ class TVPlayer:
             while self._subtitles_dirty:
                 await asyncio.sleep(0.08)
                 self._subtitles_dirty = False
-                await asyncio.to_thread(self._apply_subtitles)
+                result = await asyncio.to_thread(self._apply_subtitles)
+                if result is not None:
+                    token, accepted = result
+                    await self.set_youtube_feature_status("Subtitles", token, "Ready" if accepted else "Could not attach")
         finally:
             self._subtitles_pending = False
 
@@ -4678,7 +4762,21 @@ class TVPlayer:
                     index = self.get_actual_ep_index()
                     if 0 <= index < len(self.episodes):
                         local_path = self.episodes[index]
-                self._subtitles.apply(vlc, self.player, settings.subtitles, self._playback_token, local_path)
+                token = self._playback_token
+                path = self._caption_file if self._caption_key == self._youtube_feature_key() else None
+                result = self._subtitles.apply(vlc, self.player, settings.subtitles, token, local_path, path)
+                if result is not None:
+                    return (token, result)
+        return None
+
+    async def _verify_mode_volume(self, token, player) -> None:
+        await asyncio.sleep(0.15)
+        await asyncio.to_thread(self._verify_mode_volume_for_player, token, player)
+
+    def _verify_mode_volume_for_player(self, token, player) -> None:
+        with self._vlc_lock:
+            if token == self._playback_token and self.player is player and self._started_playback:
+                self._apply_target_volume("playback startup")
 
     async def _verify_stream_loudness(self, token) -> None:
         for _ in range(12):
@@ -4694,12 +4792,15 @@ class TVPlayer:
             await _update_panel_safe()
 
     def _on_vlc_playing(self, event) -> None:
+        self._started_playback = True
+        if self._volume_checked_token != self._playback_token:
+            self._volume_checked_token = self._playback_token
+            self._dispatch(self._verify_mode_volume(self._playback_token, self.player), "startup volume")
         if self._audio_filter_active and self._normalization_checked_token != self._playback_token:
             self._normalization_checked_token = self._playback_token
             self._dispatch(self._verify_stream_loudness(self._playback_token), "stream loudness verification")
         self._schedule_audio_selection()
         self.schedule_subtitles()
-        self._started_playback = True
         self._cancel_stream_start_watchdog()
         if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
             self._youtube_startup_retry_count = 0
@@ -4711,6 +4812,7 @@ class TVPlayer:
             self._dispatch(_update_panel_safe())
 
     def _on_vlc_media_changed(self, event) -> None:
+        self._volume_checked_token = None
         self._cancel_audio_selection()
         self._schedule_audio_selection()
         self._dispatch(_update_panel_safe())
@@ -5442,6 +5544,7 @@ class TVPlayer:
         self.current_index = max(0, min(index, len(self.episodes) - 1))
         self._stamp_nav()
         self._begin_playback_attempt()
+        self._apply_target_volume()
         self.list_player.play_item_at_index(self.current_index)
         self._set_fullscreen()
         self._restart_introdb_skip_monitor()
@@ -6597,6 +6700,42 @@ class TVPlayer:
     def get_volume(self) -> int:
         return self._session_volumes[self._volume_category()]
 
+    def get_effective_volume(self) -> int:
+        requested = self.get_volume()
+        if self._volume_category() == "stream" and not (
+            self._audio_filter_active and self._stream_gain.processing
+        ):
+            return min(100, requested)
+        return requested
+
+    def adjust_mode_volume(self, delta: int):
+        with self._vlc_lock:
+            category = self._volume_category()
+            label = "Stream" if category == "stream" else "Local"
+            if category == "stream" and self.current_stream_source_type == STREAM_SOURCE_SPOTIFY:
+                return ("Spotify", None, False)
+            self.set_volume(self.get_volume() + delta)
+            player, token = self.player, self._playback_token
+            expected = self._vlc_volume()
+            if player is None:
+                return (label, expected, True)
+
+        actual = -1
+        for attempt in range(16):
+            with self._vlc_lock:
+                if player is not self.player or token != self._playback_token or category != self._volume_category():
+                    return (label, None, False)
+                try:
+                    actual = player.audio_get_volume()
+                except Exception:
+                    actual = -1
+                if actual == expected:
+                    applied = self.get_volume() if self._audio_filter_active and self._stream_gain.processing else actual
+                    return (label, applied, True)
+            if attempt < 15:
+                time.sleep(0.04)
+        return (label, actual if actual >= 0 else None, False)
+
     def overlay_snapshot(self, preferences):
         with self._vlc_lock:
             if (self.player is None or not self._started_playback or self.current_online_episode
@@ -6636,6 +6775,9 @@ class TVPlayer:
         self._cancel_stream_start_watchdog()
         self._cancel_spotify_end_task()
         self._stop_youtube_remux_bridge()
+        caption_task = self._clear_youtube_caption()
+        if caption_task is not None:
+            await asyncio.gather(caption_task, return_exceptions=True)
 
         try:
             spotify_tools.close_current_karaoke(invalidate_pending=True)

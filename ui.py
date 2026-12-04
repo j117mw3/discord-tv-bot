@@ -1151,7 +1151,7 @@ def build_embed() -> discord.Embed:
     else:
         ep_name = _truncate_filename(raw_name, 38)
 
-    vol = core.tv.get_volume()
+    vol = core.tv.get_effective_volume()
     cur_ms = core.tv.get_time_ms()
     len_ms = core.tv.get_length_ms()
     paused = core.tv.is_paused()
@@ -1235,6 +1235,10 @@ def build_embed() -> discord.Embed:
             value=queue_value,
             inline=False,
         )
+
+    youtube_status = core.tv.youtube_feature_status()
+    if youtube_status:
+        e.add_field(name="YouTube", value="\n".join(youtube_status), inline=False)
 
     if core.tv.last_error:
         e.add_field(name="⚠️ Error", value=core.tv.last_error[:200], inline=False)
@@ -2095,6 +2099,9 @@ def settings_embed(note: str = "") -> discord.Embed:
     for key, (label, _, unit) in _SETTINGS_NUMBERS.items():
         rows.append(f"**{label}**  {getattr(core.settings, key)}{unit}")
     rows.append("Default volumes apply the next time the bot starts.")
+    youtube_status = core.tv.youtube_feature_status()
+    if youtube_status:
+        rows.extend(("", "**Current YouTube video**", *youtube_status))
     if not core.tv.stream_normalization_available():
         rows.append("Stream normalization and boost above 100% are unavailable on this host or stream.")
     if note:
@@ -2177,7 +2184,7 @@ class TVSettingsView(View):
 
 def _shows_menu_options() -> list[discord.SelectOption]:
     mode_label = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
-    vol = core.tv.get_volume()
+    vol = core.tv.get_effective_volume()
 
     return [
         discord.SelectOption(
@@ -2217,7 +2224,7 @@ def _shows_menu_options() -> list[discord.SelectOption]:
             emoji="📜",
         ),
         discord.SelectOption(
-            label="Settings", value="settings", description="Playback and display settings",
+            label="Settings", value="settings", description="Playback and display settings", emoji="⚙️",
         ),
         discord.SelectOption(
             label="Fullscreen Fix",
@@ -2369,41 +2376,23 @@ class ShowsMenu(Select):
             asyncio.create_task(_delete_message_later(msg))
             return
 
-        if choice == "volup":
+        if choice in {"volup", "voldown"}:
+            await inter.response.defer(ephemeral=True, thinking=True)
             async with core.player_lock:
-                core.tv.set_volume(core.tv.get_volume() + 10)
-
+                label, volume, applied = await asyncio.to_thread(
+                    core.tv.adjust_mode_volume, 10 if choice == "volup" else -10,
+                )
+            description = f"**{label} volume** is now **{volume}%**."
+            if not applied:
+                description = f"**{label} volume** is unchanged."
+                if volume is not None:
+                    description = f"Could not set {label.lower()} volume. VLC is at **{volume}%**."
+            await inter.edit_original_response(embed=discord.Embed(
+                title="Volume Updated", description=description, color=COLOR_QUEUE,
+            ))
+            asyncio.create_task(_delete_interaction_response_later(inter))
             if update_panel is not None:
                 await update_panel()
-
-            await inter.response.send_message(
-                embed=discord.Embed(
-                    title="🔊  Volume Updated",
-                    description=f"Volume is now **{core.tv.get_volume()}%**.",
-                    color=COLOR_QUEUE,
-                ),
-                ephemeral=True,
-            )
-            asyncio.create_task(_delete_interaction_response_later(inter))
-            return
-
-        if choice == "voldown":
-            async with core.player_lock:
-                core.tv.set_volume(core.tv.get_volume() - 10)
-
-            if update_panel is not None:
-                await update_panel()
-
-            await inter.response.send_message(
-                embed=discord.Embed(
-                    title="🔉  Volume Updated",
-                    description=f"Volume is now **{core.tv.get_volume()}%**.",
-                    color=COLOR_QUEUE,
-                ),
-                ephemeral=True,
-            )
-            asyncio.create_task(_delete_interaction_response_later(inter))
-            return
 
 
 
@@ -3248,15 +3237,6 @@ class ShowBrowserView(View):
             suggestions_btn.callback = self._open_suggestions
             self.add_item(suggestions_btn)
 
-            intro_style = discord.ButtonStyle.danger if getattr(core, "INTRODB_SKIP_INTROS", False) else discord.ButtonStyle.success
-            intro_btn = Button(label="Intro", style=intro_style, row=nav_row)
-            intro_btn.callback = self._toggle_intro_skip
-            self.add_item(intro_btn)
-
-            outro_style = discord.ButtonStyle.danger if getattr(core, "INTRODB_SKIP_OUTROS", False) else discord.ButtonStyle.success
-            outro_btn = Button(label="Outro", style=outro_style, row=nav_row)
-            outro_btn.callback = self._toggle_outro_skip
-            self.add_item(outro_btn)
         else:
             add_stream_btn = Button(label="➕ Add Stream", style=discord.ButtonStyle.primary, row=nav_row)
             add_stream_btn.callback = self._open_add_stream
@@ -3275,64 +3255,6 @@ class ShowBrowserView(View):
                 attachments=[],
             )
         return cb
-
-    async def _toggle_intro_skip(self, inter: discord.Interaction) -> None:
-        if not await _defer_component_interaction_safely(inter, "toggle intro skip"):
-            return
-
-        toggler = getattr(core, "toggle_introdb_skip_intros", None)
-        if callable(toggler):
-            enabled = bool(toggler())
-        else:
-            core.INTRODB_SKIP_INTROS = not bool(getattr(core, "INTRODB_SKIP_INTROS", False))
-            core.INTRODB_SKIP_ENABLED = bool(getattr(core, "INTRODB_SKIP_INTROS", False)) or bool(getattr(core, "INTRODB_SKIP_OUTROS", False))
-            enabled = bool(core.INTRODB_SKIP_INTROS)
-
-        shows = core.get_browse_shows()
-        if update_panel is not None:
-            await update_panel()
-
-        status = "Intro skips are ON" if enabled else "Intros will play normally"
-        color_note = "red = skipping intros" if enabled else "green = watching intros"
-        embed = show_browser_embed(shows, self.page, queue_mode=self.queue_mode)
-        embed.add_field(name="Intro", value=f"**{status}**  ·  {color_note}", inline=False)
-
-        await _edit_component_message_safely(
-            inter,
-            action_name="toggle intro skip",
-            embed=embed,
-            view=ShowBrowserView(shows, self.page, queue_mode=self.queue_mode),
-            attachments=[],
-        )
-
-    async def _toggle_outro_skip(self, inter: discord.Interaction) -> None:
-        if not await _defer_component_interaction_safely(inter, "toggle outro skip"):
-            return
-
-        toggler = getattr(core, "toggle_introdb_skip_outros", None)
-        if callable(toggler):
-            enabled = bool(toggler())
-        else:
-            core.INTRODB_SKIP_OUTROS = not bool(getattr(core, "INTRODB_SKIP_OUTROS", False))
-            core.INTRODB_SKIP_ENABLED = bool(getattr(core, "INTRODB_SKIP_INTROS", False)) or bool(getattr(core, "INTRODB_SKIP_OUTROS", False))
-            enabled = bool(core.INTRODB_SKIP_OUTROS)
-
-        shows = core.get_browse_shows()
-        if update_panel is not None:
-            await update_panel()
-
-        status = "Outro skips are ON" if enabled else "Outros will play normally"
-        color_note = "red = skipping outros" if enabled else "green = watching outros"
-        embed = show_browser_embed(shows, self.page, queue_mode=self.queue_mode)
-        embed.add_field(name="Outro", value=f"**{status}**  ·  {color_note}", inline=False)
-
-        await _edit_component_message_safely(
-            inter,
-            action_name="toggle outro skip",
-            embed=embed,
-            view=ShowBrowserView(shows, self.page, queue_mode=self.queue_mode),
-            attachments=[],
-        )
 
     async def _open_suggestions(self, inter: discord.Interaction) -> None:
         if not await _defer_component_interaction_safely(inter, "open suggestions"):

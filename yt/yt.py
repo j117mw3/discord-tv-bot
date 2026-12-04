@@ -733,11 +733,13 @@ def get_youtube_metadata(url: str) -> Dict[str, str]:
 
 
 def _metadata_from_ytdlp_json(data: Dict[str, Any]) -> Dict[str, str]:
+    dimensions = next((item for item in (data, *(data.get("requested_formats") or ()))
+                       if isinstance(item, dict) and item.get("width") and item.get("height")), {})
     return {
         "title": str(data.get("title") or "").strip(),
         "uploader": str(data.get("uploader") or data.get("channel") or data.get("channel_id") or "").strip(),
-        **{key: str(data[key]) for key in ("duration", "width", "height", "live_status")
-           if data.get(key) is not None},
+        **{key: str(data[key]) for key in ("duration", "live_status") if data.get(key) is not None},
+        **{key: str(dimensions[key]) for key in ("width", "height") if key in dimensions},
     }
 
 

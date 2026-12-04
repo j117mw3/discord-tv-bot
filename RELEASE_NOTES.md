@@ -1,12 +1,8 @@
-# 9.0.10 - Playback settings and overlays
+# 9.0.11 - YouTube playback fixes
 
-### Added
+### Fixed
 
-- Adds playback settings and configurable on-screen overlays.
-
-### Changed
-
-- Improves synchronization between overlay controls and the active player.
+- Improves YouTube playback startup, source handling, and recovery.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.

@@ -296,7 +296,8 @@ def _build_panel_state_signature() -> tuple:
         core.tv.current_stream_source_type,
         core.tv.shuffle_mode,
         core.tv.is_paused(),
-        core.tv.get_volume(),
+        core.tv.get_effective_volume(),
+        tuple(core.tv.youtube_feature_status()),
         _panel_progress_bucket(),
         core.tv.last_error,
         _queue_state_signature(),
@@ -650,7 +651,7 @@ async def on_ready() -> None:
             _library_watchdog_task = _create_background_task(library_watchdog(), "library-watchdog")
 
         _create_background_task(online_catalog_watchdog(), "online-catalog-watchdog")
-        overlays = Overlays(core.tv.overlay_snapshot, lambda: core.settings)
+        overlays = Overlays(core.tv.overlay_snapshot, lambda: core.settings, status=core.tv.set_youtube_feature_status)
         _create_background_task(overlays.run(), "social-overlays")
         if browser_requests.webhook_ids and channel is not None:
             permissions = channel.permissions_for(channel.guild.me)
