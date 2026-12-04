@@ -23,8 +23,8 @@ _last_panel_state_signature: Optional[tuple] = None
 _last_panel_edit_at: float = 0.0
 
 PANEL_EDIT_MIN_INTERVAL_SECONDS = 1.5
-PANEL_PROGRESS_BUCKET_MS = 15_000
-DISCORD_RETRY_ATTEMPTS = 5
+PANEL_PROGRESS_BUCKET_MS = 6_000
+DISCORD_RETRY_ATTEMPTS = 10
 DISCORD_RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0)
 
 _PANEL_CONTROL_IDS = {
@@ -145,19 +145,27 @@ async def cleanup_old_panels(channel, keep_message_id: Optional[int] = None, lim
 
 
 def _panel_progress_bucket() -> Optional[int]:
+    """Return a small progress bucket so update_panel() edits the panel while media plays.
+
+    This must include streams too. The progress embed is rebuilt only when the panel
+    state signature changes; leaving streams out made YouTube/Spotify/direct-stream
+    timestamps stay frozen until another state change, like Pause, forced an edit.
+    """
     if not core.tv.current_show:
         return None
 
-    if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
-        return None
-
     try:
-        length_ms = core.tv.get_length_ms()
         current_ms = core.tv.get_time_ms()
+        length_ms = core.tv.get_length_ms()
     except Exception:
         return None
 
-    if length_ms <= 0 or current_ms < 0:
+    if current_ms < 0:
+        return None
+
+    # For normal videos/songs, this changes every 5 seconds. If a live stream has
+    # no known length, still use elapsed time so the panel can refresh if needed.
+    if length_ms <= 0 and core.tv.current_media_kind != core.MEDIA_KIND_STREAM:
         return None
 
     return current_ms // PANEL_PROGRESS_BUCKET_MS

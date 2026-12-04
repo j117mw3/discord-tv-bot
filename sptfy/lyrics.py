@@ -15,7 +15,7 @@ import time
 import sys
 import io
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import tkinter as tk
 from PIL import Image, ImageTk
@@ -39,6 +39,17 @@ _global_buffer_seconds = 5.0
 # immediately and we don't need catch‑up. Otherwise we calculate the delay.
 AUDIO_ALREADY_PLAYING_DETECT_SECONDS = 1.5
 MAX_REFERENCE_CATCHUP_SECONDS = 45.0
+# Tiny compensation for PyAudio/VB-CABLE threshold detection latency.
+AUDIO_SYNC_BACKDATE_SECONDS = 0.18
+# If the lyrics window starts listening after the browser launch reference,
+# catch up only that pre-listen gap instead of blindly adding the full detect wait.
+PRELISTEN_CATCHUP_GRACE_SECONDS = 0.20
+# When a user manually skips a Spotify track, VB-CABLE can still contain a tiny
+# tail from the old song. For skip-to-next starts, require the input to go quiet
+# briefly before accepting the next loud sample as the new song's start.
+FRESH_AUDIO_QUIET_SECONDS = 0.35
+FRESH_AUDIO_MAX_ARM_WAIT_SECONDS = 2.50
+FOCUS_RETRY_MS = (50, 150, 350, 750, 1500, 2500, 4000)
 
 def set_lyrics_buffer(seconds: float) -> None:
     global _global_buffer_seconds
@@ -49,29 +60,38 @@ def set_lyrics_buffer(seconds: float) -> None:
     _global_buffer_seconds = max(0.0, value)
     log.info(f"Lyrics fallback buffer set to {_global_buffer_seconds}s")
 
-# ===== DISPLAY TUNING =====
-SCROLL_TRANSITION_SECONDS = 0.75
-LYRIC_LINE_SPACING = 88
-SUBLINE_SPACING = 38
+# ===== DISPLAY TUNING (EDIT THESE) =====
+# Lyrics spacing
+LYRIC_LINE_SPACING = 130      # vertical distance between main lyric lines
+SUBLINE_SPACING = 40          # vertical distance between wrapped sub‑lines
+# Font sizes (px)
+FONT_SIZES = {
+    "center_big": 32,          # currently focused line
+    "center_small": 24,        # lines close to center
+    "small": 20                # lines further away
+}
+# Smooth font size transition
+FONT_SIZE_STRETCH_DISTANCE = 1.4   # font size changes from 0 to 1.5 lines away (quadratic ease‑out)
+# Text wrapping
+TEXT_MARGIN_PX = 180           # side margin for lyrics (no cut‑off)
+CHAR_WIDTH_FACTOR = 0.6        # accurate for Arial (character width = font_size * factor)
 # ===== VISUALIZER GAIN & DYNAMICS =====
-VISUALIZER_GAIN = 4
-VISUALIZER_MIN_LEVEL = 0.01
-VISUALIZER_POWER = 0.6
+VISUALIZER_GAIN = 2.5          # reduced from 4 → more low-end movement
+VISUALIZER_MIN_LEVEL = 0.02    # increased from 0.01 → quiet bars disappear sooner
+VISUALIZER_POWER = 1.2         # increased from 0.6 → less low‑level boosting, more contrast
+# ===== VISUALIZER OPACITY (0.0 = invisible, 1.0 = solid) =====
+VISUALIZER_OPACITY = 0.75      # see‑through bars (blend with black background)
 # ======================================
-VISUALIZER_HEIGHT = 150
+VISUALIZER_HEIGHT = 100
 VISUALIZER_BAR_COUNT = 60
 VISUALIZER_UPDATE_MS = 33
 LYRIC_UPDATE_MS = 16
 FALLING_DECAY = 0.92
 BAR_GLOW_STRENGTH = 0.25
 FREQUENCY_COLOR_BOOST = 1.2
-# =========================
-
-FONT_SIZES = {
-    "center_big": 40,
-    "center_small": 30,
-    "small": 24
-}
+VISUALIZER_STIPPLE = None      # set to "gray50" if you want stipple instead of opacity
+# ======================================
+SCROLL_TRANSITION_SECONDS = 0.75
 
 # Karaoke UI state. All Tkinter objects live on one dedicated Tk thread.
 _karaoke_lock = threading.Lock()
@@ -81,6 +101,8 @@ _karaoke_ui_root: Optional[tk.Tk] = None
 _current_karaoke_window: Optional[tk.Toplevel] = None
 _current_karaoke_close_event: Optional[threading.Event] = None
 _current_karaoke_audio_monitor: Optional["FFTAudioMonitor"] = None
+_current_karaoke_generation = 0
+_current_karaoke_update_handler = None
 _lyrics_generation = 0
 
 
@@ -94,6 +116,16 @@ def _next_lyrics_generation() -> int:
 def _is_latest_lyrics_generation(generation: int) -> bool:
     with _karaoke_lock:
         return generation == _lyrics_generation
+
+
+def _safe_fire_audio_start_callback(callback: Optional[Callable[[float], None]], started_at_monotonic: float) -> None:
+    """Notify core.py that Spotify audio actually started, without letting callback errors break karaoke."""
+    if not callable(callback):
+        return
+    try:
+        callback(float(started_at_monotonic))
+    except Exception as e:
+        log.debug(f"Spotify audio-start callback failed: {e}")
 
 
 def _ensure_karaoke_ui_thread() -> None:
@@ -138,7 +170,7 @@ def close_current_karaoke(invalidate_pending: bool = True) -> None:
 
 
 def _close_current_karaoke_on_ui_thread() -> None:
-    global _current_karaoke_window, _current_karaoke_close_event, _current_karaoke_audio_monitor
+    global _current_karaoke_window, _current_karaoke_close_event, _current_karaoke_audio_monitor, _current_karaoke_update_handler, _current_karaoke_generation
 
     close_event = _current_karaoke_close_event
     if close_event is not None:
@@ -155,6 +187,8 @@ def _close_current_karaoke_on_ui_thread() -> None:
     _current_karaoke_window = None
     _current_karaoke_close_event = None
     _current_karaoke_audio_monitor = None
+    _current_karaoke_update_handler = None
+    _current_karaoke_generation = 0
 
     if window is not None:
         try:
@@ -185,6 +219,23 @@ def _karaoke_ui_loop() -> None:
                         _close_current_karaoke_on_ui_thread()
                         continue
 
+                    if request_type == "update":
+                        try:
+                            generation = int(request.get("generation", 0))
+                        except Exception:
+                            generation = 0
+                        handler = _current_karaoke_update_handler
+                        if (
+                            generation > 0
+                            and generation == _current_karaoke_generation
+                            and _is_latest_lyrics_generation(generation)
+                            and callable(handler)
+                        ):
+                            handler(request)
+                        else:
+                            log.info("Ignoring stale karaoke update")
+                        continue
+
                     if request_type == "show":
                         try:
                             generation = int(request.get("generation", 0))
@@ -205,6 +256,9 @@ def _karaoke_ui_loop() -> None:
                             title=str(request.get("title") or "Spotify Track"),
                             background_image_url=request.get("background_image_url"),
                             playback_reference_started_at=request.get("playback_reference_started_at"),
+                            lyrics_status=str(request.get("lyrics_status") or "ready"),
+                            require_fresh_audio=bool(request.get("require_fresh_audio")),
+                            on_audio_start=request.get("on_audio_start"),
                         )
             except queue.Empty:
                 pass
@@ -251,49 +305,110 @@ def normalize_lyrics_lines(lyrics: Any) -> List[Dict[str, Any]]:
     return result
 
 
+def _clean_lyrics_search_piece(value: str) -> str:
+    value = str(value or "").strip()
+    for bit in (
+        "(Official Audio)", "(Official Video)", "[Official Audio]", "[Official Video]",
+        "(Audio)", "(Video)", "[Audio]", "[Video]",
+    ):
+        value = value.replace(bit, "")
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _parse_lrc_string(lrc_string: str) -> List[Dict[str, Any]]:
+    parsed = []
+    for line in str(lrc_string or "").splitlines():
+        line = line.strip()
+        if not line or not line.startswith("["):
+            continue
+
+        match = re.match(r"\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)", line)
+        if match:
+            minutes = int(match.group(1))
+            seconds = float(match.group(2))
+            timestamp = minutes * 60 + seconds
+            text = match.group(3).strip()
+            if text:
+                parsed.append({"timestamp": timestamp, "text": text})
+    return normalize_lyrics_lines(parsed)
+
+
 def fetch_synced_lyrics(artist: str, title: str) -> List[Dict[str, Any]]:
-    """Fetch synced lyrics via LRCLIB. Returns empty list if none found."""
+    """Fetch synced lyrics via syncedlyrics/LRCLIB. Returns empty list if none found.
+
+    Tries a few safe query variants because some Spotify metadata returns the
+    title as "Song - Artist". That made lyric lookup fail even though the same
+    track worked before.
+    """
+    artist = _clean_lyrics_search_piece(artist)
+    title = _clean_lyrics_search_piece(title)
     if not artist or not title:
         log.warning("Missing artist or title, cannot fetch lyrics")
         return []
 
-    query = f"{title} {artist}"
-    log.info(f"Searching synced lyrics for: {query}")
+    clean_title = title
+    for sep in (" — ", " – ", " - ", "—", "–"):
+        if sep in clean_title:
+            left, right = clean_title.rsplit(sep, 1)
+            if artist.lower() in right.lower() or right.lower() in artist.lower():
+                clean_title = left.strip()
+                break
+
+    queries = []
+    for query in (
+        f"{clean_title} {artist}",
+        f"{artist} {clean_title}",
+        f"{title} {artist}",
+        clean_title,
+    ):
+        query = _clean_lyrics_search_piece(query)
+        if query and query not in queries:
+            queries.append(query)
 
     try:
         import syncedlyrics
 
-        lrc_string = syncedlyrics.search(query)
-        if not lrc_string:
-            log.info(f"No synced lyrics found for '{query}'")
-            return []
-
-        parsed = []
-        for line in lrc_string.splitlines():
-            line = line.strip()
-            if not line or not line.startswith("["):
+        for query in queries:
+            log.info(f"Searching synced lyrics for: {query}")
+            try:
+                lrc_string = syncedlyrics.search(query)
+            except Exception as e:
+                log.warning(f"Lyrics search failed for '{query}': {e}")
                 continue
 
-            match = re.match(r"\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)", line)
-            if match:
-                minutes = int(match.group(1))
-                seconds = float(match.group(2))
-                timestamp = minutes * 60 + seconds
-                text = match.group(3).strip()
-                if text:
-                    parsed.append({"timestamp": timestamp, "text": text})
+            if not lrc_string:
+                log.info(f"No synced lyrics found for '{query}'")
+                continue
 
-        parsed = normalize_lyrics_lines(parsed)
-        log.info(f"Found {len(parsed)} synced lines for '{query}'")
-        return parsed
+            parsed = _parse_lrc_string(lrc_string)
+            if parsed:
+                log.info(f"Found {len(parsed)} synced lines for '{query}'")
+                return parsed
+
+            log.info(f"Lyrics search returned no usable synced lines for '{query}'")
+
+        log.info(f"No synced lyrics found after {len(queries)} query attempt(s) for '{clean_title}' by '{artist}'")
+        return []
 
     except Exception as e:
         log.warning(f"Error fetching/parsing lyrics: {e}")
         return []
 
 
-def _wait_for_audio(device_name: str = "CABLE Output", timeout: float = 15.0) -> bool:
-    """Wait until audio is detected on the given VB‑CABLE device."""
+def _wait_for_audio(
+    device_name: str = "CABLE Output",
+    timeout: float = 15.0,
+    *,
+    require_fresh_audio: bool = False,
+    close_event: Optional[threading.Event] = None,
+    generation: int = 0,
+) -> bool:
+    """Wait until audio is detected on the given VB-CABLE device.
+
+    If require_fresh_audio=True, the detector first waits for the input to go
+    quiet for a short moment. This prevents a manual skip from syncing the next
+    song to the tail of the previous Spotify browser audio.
+    """
     try:
         import numpy as np
         import pyaudio
@@ -321,13 +436,60 @@ def _wait_for_audio(device_name: str = "CABLE Output", timeout: float = 15.0) ->
             stream_callback=None,
         )
 
-        start = time.time()
+        start_time = time.time()
+        start_mono = time.monotonic()
         threshold = 500
+        armed = not require_fresh_audio
+        quiet_since: Optional[float] = None
+        forced_arm_logged = False
+        quiet_arm_logged = False
+
+        if require_fresh_audio:
+            log.info(
+                "Fresh Spotify audio gate enabled after skip; waiting for old audio tail to clear"
+            )
+
         try:
-            while time.time() - start < timeout:
+            while time.time() - start_time < timeout:
+                if close_event is not None and close_event.is_set():
+                    return False
+                if generation and not _is_latest_lyrics_generation(generation):
+                    return False
+
                 data = np.frombuffer(stream.read(1024, exception_on_overflow=False), dtype=np.int16)
-                if data.size and np.max(np.abs(data)) > threshold:
-                    log.info(f"Audio detected on {device_name} after {time.time() - start:.2f}s")
+                level = int(np.max(np.abs(data))) if data.size else 0
+                now_mono = time.monotonic()
+
+                if not armed:
+                    if level <= threshold:
+                        if quiet_since is None:
+                            quiet_since = now_mono
+                        elif now_mono - quiet_since >= FRESH_AUDIO_QUIET_SECONDS:
+                            armed = True
+                            if not quiet_arm_logged:
+                                quiet_arm_logged = True
+                                log.info(
+                                    f"Fresh Spotify audio gate armed after {now_mono - start_mono:.2f}s quiet reset"
+                                )
+                    else:
+                        quiet_since = None
+
+                    if (
+                        not armed
+                        and now_mono - start_mono >= FRESH_AUDIO_MAX_ARM_WAIT_SECONDS
+                    ):
+                        armed = True
+                        if not forced_arm_logged:
+                            forced_arm_logged = True
+                            log.warning(
+                                "Fresh Spotify audio gate timed out waiting for silence; arming anyway"
+                            )
+
+                    time.sleep(0.05)
+                    continue
+
+                if level > threshold:
+                    log.info(f"Audio detected on {device_name} after {time.time() - start_time:.2f}s")
                     return True
                 time.sleep(0.05)
         finally:
@@ -343,7 +505,6 @@ def _wait_for_audio(device_name: str = "CABLE Output", timeout: float = 15.0) ->
     except Exception as e:
         log.warning(f"Audio detection error: {e}, using fallback buffer")
         return False
-
 
 class FFTAudioMonitor:
     """
@@ -579,6 +740,8 @@ def launch_karaoke_window(
     title: str,
     background_image_url: Optional[str] = None,
     playback_reference_started_at: Optional[float] = None,
+    require_fresh_audio: bool = False,
+    on_audio_start: Optional[Callable[[float], None]] = None,
 ) -> None:
     """Queue a karaoke window to open on the dedicated Tk thread."""
     normalized = normalize_lyrics_lines(lyrics)
@@ -596,6 +759,9 @@ def launch_karaoke_window(
             "title": title,
             "background_image_url": background_image_url,
             "playback_reference_started_at": playback_reference_started_at,
+            "lyrics_status": "ready" if normalized else "loading",
+            "require_fresh_audio": bool(require_fresh_audio),
+            "on_audio_start": on_audio_start,
         }
     )
 
@@ -609,12 +775,16 @@ def _launch_karaoke_window_on_ui_thread(
     title: str,
     background_image_url: Optional[str] = None,
     playback_reference_started_at: Optional[float] = None,
+    lyrics_status: str = "ready",
+    require_fresh_audio: bool = False,
+    on_audio_start: Optional[Callable[[float], None]] = None,
 ) -> None:
-    global _current_karaoke_window, _current_karaoke_close_event, _current_karaoke_audio_monitor
+    global _current_karaoke_window, _current_karaoke_close_event, _current_karaoke_audio_monitor, _current_karaoke_generation, _current_karaoke_update_handler
 
     lyrics = normalize_lyrics_lines(lyrics)
     has_lyrics = len(lyrics) > 0
     timestamps = [float(item["timestamp"]) for item in lyrics] if has_lyrics else []
+    lyrics_status = (lyrics_status or ("ready" if has_lyrics else "loading")).strip().lower()
 
     root = tk.Toplevel(manager)
     close_event = threading.Event()
@@ -636,7 +806,7 @@ def _launch_karaoke_window_on_ui_thread(
 
     def close_window() -> None:
         nonlocal closing
-        global _current_karaoke_window, _current_karaoke_close_event, _current_karaoke_audio_monitor
+        global _current_karaoke_window, _current_karaoke_close_event, _current_karaoke_audio_monitor, _current_karaoke_update_handler, _current_karaoke_generation
         if closing:
             return
         closing = True
@@ -651,6 +821,9 @@ def _launch_karaoke_window_on_ui_thread(
             _current_karaoke_close_event = None
         if _current_karaoke_audio_monitor is audio_monitor:
             _current_karaoke_audio_monitor = None
+        if _current_karaoke_generation == generation:
+            _current_karaoke_update_handler = None
+            _current_karaoke_generation = 0
         try:
             root.destroy()
         except Exception:
@@ -690,7 +863,7 @@ def _launch_karaoke_window_on_ui_thread(
                 bg_img = ImageTk.PhotoImage(pil_img)
                 bg_img_ref = bg_img
                 canvas.create_image(screen_width // 2, screen_height // 2, image=bg_img, tags="bg_img")
-                # Semi-transparent dark overlay to make lyrics readable
+                # Semi-transparent dark overlay to make lyrics readable (using stipple)
                 canvas.create_rectangle(
                     0, 0, screen_width, screen_height,
                     fill="black", stipple="gray50", outline="", tags="bg_overlay",
@@ -700,6 +873,68 @@ def _launch_karaoke_window_on_ui_thread(
             log.error(f"Failed to load background image: {e}")
 
     root._karaoke_bg_img_ref = bg_img_ref
+
+    def apply_karaoke_update(request: Dict[str, Any]) -> None:
+        nonlocal lyrics, has_lyrics, timestamps, lyrics_status, last_active_index, bg_img_ref
+        if closing or not _is_latest_lyrics_generation(generation):
+            return
+
+        if "lyrics_status" in request:
+            lyrics_status = str(request.get("lyrics_status") or lyrics_status or "ready").strip().lower()
+
+        if "lyrics" in request:
+            updated = normalize_lyrics_lines(request.get("lyrics") or [])
+            if updated:
+                lyrics = updated
+                has_lyrics = True
+                timestamps = [float(item["timestamp"]) for item in lyrics]
+                lyrics_status = "ready"
+                last_active_index = -1
+                log.info(f"Karaoke lyrics updated live: {len(lyrics)} synced line(s)")
+            elif lyrics_status not in {"loading", "searching"}:
+                lyrics = []
+                has_lyrics = False
+                timestamps = []
+                last_active_index = -1
+
+        # If album art arrived after the window opened, hot-swap it in without
+        # restarting the lyric timer or audio detector.
+        update_art_url = str(request.get("background_image_url") or "").strip()
+        if update_art_url and bg_img_ref is None:
+            try:
+                response = requests.get(update_art_url, timeout=5)
+                if response.status_code == 200:
+                    img_data = io.BytesIO(response.content)
+                    pil_img = Image.open(img_data)
+                    screen_width = root.winfo_screenwidth()
+                    screen_height = root.winfo_screenheight()
+                    img_ratio = pil_img.width / max(1, pil_img.height)
+                    screen_ratio = screen_width / max(1, screen_height)
+                    if img_ratio > screen_ratio:
+                        new_width = screen_width
+                        new_height = int(screen_width / img_ratio)
+                    else:
+                        new_height = screen_height
+                        new_width = int(screen_height * img_ratio)
+                    pil_img = pil_img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                    bg_img = ImageTk.PhotoImage(pil_img)
+                    bg_img_ref = bg_img
+                    root._karaoke_bg_img_ref = bg_img_ref
+                    canvas.delete("bg_img")
+                    canvas.delete("bg_overlay")
+                    canvas.create_image(screen_width // 2, screen_height // 2, image=bg_img, tags="bg_img")
+                    canvas.create_rectangle(
+                        0, 0, screen_width, screen_height,
+                        fill="black", stipple="gray50", outline="", tags="bg_overlay",
+                    )
+                    canvas.tag_lower("bg_img")
+                    canvas.tag_raise("bg_overlay", "bg_img")
+                    log.info("Background album art loaded live.")
+            except Exception as e:
+                log.debug(f"Could not hot-swap album art: {e}")
+
+    _current_karaoke_generation = generation
+    _current_karaoke_update_handler = apply_karaoke_update
 
     # ----- Top info label -----
     info_label = tk.Label(
@@ -727,8 +962,8 @@ def _launch_karaoke_window_on_ui_thread(
     exit_btn.place(relx=1.0, rely=1.0, anchor="se", x=-20, y=-20)
 
     _force_active_window(root)
-    schedule_after(150, lambda: _force_active_window(root))
-    schedule_after(700, lambda: _force_active_window(root))
+    for _focus_delay in FOCUS_RETRY_MS:
+        schedule_after(_focus_delay, lambda r=root: _force_active_window(r))
 
     # ----- State variables -----
     audio_focus_done = False
@@ -744,13 +979,6 @@ def _launch_karaoke_window_on_ui_thread(
     # Cache for rainbow colors (visualizer bars)
     rainbow_color_cache: Dict[tuple, str] = {}
     
-    # Pre-cache fonts to avoid recreating them every frame
-    font_cache = {
-        "center_big_bold": ("Arial", FONT_SIZES["center_big"], "bold"),
-        "center_small_bold": ("Arial", FONT_SIZES["center_small"], "bold"),
-        "small_normal": ("Arial", FONT_SIZES["small"], "normal"),
-    }
-    
     # Cache common color strings
     color_cache = {}
     def get_cached_gray(amount: float) -> str:
@@ -760,7 +988,6 @@ def _launch_karaoke_window_on_ui_thread(
         return color_cache[key]
     
     def get_cached_rainbow(freq_ratio: float, intensity: float) -> str:
-        # Round to 2 decimals for cache key to balance precision vs cache size
         cache_key = (round(freq_ratio, 2), round(intensity, 2))
         if cache_key not in rainbow_color_cache:
             rainbow_color_cache[cache_key] = _rainbow_color(freq_ratio, intensity)
@@ -771,39 +998,45 @@ def _launch_karaoke_window_on_ui_thread(
         return [ln.strip() for ln in text.split('\n') if ln.strip()]
     
     def wrap_text_for_width(text: str, font_size: int, max_width_px: int) -> List[str]:
-        """Wrap text to fit within max_width_px. Results are cached."""
+        """
+        Wrap text to fit within max_width_px.
+        Splits extra‑long words character‑by‑character.
+        """
         cache_key = (text, font_size, max_width_px)
         if cache_key in wrapped_text_cache:
             return wrapped_text_cache[cache_key]
         
-        # Approximate character width (Arial is roughly 0.55 * font_size per char on average)
-        avg_char_width = font_size * 0.55
-        max_chars_per_line = int(max_width_px / avg_char_width)
+        avg_char_width = font_size * CHAR_WIDTH_FACTOR
+        max_chars_per_line = max(1, int(max_width_px / avg_char_width))
         
-        # If text fits, return as-is
         if len(text) <= max_chars_per_line:
             wrapped_text_cache[cache_key] = [text]
             return [text]
         
-        # Word-wrap the text
         words = text.split()
         lines = []
         current_line = []
         current_length = 0
         
         for word in words:
-            word_len = len(word)
-            space_len = 1 if current_line else 0
-            
-            if current_length + space_len + word_len <= max_chars_per_line:
-                current_line.append(word)
-                current_length += space_len + word_len
-            else:
-                # Current word doesn't fit, start new line
+            if len(word) > max_chars_per_line:
                 if current_line:
                     lines.append(' '.join(current_line))
+                    current_line = []
+                    current_length = 0
+                for start in range(0, len(word), max_chars_per_line):
+                    chunk = word[start:start + max_chars_per_line]
+                    lines.append(chunk)
+                continue
+            
+            space_len = 1 if current_line else 0
+            if current_length + space_len + len(word) <= max_chars_per_line:
+                current_line.append(word)
+                current_length += space_len + len(word)
+            else:
+                lines.append(' '.join(current_line))
                 current_line = [word]
-                current_length = word_len
+                current_length = len(word)
         
         if current_line:
             lines.append(' '.join(current_line))
@@ -829,7 +1062,7 @@ def _launch_karaoke_window_on_ui_thread(
         progress = _smoothstep((elapsed - transition_start) / transition_length)
         return float(active_index) + progress
 
-    # ----- Draw visualizer (rainbow bars) -----
+    # ----- Draw visualizer (semi‑transparent rainbow bars with opacity) -----
     def draw_visualizer():
         nonlocal falling_levels
         if closing:
@@ -849,6 +1082,7 @@ def _launch_karaoke_window_on_ui_thread(
         base_y = height - 18
         max_bar_height = VISUALIZER_HEIGHT - 22
 
+        # Update falling levels
         for i in range(bar_count):
             if levels[i] > falling_levels[i]:
                 falling_levels[i] = levels[i]
@@ -863,24 +1097,60 @@ def _launch_karaoke_window_on_ui_thread(
             color_strength = level ** 0.7
             bar_color = get_cached_rainbow(freq_ratio, color_strength)
 
+            # ----- Apply opacity (blend with black) -----
+            opacity = _clamp(VISUALIZER_OPACITY, 0.0, 1.0)
+            if opacity < 1.0:
+                r = int(bar_color[1:3], 16)
+                g = int(bar_color[3:5], 16)
+                b = int(bar_color[5:7], 16)
+                r = int(r * opacity)
+                g = int(g * opacity)
+                b = int(b * opacity)
+                bar_color = f"#{r:02x}{g:02x}{b:02x}"
+
             x1 = gap + i * (bar_width + gap)
             x2 = x1 + bar_width
             bar_height = max(2.0, level * max_bar_height)
             y1 = base_y - bar_height
             y2 = base_y
 
+            # Glow effect (semi‑transparent, with same opacity)
             glow_width = bar_width * (1 + BAR_GLOW_STRENGTH * level)
             glow_x1 = x1 - (glow_width - bar_width) / 2
             glow_x2 = x2 + (glow_width - bar_width) / 2
             glow_height = bar_height * (1 + BAR_GLOW_STRENGTH * level)
             glow_y1 = base_y - glow_height
+            # Glow uses lower opacity
+            glow_opacity = max(0.0, min(1.0, opacity * 0.4))
+            glow_color = bar_color
+            if glow_opacity < 1.0:
+                # Use black background mixing: (glow_color * glow_opacity)
+                r = int(bar_color[1:3], 16)
+                g = int(bar_color[3:5], 16)
+                b = int(bar_color[5:7], 16)
+                r = int(r * glow_opacity)
+                g = int(g * glow_opacity)
+                b = int(b * glow_opacity)
+                glow_color = f"#{r:02x}{g:02x}{b:02x}"
             canvas.create_rectangle(
                 glow_x1, glow_y1, glow_x2, y2,
-                fill=get_cached_rainbow(freq_ratio, color_strength * 0.3),
+                fill=glow_color,
                 outline="", tags="viz_bars"
             )
-            canvas.create_rectangle(x1, y1, x2, y2, fill=bar_color, outline="", tags="viz_bars")
 
+            # Main bar: optionally with stipple (if enabled) but now mostly opacity
+            if VISUALIZER_STIPPLE:
+                canvas.create_rectangle(
+                    x1, y1, x2, y2,
+                    fill=bar_color, stipple=VISUALIZER_STIPPLE, outline="", tags="viz_bars"
+                )
+            else:
+                canvas.create_rectangle(
+                    x1, y1, x2, y2,
+                    fill=bar_color, outline="", tags="viz_bars"
+                )
+
+            # Falling peak indicator (solid, not faded)
             fall_height = falling_levels[i] * max_bar_height
             if fall_height > bar_height + 2:
                 fall_y1 = base_y - fall_height
@@ -892,7 +1162,7 @@ def _launch_karaoke_window_on_ui_thread(
 
         schedule_after(VISUALIZER_UPDATE_MS, draw_visualizer)
 
-    # ----- Draw lyrics (lightweight, no per-line backgrounds) -----
+    # ----- Draw lyrics (smooth font size, no vertical bounce) -----
     def draw_lyrics():
         nonlocal last_active_index
         if closing:
@@ -911,10 +1181,16 @@ def _launch_karaoke_window_on_ui_thread(
         canvas.delete("lyrics")
 
         if not has_lyrics:
-            # No lyrics – show a friendly message (no background rectangle)
+            status = str(lyrics_status or "ready").strip().lower()
+            if status in {"loading", "searching"}:
+                message = "Searching synced lyrics..."
+            elif status == "error":
+                message = "♪ Could not load synced lyrics ♪"
+            else:
+                message = "♪ No synced lyrics for this track ♪"
             canvas.create_text(
                 center_x, center_y,
-                text="♪ No synced lyrics for this track ♪",
+                text=message,
                 font=("Arial", 36, "italic"),
                 fill="#eeeeee",
                 justify="center",
@@ -934,12 +1210,15 @@ def _launch_karaoke_window_on_ui_thread(
             last_active_index = active_index
             log.debug(f"Lyrics line {active_index + 1}/{len(lyrics)}")
 
-        # Show previous, current and next line
+        # Show previous, current and next line (distance up to 2.0)
         indices_to_show = {active_index}
         if active_index + 1 < len(lyrics):
             indices_to_show.add(active_index + 1)
         if active_index - 1 >= 0:
             indices_to_show.add(active_index - 1)
+
+        max_font_size = FONT_SIZES["center_big"]
+        min_font_size = FONT_SIZES["small"]
 
         for idx in indices_to_show:
             offset = idx - display_position
@@ -947,53 +1226,51 @@ def _launch_karaoke_window_on_ui_thread(
             if distance > 2.0:
                 continue
 
+            # Font size: quadratic ease‑out (t = t*t) stretched
+            t = _clamp(distance / FONT_SIZE_STRETCH_DISTANCE, 0.0, 1.0)
+            t = t * t   # ease‑out
+            font_size = max_font_size - (max_font_size - min_font_size) * t
+            font_size = max(min_font_size, min(max_font_size, font_size))
+
+            # Brightness: interpolate between 255 (center) and 180 (far)
+            brightness = 255 - 75 * t
+            brightness = _clamp(brightness, 120, 255)
+
+            # Font weight: bold for larger sizes (>= 28)
+            weight = "bold" if font_size >= 28 else "normal"
+            font_tuple = ("Arial", int(round(font_size)), weight)
+
+            # Base Y coordinate (no vertical centering)
             base_y = center_y + offset * LYRIC_LINE_SPACING
 
-            if distance < 0.4:
-                font_size = FONT_SIZES["center_big"]
-                font_key = "center_big_bold"
-                brightness = 255
-            elif distance < 0.9:
-                font_size = FONT_SIZES["center_small"]
-                font_key = "center_small_bold"
-                brightness = 230
-            else:
-                font_size = FONT_SIZES["small"]
-                font_key = "small_normal"
-                brightness = 180
-
-            if base_y > visualizer_top - 40:
-                fade = _clamp((visualizer_top + 20 - base_y) / 80.0, 0.3, 1.0)
-                brightness *= fade
-            if base_y < 100:
-                top_fade = _clamp((base_y - 40) / 80.0, 0.3, 1.0)
-                brightness *= top_fade
+            if base_y + 40 < 0 or base_y - 40 > height:
+                continue
 
             line = lyrics[idx].get("text", "").strip() or "♪ ... ♪"
             sublines = split_text_lines(line)
             if not sublines:
                 sublines = ["♪"]
-            
-            # Wrap each subline to prevent overflow
-            max_text_width = width - 180
+
+            # Wrap each subline with side margin
+            max_text_width = width - TEXT_MARGIN_PX
             wrapped_sublines = []
             for subline in sublines:
-                wrapped = wrap_text_for_width(subline, font_size, max_text_width)
+                wrapped = wrap_text_for_width(subline, int(round(font_size)), max_text_width)
                 wrapped_sublines.extend(wrapped)
 
-            block_height = (len(wrapped_sublines) - 1) * SUBLINE_SPACING
-            start_y = base_y - block_height // 2
+            # First subline exactly at base_y; others go downward
+            y = base_y
             for sub_idx, sub in enumerate(wrapped_sublines):
-                y = start_y + sub_idx * SUBLINE_SPACING
-                sub_brightness = brightness * (0.9 if sub_idx > 0 else 1.0)
+                fill_color = get_cached_gray(brightness * (0.9 if sub_idx > 0 else 1.0))
                 canvas.create_text(
                     center_x, y,
                     text=sub,
-                    font=font_cache[font_key],
-                    fill=get_cached_gray(sub_brightness),
+                    font=font_tuple,
+                    fill=fill_color,
                     justify="center",
                     tags="lyrics"
                 )
+                y += SUBLINE_SPACING
 
         if elapsed < song_duration_sec + 0.5:
             schedule_after(LYRIC_UPDATE_MS, draw_lyrics)
@@ -1030,26 +1307,40 @@ def _launch_karaoke_window_on_ui_thread(
         if close_event.is_set() or not _is_latest_lyrics_generation(generation):
             return
 
+        try:
+            reference = float(playback_reference_started_at or 0.0)
+        except Exception:
+            reference = 0.0
+
         listen_started_monotonic = time.monotonic()
-        detected = _wait_for_audio(timeout=15.0)
-        detected_delay = time.monotonic() - listen_started_monotonic
+        detected = _wait_for_audio(
+            timeout=15.0,
+            require_fresh_audio=bool(require_fresh_audio),
+            close_event=close_event,
+            generation=generation,
+        )
+        detected_at_monotonic = time.monotonic()
+        detected_delay = detected_at_monotonic - listen_started_monotonic
 
         if close_event.is_set() or not _is_latest_lyrics_generation(generation):
             return
 
+        # This value is ONLY for the Discord panel/auto-stop callback.
+        # Keep it as the raw VB-CABLE detection time. Do not subtract lyric catch-up.
+        panel_audio_started_at_monotonic = detected_at_monotonic
+
         if detected:
             catchup_seconds = 0.0
-            try:
-                reference = float(playback_reference_started_at or 0.0)
-            except Exception:
-                reference = 0.0
-            if reference > 0.0 and detected_delay <= AUDIO_ALREADY_PLAYING_DETECT_SECONDS:
-                # Audio detected almost instantly – the song was probably already playing.
-                # Compute how many seconds into the song we are.
-                catchup_seconds = max(0.0, min(time.monotonic() - reference, MAX_REFERENCE_CATCHUP_SECONDS))
+            if reference > 0.0:
+                prelisten_gap = max(0.0, listen_started_monotonic - reference)
+                if prelisten_gap > PRELISTEN_CATCHUP_GRACE_SECONDS:
+                    catchup_seconds = min(prelisten_gap, MAX_REFERENCE_CATCHUP_SECONDS)
+                elif detected_delay <= AUDIO_ALREADY_PLAYING_DETECT_SECONDS:
+                    catchup_seconds = max(0.0, min(detected_at_monotonic - reference, MAX_REFERENCE_CATCHUP_SECONDS))
 
+            catchup_seconds = min(MAX_REFERENCE_CATCHUP_SECONDS, max(0.0, catchup_seconds + AUDIO_SYNC_BACKDATE_SECONDS))
             start_time = time.time() - catchup_seconds
-            if catchup_seconds > 0.05:
+            if catchup_seconds > (AUDIO_SYNC_BACKDATE_SECONDS + 0.05):
                 log.info(
                     f"Lyrics sync caught up to already-playing audio "
                     f"(catchup={catchup_seconds:.2f}s, offset={LYRICS_OFFSET_SECONDS}s)"
@@ -1057,12 +1348,29 @@ def _launch_karaoke_window_on_ui_thread(
             else:
                 log.info(f"Lyrics sync started on audio detection (offset={LYRICS_OFFSET_SECONDS}s)")
         else:
-            log.info(f"No audio detected, using fallback buffer of {_global_buffer_seconds}s (offset={LYRICS_OFFSET_SECONDS}s)")
-            time.sleep(_global_buffer_seconds)
-            if close_event.is_set() or not _is_latest_lyrics_generation(generation):
-                return
-            start_time = time.time()
+            if reference > 0.0:
+                target_monotonic = reference + float(_global_buffer_seconds)
+                remaining = max(0.0, target_monotonic - time.monotonic())
+                if remaining > 0.0:
+                    log.info(
+                        f"No audio detected yet; waiting {remaining:.2f}s until fallback start "
+                        f"based on browser launch reference (offset={LYRICS_OFFSET_SECONDS}s)"
+                    )
+                    time.sleep(remaining)
+                if close_event.is_set() or not _is_latest_lyrics_generation(generation):
+                    return
+                late_catchup = max(0.0, time.monotonic() - target_monotonic)
+                start_time = time.time() - min(late_catchup, MAX_REFERENCE_CATCHUP_SECONDS)
+                panel_audio_started_at_monotonic = time.monotonic()
+            else:
+                log.info(f"No audio detected, using fallback buffer of {_global_buffer_seconds}s (offset={LYRICS_OFFSET_SECONDS}s)")
+                time.sleep(_global_buffer_seconds)
+                if close_event.is_set() or not _is_latest_lyrics_generation(generation):
+                    return
+                start_time = time.time()
+                panel_audio_started_at_monotonic = time.monotonic()
 
+        _safe_fire_audio_start_callback(on_audio_start, panel_audio_started_at_monotonic)
         audio_ready_event.set()
 
     threading.Thread(target=wait_for_audio_and_sync, name="KaraokeAudioWait", daemon=True).start()
@@ -1093,29 +1401,63 @@ def start_lyrics_display(
     prefetched_album_art_url: Optional[str] = None,
     lyrics_prefetched: bool = False,
     playback_reference_started_at: Optional[float] = None,
+    require_fresh_audio: bool = False,
+    on_audio_start: Optional[Callable[[float], None]] = None,
 ) -> None:
     """
     Starts the karaoke window without touching Tkinter from this caller thread.
-    Always opens the window – if no lyrics, shows placeholder message.
+
+    Important behavior for Spotify:
+    - The window opens immediately, before slow lyric/art network calls finish.
+    - Missing lyrics are fetched in the background and pushed into the already-open window.
+    - Audio sync starts from VB-CABLE detection, with a small catch-up if the audio was
+      already playing before the listener thread started.
     """
     generation = _next_lyrics_generation()
     close_current_karaoke(invalidate_pending=False)
 
-    def _worker() -> None:
-        lyrics = normalize_lyrics_lines(prefetched_lyrics)
+    initial_lyrics = normalize_lyrics_lines(prefetched_lyrics)
+    initial_art_url = str(prefetched_album_art_url or "").strip() or None
+    initial_status = "ready" if initial_lyrics else "loading"
 
-        if not _is_latest_lyrics_generation(generation):
-            return
+    _ensure_karaoke_ui_thread()
+    _karaoke_request_queue.put(
+        {
+            "type": "show",
+            "generation": generation,
+            "lyrics": initial_lyrics,
+            "song_duration_sec": max(1.0, duration_ms / 1000.0),
+            "artist": artist,
+            "title": title,
+            "background_image_url": initial_art_url,
+            "playback_reference_started_at": playback_reference_started_at,
+            "lyrics_status": initial_status,
+            "require_fresh_audio": bool(require_fresh_audio),
+            "on_audio_start": on_audio_start,
+        }
+    )
+
+    def _worker() -> None:
+        lyrics = initial_lyrics
+        lyrics_status = "ready" if lyrics else "none"
 
         if not lyrics:
             if lyrics_prefetched:
                 log.info(f"Prefetched lyrics were empty for {title}; retrying live lyrics fetch")
-            lyrics = normalize_lyrics_lines(fetch_synced_lyrics(artist, title))
+            else:
+                log.info(f"Lyrics were not prefetched for {title}; fetching live lyrics")
+            try:
+                lyrics = normalize_lyrics_lines(fetch_synced_lyrics(artist, title))
+                lyrics_status = "ready" if lyrics else "none"
+            except Exception as e:
+                log.warning(f"Live lyrics fetch failed for {title}: {e}")
+                lyrics = []
+                lyrics_status = "error"
 
         if not _is_latest_lyrics_generation(generation):
             return
 
-        album_art_url = str(prefetched_album_art_url or "").strip() or None
+        album_art_url = initial_art_url
         if album_art_url:
             log.info("Using prefetched Spotify album art.")
         elif track_url:
@@ -1128,19 +1470,16 @@ def start_lyrics_display(
         if not _is_latest_lyrics_generation(generation):
             return
 
-        # Always launch the window, even with empty lyrics
-        _ensure_karaoke_ui_thread()
         _karaoke_request_queue.put(
             {
-                "type": "show",
+                "type": "update",
                 "generation": generation,
-                "lyrics": lyrics,  # may be empty
-                "song_duration_sec": max(1.0, duration_ms / 1000.0),
-                "artist": artist,
-                "title": title,
+                "lyrics": lyrics,
+                "lyrics_status": lyrics_status,
                 "background_image_url": album_art_url,
-                "playback_reference_started_at": playback_reference_started_at,
             }
         )
 
-    threading.Thread(target=_worker, name="KaraokeLyricsFetch", daemon=True).start()
+    # Only spawn the worker when something is missing or when the prefetched result was empty.
+    if not initial_lyrics or not initial_art_url:
+        threading.Thread(target=_worker, name="KaraokeLyricsFetch", daemon=True).start()

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     from . import sp
@@ -12,6 +12,131 @@ except ImportError:
     import lyrics  # type: ignore
 
 log = logging.getLogger("tv_bot")
+
+
+AUDIO_DEVICE_NAME_HINTS = (
+    "cable output",
+    "vb-audio",
+    "virtual cable",
+    "voicemeeter",
+    "stereo mix",
+    "loopback",
+    "blackhole",
+)
+
+
+def _find_virtual_audio_input_device(sd: Any) -> Optional[int]:
+    """Best-effort lookup for the same kind of loopback/virtual input used by karaoke."""
+    try:
+        devices = sd.query_devices()
+    except Exception:
+        return None
+
+    best_fallback: Optional[int] = None
+    for idx, device in enumerate(devices):
+        try:
+            if int(device.get("max_input_channels") or 0) <= 0:
+                continue
+            name = str(device.get("name") or "").lower()
+        except Exception:
+            continue
+
+        if best_fallback is None:
+            best_fallback = idx
+
+        if any(hint in name for hint in AUDIO_DEVICE_NAME_HINTS):
+            return idx
+
+    try:
+        default_input = sd.default.device[0]
+        if default_input is not None and int(default_input) >= 0:
+            return int(default_input)
+    except Exception:
+        pass
+
+    return best_fallback
+
+
+def wait_for_audio_detection(
+    *,
+    timeout_seconds: float = 20.0,
+    threshold: float = 0.004,
+    require_fresh_audio: bool = False,
+    quiet_seconds: float = 0.35,
+) -> Optional[float]:
+    """Return monotonic time when Spotify audio is detected from a virtual/loopback input.
+
+    This is intentionally best-effort. If sounddevice/numpy or the virtual input are not
+    available, callers should fall back to starting the progress timer late instead of early.
+    """
+    try:
+        import threading
+        import numpy as np  # type: ignore
+        import sounddevice as sd  # type: ignore
+    except Exception as e:
+        log.debug("[Spotify Progress] Audio detection unavailable: %s", e)
+        return None
+
+    try:
+        timeout = max(1.0, float(timeout_seconds or 20.0))
+    except Exception:
+        timeout = 20.0
+
+    try:
+        audio_threshold = max(0.0001, float(threshold or 0.004))
+    except Exception:
+        audio_threshold = 0.004
+
+    event = threading.Event()
+    detected_at: Dict[str, float] = {"value": 0.0}
+    quiet_since: Dict[str, Optional[float]] = {"value": None}
+    quiet_ready: Dict[str, bool] = {"value": not bool(require_fresh_audio)}
+    started_at = time.monotonic()
+
+    def callback(indata: Any, frames: int, time_info: Any, status: Any) -> None:
+        if event.is_set():
+            return
+        try:
+            rms = float(np.sqrt(np.mean(np.square(indata))))
+        except Exception:
+            return
+
+        now = time.monotonic()
+
+        if not quiet_ready["value"]:
+            if rms < (audio_threshold * 0.5):
+                if quiet_since["value"] is None:
+                    quiet_since["value"] = now
+                elif now - float(quiet_since["value"] or now) >= quiet_seconds:
+                    quiet_ready["value"] = True
+            else:
+                quiet_since["value"] = None
+            return
+
+        if rms >= audio_threshold:
+            detected_at["value"] = now
+            event.set()
+
+    device_index = _find_virtual_audio_input_device(sd)
+
+    try:
+        with sd.InputStream(
+            device=device_index,
+            channels=1,
+            callback=callback,
+            blocksize=1024,
+        ):
+            remaining = timeout - (time.monotonic() - started_at)
+            while remaining > 0:
+                if event.wait(timeout=min(0.25, remaining)):
+                    break
+                remaining = timeout - (time.monotonic() - started_at)
+    except Exception as e:
+        log.debug("[Spotify Progress] Audio detection failed: %s", e)
+        return None
+
+    value = float(detected_at.get("value") or 0.0)
+    return value if value > 0 else None
 
 
 def is_spotify_url(value: str) -> bool:
@@ -165,6 +290,8 @@ def start_lyrics_display(
     prefetched_album_art_url: Optional[str] = None,
     lyrics_prefetched: bool = False,
     playback_reference_started_at: Optional[float] = None,
+    require_fresh_audio: bool = False,
+    on_audio_start: Optional[Callable[[float], None]] = None,
 ) -> None:
     lyrics.start_lyrics_display(
         artist,
@@ -175,6 +302,8 @@ def start_lyrics_display(
         prefetched_album_art_url=prefetched_album_art_url,
         lyrics_prefetched=lyrics_prefetched,
         playback_reference_started_at=playback_reference_started_at,
+        require_fresh_audio=bool(require_fresh_audio),
+        on_audio_start=on_audio_start,
     )
 
 
@@ -212,6 +341,44 @@ def consume_prefetched_spotify_data(
     }
 
 
+
+
+def _clean_spotify_title_for_lyrics(title: str, artists: str = "") -> str:
+    """Return the best title string for lyric lookup only.
+
+    Some Spotify metadata paths return display_title as "Song - Artist" or
+    "Song – Artist". UI keeps display_title, but lyric lookup is more reliable
+    with the raw song title.
+    """
+    cleaned = str(title or "").strip()
+    artist_text = str(artists or "").strip()
+
+    for sep in (" — ", " – ", " - ", "—", "–"):
+        if sep in cleaned:
+            left, right = cleaned.rsplit(sep, 1)
+            right_norm = right.strip().lower()
+            artist_norm = artist_text.lower()
+            if artist_norm and (right_norm == artist_norm or right_norm in artist_norm or artist_norm in right_norm):
+                cleaned = left.strip()
+                break
+
+    noisy_bits = (
+        "(Official Audio)", "(Official Video)", "[Official Audio]", "[Official Video]",
+        "(Audio)", "(Video)", "[Audio]", "[Video]",
+    )
+    for bit in noisy_bits:
+        cleaned = cleaned.replace(bit, "")
+    return cleaned.strip() or str(title or "Spotify Track").strip() or "Spotify Track"
+
+
+def _spotify_lyrics_title_from_metadata(spotify_data: Dict[str, Any], display_title: str, artists: str) -> str:
+    for key in ("title", "name", "track_name", "song", "trackTitle"):
+        value = str(spotify_data.get(key) or "").strip()
+        if value:
+            return _clean_spotify_title_for_lyrics(value, artists)
+    return _clean_spotify_title_for_lyrics(display_title, artists)
+
+
 def prepare_spotify_prefetch_data(
     original_url: str,
     fallback_name: str = "",
@@ -234,6 +401,7 @@ def prepare_spotify_prefetch_data(
     ).strip() or "Spotify Track"
 
     artists = str(spotify_data.get("artists") or "Spotify").strip() or "Spotify"
+    lyrics_title = _spotify_lyrics_title_from_metadata(spotify_data, display_title, artists)
 
     try:
         duration_ms = int(spotify_data.get("duration_ms") or 0)
@@ -242,6 +410,7 @@ def prepare_spotify_prefetch_data(
 
     safe_metadata: Dict[str, Any] = {
         "display_title": display_title,
+        "lyrics_title": lyrics_title,
         "artists": artists,
         "duration_ms": duration_ms,
         "open_url": str(spotify_data.get("open_url") or original_url).strip() or original_url,
@@ -250,9 +419,9 @@ def prepare_spotify_prefetch_data(
     prefetched_lyrics: List[Dict[str, Any]] = []
     if karaoke_enabled:
         try:
-            prefetched_lyrics = normalize_lyrics_lines(fetch_synced_lyrics(artists, display_title))
+            prefetched_lyrics = normalize_lyrics_lines(fetch_synced_lyrics(artists, lyrics_title))
         except Exception as e:
-            log.warning("[Spotify Prefetch] Lyrics failed for %s — %s: %s", artists, display_title, e)
+            log.warning("[Spotify Prefetch] Lyrics failed for %s — %s: %s", artists, lyrics_title, e)
             prefetched_lyrics = []
 
     album_art_url = ""
@@ -318,6 +487,8 @@ def prepare_spotify_playback(
     spotify_prefetched: Optional[Dict[str, Any]] = None,
     karaoke_enabled: bool = True,
     playback_reference_started_at: Optional[float] = None,
+    require_fresh_audio: bool = False,
+    on_audio_start: Optional[Callable[[float], None]] = None,
 ) -> Dict[str, Any]:
     spotify_prefetched = spotify_prefetched if isinstance(spotify_prefetched, dict) else {}
 
@@ -332,6 +503,7 @@ def prepare_spotify_playback(
     ).strip() or "Spotify Track"
 
     artists = str(spotify_data.get("artists") or "Spotify").strip() or "Spotify"
+    lyrics_title = _spotify_lyrics_title_from_metadata(spotify_data, display_title, artists)
 
     try:
         duration_ms = int(spotify_data.get("duration_ms", 0) or 0)
@@ -347,13 +519,15 @@ def prepare_spotify_playback(
     if karaoke_enabled:
         start_lyrics_display(
             artists,
-            display_title,
+            lyrics_title,
             duration_ms,
             track_url=stream_url,
             prefetched_lyrics=spotify_prefetched.get("lyrics"),
             prefetched_album_art_url=spotify_prefetched.get("album_art_url"),
             lyrics_prefetched=bool(spotify_prefetched.get("lyrics_prefetched")),
             playback_reference_started_at=started_at,
+            require_fresh_audio=bool(require_fresh_audio),
+            on_audio_start=on_audio_start,
         )
 
     browser_info = open_spotify_in_edge_minimized(

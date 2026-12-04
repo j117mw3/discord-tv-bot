@@ -19,7 +19,8 @@ is_current_panel_message: Optional[Callable[[int], bool]] = None
 STREAM_SKIP_IN_PROGRESS = False
 STREAM_START_IN_PROGRESS = False
 _STREAM_SUBMIT_LOCK: Optional[asyncio.Lock] = None
-STREAM_EPHEMERAL_TIMEOUT_SECONDS = 3.0
+STREAM_EPHEMERAL_TIMEOUT_SECONDS = 60.0
+STREAM_HISTORY_REPLAY_DELETE_SECONDS = 2.0
 
 
 async def ensure_live_panel(inter: discord.Interaction) -> bool:
@@ -37,9 +38,11 @@ async def ensure_live_panel(inter: discord.Interaction) -> bool:
 
     try:
         if inter.response.is_done():
-            await inter.followup.send(notice, ephemeral=True)
+            msg = await inter.followup.send(notice, ephemeral=True, wait=True)
+            asyncio.create_task(_delete_message_later(msg))
         else:
             await inter.response.send_message(notice, ephemeral=True)
+            asyncio.create_task(_delete_interaction_response_later(inter))
     except discord.HTTPException:
         pass
 
@@ -485,6 +488,67 @@ async def _delete_message_later(
         pass
 
 
+async def _delete_interaction_response_later(
+    inter: discord.Interaction,
+    delay: float = STREAM_EPHEMERAL_TIMEOUT_SECONDS,
+) -> None:
+    await asyncio.sleep(delay)
+    try:
+        await inter.delete_original_response()
+    except Exception:
+        pass
+
+
+async def _delete_source_message_later(
+    inter: discord.Interaction,
+    delay: float = 0.15,
+    source_message: Any = None,
+) -> None:
+    await asyncio.sleep(delay)
+    msg = source_message or getattr(inter, "message", None)
+    if msg is None:
+        return
+    try:
+        if is_current_panel_message is not None and is_current_panel_message(msg.id):
+            return
+    except Exception:
+        pass
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
+
+async def _send_self_deleting_ephemeral(
+    inter: discord.Interaction,
+    *,
+    content: Optional[str] = None,
+    embed: Optional[discord.Embed] = None,
+    view: Optional[View] = None,
+    delete_after: float = STREAM_EPHEMERAL_TIMEOUT_SECONDS,
+) -> None:
+    if inter.response.is_done():
+        msg = await inter.followup.send(
+            content=content,
+            embed=embed,
+            view=view,
+            ephemeral=True,
+            wait=True,
+        )
+        if delete_after and delete_after > 0:
+            asyncio.create_task(_delete_message_later(msg, delete_after))
+        return
+
+    await inter.response.send_message(
+        content=content,
+        embed=embed,
+        view=view,
+        ephemeral=True,
+    )
+    if delete_after and delete_after > 0:
+        asyncio.create_task(_delete_interaction_response_later(inter, delete_after))
+
+
 async def _send_ephemeral_stream_notice(
     inter: discord.Interaction,
     embed: discord.Embed,
@@ -722,6 +786,7 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
                     view=View(),
                     attachments=[],
                 )
+                asyncio.create_task(_delete_original_response_later(inter))
                 return
 
             async with core.player_lock:
@@ -766,6 +831,7 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
                 view=View(),
                 attachments=[],
             )
+            asyncio.create_task(_delete_original_response_later(inter, STREAM_HISTORY_REPLAY_DELETE_SECONDS))
 
             if get_tv_channel is not None and repost_panel is not None:
                 channel = await get_tv_channel()
@@ -950,7 +1016,7 @@ def build_embed() -> discord.Embed:
 
     if paused:
         color = COLOR_PAUSED
-    elif core.tv.shuffle_mode != core.SHUFFLE_OFF and not is_stream:
+    elif core.tv.shuffle_mode != core.SHUFFLE_OFF:
         color = COLOR_QUEUE
     else:
         color = COLOR_BROWSE
@@ -963,7 +1029,7 @@ def build_embed() -> discord.Embed:
     else:
         progress = "`--:-- " + "░" * core.PROGRESS_BAR_SIZE + " --:--`"
 
-    title = core.tv.current_show if is_stream else f"{core.tv.current_show}{shuffle_icon}"
+    title = f"{core.tv.current_show}{shuffle_icon}"
     e = discord.Embed(
         title=f"{core.PANEL_EMBED_TITLE_PREFIX}  {title}  •  🔊 {vol}%",
         color=color,
@@ -1020,7 +1086,12 @@ def build_embed() -> discord.Embed:
         footer += "  ·  Random episode in current show"
     elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS and not is_stream:
         footer += "  ·  Random show + random episode"
-    elif is_stream:
+    elif core.tv.shuffle_mode == core.SHUFFLE_EPISODES and is_stream:
+        footer += "  ·  Shuffle queue"
+    elif core.tv.shuffle_mode == core.SHUFFLE_SHOWS and is_stream:
+        footer += "  ·  Random queued stream/song/video"
+
+    if is_stream:
         if getattr(core.tv, "current_stream_source_type", "") == getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"):
             footer += "  ·  Spotify metadata from Web API · playback opened in Edge"
         else:
@@ -1086,9 +1157,19 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
         max_length=500,
     )
 
-    def __init__(self, force_queue: bool = False) -> None:
+    def __init__(
+        self,
+        force_queue: bool = False,
+        *,
+        force_play: bool = False,
+        close_source_on_submit: bool = False,
+        source_message: Any = None,
+    ) -> None:
         super().__init__()
         self.force_queue = force_queue
+        self.force_play = force_play
+        self.close_source_on_submit = close_source_on_submit
+        self.source_message = source_message
 
     async def on_submit(self, inter: discord.Interaction) -> None:
         url = self.stream_url.value.strip()
@@ -1099,6 +1180,9 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
 
         await inter.response.defer(ephemeral=True)
 
+        if self.close_source_on_submit:
+            asyncio.create_task(_delete_source_message_later(inter, source_message=self.source_message))
+
         if spotify_tools.is_spotify_url(url):
             source_type = core.STREAM_SOURCE_SPOTIFY
         elif yt_tools.is_youtube_url(url):
@@ -1106,7 +1190,10 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
         else:
             source_type = core.STREAM_SOURCE_DIRECT
 
-        play_now, reserved = await _reserve_stream_start(self.force_queue)
+        if self.force_play:
+            play_now, reserved = True, False
+        else:
+            play_now, reserved = await _reserve_stream_start(self.force_queue)
 
         spotify_is_collection = False
         if source_type == core.STREAM_SOURCE_SPOTIFY:
@@ -1290,6 +1377,9 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     )
                 )
 
+            if self.force_play and getattr(core.tv, "current_media_kind", None) == getattr(core, "MEDIA_KIND_STREAM", "stream"):
+                await core.tv.prepare_for_immediate_stream_replacement()
+
             async with core.player_lock:
                 core.tv.begin_stream_loading(
                     play_category,
@@ -1375,6 +1465,36 @@ class StreamSubmitModal(discord.ui.Modal, title="Play Stream"):
                     color=COLOR_ERROR,
                 ),
             )
+
+
+class StreamAddChoiceView(View):
+    def __init__(self) -> None:
+        super().__init__(timeout=60)
+
+    @discord.ui.button(label="▶ Play Now", style=discord.ButtonStyle.success, row=0)
+    async def play_now(self, inter: discord.Interaction, btn: Button) -> None:
+        await inter.response.send_modal(
+            StreamSubmitModal(force_queue=False, force_play=True, close_source_on_submit=True, source_message=inter.message)
+        )
+
+    @discord.ui.button(label="📑 Play in Queue", style=discord.ButtonStyle.primary, row=0)
+    async def play_in_queue(self, inter: discord.Interaction, btn: Button) -> None:
+        await inter.response.send_modal(
+            StreamSubmitModal(force_queue=True, close_source_on_submit=True, source_message=inter.message)
+        )
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=0)
+    async def cancel(self, inter: discord.Interaction, btn: Button) -> None:
+        await inter.response.edit_message(
+            embed=discord.Embed(
+                title="➕  Add Stream Cancelled",
+                description="No stream was added.",
+                color=COLOR_INFO,
+            ),
+            view=View(),
+            attachments=[],
+        )
+        asyncio.create_task(_delete_original_response_later(inter, 2.0))
 
 
 class SuggestionsView(View):
@@ -1638,6 +1758,7 @@ class ShowsMenu(Select):
                 view=ShowBrowserView(shows, 0),
                 ephemeral=True,
             )
+            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "queue":
@@ -1646,6 +1767,7 @@ class ShowsMenu(Select):
                 view=QueueView(),
                 ephemeral=True,
             )
+            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "streams":
@@ -1654,6 +1776,7 @@ class ShowsMenu(Select):
                 view=StreamCategoryBrowserView(0),
                 ephemeral=True,
             )
+            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "shuffle":
@@ -1672,24 +1795,34 @@ class ShowsMenu(Select):
             if update_panel is not None:
                 await update_panel()
 
-            await inter.followup.send(
+            msg = await inter.followup.send(
                 embed=discord.Embed(
                     title="🔀  Shuffle Mode Updated",
                     description=f"Now set to **{MODE_LABELS.get(core.tv.shuffle_mode, 'Normal')}**.",
                     color=COLOR_QUEUE,
                 ),
                 ephemeral=True,
+                wait=True,
             )
+            asyncio.create_task(_delete_message_later(msg))
             return
 
         if choice == "toggle_panel":
             core.PANEL_HIDDEN = not core.PANEL_HIDDEN
             core.save_state(core.tv)
 
-            await inter.response.defer(ephemeral=True)
-
-            if update_panel is not None:
-                await update_panel()
+            # Make hide/show instant by editing this panel interaction directly
+            # instead of waiting for the global update queue/throttle.
+            try:
+                await inter.response.edit_message(
+                    embed=None if core.PANEL_HIDDEN else build_embed(),
+                    view=MainControlView().sync_state(),
+                    attachments=[],
+                )
+            except discord.HTTPException:
+                await inter.response.defer(ephemeral=True)
+                if update_panel is not None:
+                    await update_panel()
 
             return
 
@@ -1702,14 +1835,16 @@ class ShowsMenu(Select):
             if update_panel is not None:
                 await update_panel()
 
-            await inter.followup.send(
+            msg = await inter.followup.send(
                 embed=discord.Embed(
                     title="🔄  Library Refreshed",
                     description=core.library_stats(),
                     color=COLOR_QUEUE,
                 ),
                 ephemeral=True,
+                wait=True,
             )
+            asyncio.create_task(_delete_message_later(msg))
             return
 
         if choice == "history":
@@ -1718,6 +1853,7 @@ class ShowsMenu(Select):
                 view=HistoryView(0),
                 ephemeral=True,
             )
+            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "fullscreen_fix":
@@ -1732,14 +1868,16 @@ class ShowsMenu(Select):
             if update_panel is not None:
                 await update_panel()
 
-            await inter.followup.send(
+            msg = await inter.followup.send(
                 embed=discord.Embed(
                     title="🖥️  Fullscreen Fix",
                     description=details if details else ("Fullscreen restored." if ok else "Fullscreen fix could not be applied."),
                     color=COLOR_QUEUE if ok else COLOR_ERROR,
                 ),
                 ephemeral=True,
+                wait=True,
             )
+            asyncio.create_task(_delete_message_later(msg))
             return
 
         if choice == "volup":
@@ -1757,6 +1895,7 @@ class ShowsMenu(Select):
                 ),
                 ephemeral=True,
             )
+            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
         if choice == "voldown":
@@ -1774,6 +1913,7 @@ class ShowsMenu(Select):
                 ),
                 ephemeral=True,
             )
+            asyncio.create_task(_delete_interaction_response_later(inter))
             return
 
 
@@ -1914,6 +2054,18 @@ class MainControlView(View):
 
     async def add_stream(self, inter: discord.Interaction) -> None:
         if not await ensure_live_panel(inter):
+            return
+
+        if getattr(core.tv, "current_media_kind", None) == getattr(core, "MEDIA_KIND_STREAM", "stream"):
+            await _send_self_deleting_ephemeral(
+                inter,
+                embed=discord.Embed(
+                    title="➕  Add Stream",
+                    description="Do you want this stream to start now or wait in the queue?",
+                    color=COLOR_INFO,
+                ),
+                view=StreamAddChoiceView(),
+            )
             return
 
         await inter.response.send_modal(StreamSubmitModal(force_queue=False))
@@ -2244,6 +2396,10 @@ class ShowBrowserView(View):
             suggestions_btn = Button(label="💡 Suggestions", style=discord.ButtonStyle.secondary, row=nav_row)
             suggestions_btn.callback = self._open_suggestions
             self.add_item(suggestions_btn)
+        else:
+            add_stream_btn = Button(label="➕ Add Stream", style=discord.ButtonStyle.primary, row=nav_row)
+            add_stream_btn.callback = self._open_add_stream
+            self.add_item(add_stream_btn)
 
         if page > 0:
             prev_btn = Button(label="⬅ Prev", style=discord.ButtonStyle.secondary, row=nav_row)
@@ -2270,6 +2426,11 @@ class ShowBrowserView(View):
             embed=core.build_suggestions_embed(),
             view=SuggestionsView(),
             attachments=[],
+        )
+
+    async def _open_add_stream(self, inter: discord.Interaction) -> None:
+        await inter.response.send_modal(
+            StreamSubmitModal(force_queue=True, close_source_on_submit=True, source_message=inter.message)
         )
 
 
@@ -2812,7 +2973,7 @@ class StreamCategorySelect(Select):
     async def callback(self, inter: discord.Interaction) -> None:
         category = self.values[0]
         if category == "__none__":
-            await inter.response.send_modal(StreamSubmitModal())
+            await inter.response.send_modal(StreamSubmitModal(close_source_on_submit=True, source_message=inter.message))
             return
 
         await inter.response.edit_message(
@@ -2848,7 +3009,7 @@ class StreamCategoryBrowserView(View):
             self.add_item(next_btn)
 
     async def _open_add_stream(self, inter: discord.Interaction) -> None:
-        await inter.response.send_modal(StreamSubmitModal())
+        await inter.response.send_modal(StreamSubmitModal(close_source_on_submit=True, source_message=inter.message))
 
     def _make_page_cb(self, new_page: int):
         async def cb(inter: discord.Interaction) -> None:
@@ -2906,7 +3067,7 @@ class StreamSelect(Select):
     async def callback(self, inter: discord.Interaction) -> None:
         stream_name = self.values[0]
         if stream_name == "__none__":
-            await inter.response.send_modal(StreamSubmitModal())
+            await inter.response.send_modal(StreamSubmitModal(close_source_on_submit=True, source_message=inter.message))
             return
 
         stream = core.get_stream_by_name(self.category, stream_name)
@@ -3173,7 +3334,7 @@ class StreamBrowserView(View):
         self.add_item(back_btn)
 
     async def _open_add_stream(self, inter: discord.Interaction) -> None:
-        await inter.response.send_modal(StreamSubmitModal())
+        await inter.response.send_modal(StreamSubmitModal(close_source_on_submit=True, source_message=inter.message))
 
     def _make_page_cb(self, new_page: int):
         category = self.category

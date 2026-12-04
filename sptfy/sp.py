@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import json
-import html as html_lib
 import logging
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +11,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import re
+import html as html_lib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 

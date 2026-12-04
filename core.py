@@ -70,6 +70,7 @@ SEEK_SECONDS = 15
 POSITION_MIN_RESTORE_MS = 5_000
 POSITION_END_MARGIN_MS = 10_000
 POSITION_SAVE_INTERVAL = 10.0
+PANEL_PROGRESS_UPDATE_INTERVAL = 5.0
 HISTORY_MAX_DISK = 200
 HISTORY_DISPLAY = 10
 HISTORY_ITEMS_PER_PAGE = 5
@@ -1814,6 +1815,9 @@ class TVPlayer:
         self._vlc_advanced: bool = False
         self._last_pos_save_time: float = 0.0
         self._last_playing_evt_time: float = 0.0
+        self._last_panel_progress_update_time: float = 0.0
+        self._panel_progress_task: Optional[Any] = None
+        self._panel_progress_token: int = 0
         self._started_playback: bool = False
         self._restore_task: Optional[asyncio.Task] = None
         self._stream_started_at: float = 0.0
@@ -1823,6 +1827,9 @@ class TVPlayer:
         self._spotify_end_task: Optional[Any] = None
         self._spotify_duration_ms: int = 0
         self._spotify_started_at: float = 0.0
+        self._pending_spotify_audio_start_url: str = ""
+        self._pending_spotify_audio_started_at: float = 0.0
+        self._force_fresh_spotify_audio_on_next_start: bool = False
         self._recreate_player(stream_mode=False)
 
     def _capture_resume_from_current_show(self) -> None:
@@ -1851,7 +1858,7 @@ class TVPlayer:
         self.resume_shuffle_mode = SHUFFLE_OFF
 
     def _cancel_pending_ui_tasks(self) -> None:
-        for task_name in ("_fullscreen_task", "_restore_task"):
+        for task_name in ("_fullscreen_task", "_restore_task", "_panel_progress_task"):
             task = getattr(self, task_name, None)
             if task is not None:
                 try:
@@ -1860,6 +1867,47 @@ class TVPlayer:
                 except Exception:
                     pass
             setattr(self, task_name, None)
+
+    async def _panel_progress_loop(self, token: int) -> None:
+        while token == self._panel_progress_token:
+            await asyncio.sleep(PANEL_PROGRESS_UPDATE_INTERVAL)
+
+            if token != self._panel_progress_token:
+                return
+            if not self.current_show:
+                return
+
+            try:
+                await _update_panel_safe()
+            except Exception as e:
+                log.debug("Panel progress update failed: %s", e)
+
+    def _cancel_panel_progress_updates(self) -> None:
+        self._panel_progress_token += 1
+        task = self._panel_progress_task
+        self._panel_progress_task = None
+        if task is not None:
+            try:
+                if hasattr(task, "done") and not task.done():
+                    task.cancel()
+            except Exception:
+                pass
+
+    def _restart_panel_progress_updates(self) -> None:
+        self._cancel_panel_progress_updates()
+        self._panel_progress_token += 1
+        token = self._panel_progress_token
+        coro = self._panel_progress_loop(token)
+
+        if self._loop and self._loop.is_running():
+            self._panel_progress_task = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._panel_progress_task = loop.create_task(coro)
+        except RuntimeError:
+            log.debug("Could not schedule panel progress updater: no running event loop")
 
     def _reset_to_idle_state(self) -> None:
         self.current_media_kind = MEDIA_KIND_SHOW
@@ -1878,8 +1926,12 @@ class TVPlayer:
         self._stream_started_at = 0.0
         self._ignore_stream_end_until = 0.0
         self._cancel_stream_start_watchdog()
+        self._cancel_panel_progress_updates()
         self._spotify_duration_ms = 0
         self._spotify_started_at = 0.0
+        self._pending_spotify_audio_start_url = ""
+        self._pending_spotify_audio_started_at = 0.0
+        self._force_fresh_spotify_audio_on_next_start = False
 
     async def stop_everything(self, *, clear_queue_items: bool = True) -> bool:
         """Hard stop: stop playback, close Spotify/karaoke, clear queue, and go idle."""
@@ -1890,6 +1942,7 @@ class TVPlayer:
 
         self._cancel_spotify_end_task()
         self._cancel_stream_start_watchdog()
+        self._cancel_panel_progress_updates()
         self._stop_spotify_browser()
         spotify_tools.close_current_karaoke()
         self._cancel_pending_ui_tasks()
@@ -2118,7 +2171,11 @@ class TVPlayer:
         self._dispatch(_update_panel_safe())
 
     def _on_vlc_time_changed(self, event) -> None:
-        if time.monotonic() - self._last_pos_save_time >= POSITION_SAVE_INTERVAL:
+        now = time.monotonic()
+        if now - self._last_panel_progress_update_time >= PANEL_PROGRESS_UPDATE_INTERVAL:
+            self._last_panel_progress_update_time = now
+            self._dispatch(_update_panel_safe())
+        if now - self._last_pos_save_time >= POSITION_SAVE_INTERVAL:
             self._dispatch(self._handle_time_changed())
 
     def _on_vlc_paused(self, event) -> None:
@@ -2295,7 +2352,12 @@ class TVPlayer:
 
     async def _play_next_queue_item(self, *, resume_previous: bool = False) -> bool:
         while play_queue:
-            next_item = play_queue.pop(0)
+            if self.shuffle_mode != SHUFFLE_OFF and len(play_queue) > 1:
+                next_index = random.randrange(len(play_queue))
+                next_item = play_queue.pop(next_index)
+                log.info("[Queue] Shuffle picked queued item %d/%d", next_index + 1, len(play_queue) + 1)
+            else:
+                next_item = play_queue.pop(0)
             save_queue()
 
             try:
@@ -2311,6 +2373,33 @@ class TVPlayer:
             return await self._resume_previous_local_video()
 
         return False
+
+    async def prepare_for_immediate_stream_replacement(self) -> None:
+        """Stop the active stream cleanly without pulling from the queue or resuming a show."""
+        if self.current_media_kind != MEDIA_KIND_STREAM:
+            return
+
+        was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
+
+        self._cancel_spotify_end_task()
+        self._cancel_stream_start_watchdog()
+        self._stop_spotify_browser()
+        spotify_tools.close_current_karaoke(invalidate_pending=True)
+
+        try:
+            async with player_lock:
+                if self.player is not None:
+                    self.player.stop()
+        except Exception:
+            pass
+
+        if was_spotify_stream:
+            self._ensure_vlc(stream_mode=False)
+
+        self._stream_started_at = 0.0
+        self._ignore_stream_end_until = 0.0
+        self.last_error = None
+        self._force_fresh_spotify_audio_on_next_start = True
 
     async def skip_stream_to_next_queued(self) -> bool:
         """Skip the active stream and immediately play the next queued item.
@@ -2345,6 +2434,12 @@ class TVPlayer:
         self._stream_started_at = 0.0
         self._ignore_stream_end_until = 0.0
         self.last_error = None
+
+        # Manual Skip is the one case where VB-CABLE can still have the old
+        # song's audio tail when the next Spotify track starts preparing.
+        # Tell the next Spotify lyrics window to wait for a brief quiet reset
+        # before it accepts audio detection as the new song start.
+        self._force_fresh_spotify_audio_on_next_start = True
 
         return await self._play_next_queue_item(resume_previous=False)
 
@@ -2387,6 +2482,7 @@ class TVPlayer:
         self.current_stream_source_type = STREAM_SOURCE_DIRECT
         self.episodes = []
         self.current_index = 0
+        self._cancel_panel_progress_updates()
         save_state(self)
         return True
 
@@ -2643,6 +2739,7 @@ class TVPlayer:
         self._stamp_nav()
         self.list_player.play_item_at_index(self.current_index)
         self._set_fullscreen()
+        self._restart_panel_progress_updates()
         save_state(self)
 
     def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> None:
@@ -2703,6 +2800,7 @@ class TVPlayer:
                 self.current_index + 1,
                 len(episodes),
             )
+            self._restart_panel_progress_updates()
             save_state(self)
 
         except Exception as e:
@@ -2727,6 +2825,8 @@ class TVPlayer:
         self._spotify_browser_info = None
         self._spotify_duration_ms = 0
         self._spotify_started_at = 0.0
+        self._pending_spotify_audio_start_url = ""
+        self._pending_spotify_audio_started_at = 0.0
 
         if browser_info is None:
             return
@@ -2740,8 +2840,9 @@ class TVPlayer:
     async def _finish_spotify_after(self, original_url: str, duration_ms: int) -> None:
         if duration_ms <= 0:
             return
-        # Wait for the track duration plus a buffer to account for loading time
-        wait_seconds = (duration_ms / 1000.0) + SPOTIFY_LOAD_BUFFER_SECONDS
+        # This coroutine is scheduled only after VB-CABLE confirms real Spotify audio.
+        # Do not add the old loading buffer here, or the bot will stop/advance late.
+        wait_seconds = max(0.1, duration_ms / 1000.0)
         await asyncio.sleep(wait_seconds)
         if self.current_media_kind != MEDIA_KIND_STREAM:
             return
@@ -2751,6 +2852,61 @@ class TVPlayer:
             return
         self._spotify_end_task = None
         await self.stop_stream()
+
+    def _apply_spotify_audio_started(self, original_url: str, started_at_monotonic: float) -> None:
+        """Start Spotify panel progress and auto-stop from the real VB-CABLE audio event.
+
+        lyrics.py owns the only Spotify audio detector. It can use its own catch-up math
+        for karaoke sync, but this panel/stop timer must always use the raw detection
+        moment so Discord progress starts at 00:00.
+        """
+        try:
+            started_at = float(started_at_monotonic or 0.0)
+        except Exception:
+            started_at = 0.0
+
+        if started_at <= 0.0:
+            started_at = time.monotonic()
+
+        if self.current_media_kind != MEDIA_KIND_STREAM:
+            self._pending_spotify_audio_start_url = original_url
+            self._pending_spotify_audio_started_at = started_at
+            return
+
+        if self.current_stream_source_type != STREAM_SOURCE_SPOTIFY:
+            self._pending_spotify_audio_start_url = original_url
+            self._pending_spotify_audio_started_at = started_at
+            return
+
+        if (self.current_stream_original_url or "") != original_url:
+            self._pending_spotify_audio_start_url = original_url
+            self._pending_spotify_audio_started_at = started_at
+            return
+
+        if self._spotify_started_at > 0.0:
+            return
+
+        self._spotify_started_at = started_at
+        self._stream_started_at = started_at
+        self._ignore_stream_end_until = 0.0
+        self._started_playback = True
+        self._pending_spotify_audio_start_url = ""
+        self._pending_spotify_audio_started_at = 0.0
+        self._cancel_stream_start_watchdog()
+
+        log.info(
+            "Spotify audio detected; panel progress and auto-stop started at 00:00 for %s",
+            self.current_stream_title or self.current_stream_name or "Spotify Track",
+        )
+
+        self._schedule_spotify_auto_stop(original_url, self._spotify_duration_ms)
+        self._restart_panel_progress_updates()
+        self._dispatch(_update_panel_safe())
+        save_state(self)
+
+    def _on_spotify_audio_started(self, original_url: str, started_at_monotonic: float) -> None:
+        """Thread-safe callback target used by sptfy/lyrics.py."""
+        self._apply_spotify_audio_started(original_url, started_at_monotonic)
 
     def _schedule_spotify_auto_stop(self, original_url: str, duration_ms: int) -> None:
         self._cancel_spotify_end_task()
@@ -2868,6 +3024,7 @@ class TVPlayer:
         self.episodes = []
         self.current_index = 0
         self._stamp_nav()
+        self._restart_panel_progress_updates()
         save_state(self)
 
     def play_stream(
@@ -2899,13 +3056,24 @@ class TVPlayer:
             if normalized_source_type == STREAM_SOURCE_SPOTIFY:
                 self._release_vlc()
 
+                require_fresh_audio = bool(getattr(self, "_force_fresh_spotify_audio_on_next_start", False))
+                self._force_fresh_spotify_audio_on_next_start = False
+                self._pending_spotify_audio_start_url = ""
+                self._pending_spotify_audio_started_at = 0.0
+
                 spotify_playback_reference_started_at = time.monotonic()
+
+                def _spotify_audio_started_callback(started_at_monotonic: float) -> None:
+                    self._on_spotify_audio_started(stream_url, started_at_monotonic)
+
                 spotify_playback = spotify_tools.prepare_spotify_playback(
                     stream_url,
                     fallback_name=stream_name or "Spotify Track",
                     spotify_prefetched=spotify_prefetched if isinstance(spotify_prefetched, dict) else {},
                     karaoke_enabled=KARAOKE_ENABLED,
                     playback_reference_started_at=spotify_playback_reference_started_at,
+                    require_fresh_audio=require_fresh_audio,
+                    on_audio_start=_spotify_audio_started_callback,
                 )
 
                 display_title = str(spotify_playback.get("display_title") or stream_name or "Spotify Track").strip() or "Spotify Track"
@@ -2930,17 +3098,31 @@ class TVPlayer:
                 self.current_stream_url = spotify_open_url
                 self.current_stream_original_url = stream_url
                 self.current_stream_source_type = STREAM_SOURCE_SPOTIFY
-                self._stream_started_at = spotify_playback_reference_started_at
-                self._ignore_stream_end_until = self._stream_started_at + STREAM_END_IGNORE_SECONDS
-                self._spotify_started_at = self._stream_started_at
+                self._stream_started_at = 0.0
+                self._ignore_stream_end_until = 0.0
+                self._spotify_started_at = 0.0
                 self._spotify_duration_ms = duration_ms
-                self._started_playback = True
+                self._started_playback = False
                 self.episodes = []
                 self.current_index = 0
                 self._stamp_nav()
-                self._schedule_spotify_auto_stop(stream_url, duration_ms)
+
+                # The lyrics module is the single source of truth for Spotify audio start.
+                # If it detected audio while Edge was still opening, apply the pending marker now.
+                if (
+                    self._pending_spotify_audio_start_url == stream_url
+                    and self._pending_spotify_audio_started_at > 0.0
+                ):
+                    pending_started_at = self._pending_spotify_audio_started_at
+                    self._pending_spotify_audio_start_url = ""
+                    self._pending_spotify_audio_started_at = 0.0
+                    self._apply_spotify_audio_started(stream_url, pending_started_at)
+                elif not KARAOKE_ENABLED:
+                    # If karaoke/audio detection is disabled, fall back to starting progress now.
+                    self._apply_spotify_audio_started(stream_url, time.monotonic())
 
                 log.info("Playing Spotify track through sptfy_core.py: %s — %s", artists, display_title)
+                self._restart_panel_progress_updates()
                 save_state(self)
                 return
 
@@ -3003,6 +3185,7 @@ class TVPlayer:
                 resolved_source_type,
                 " + separate audio" if resolved_audio_url else "",
             )
+            self._restart_panel_progress_updates()
             save_state(self)
         except Exception as e:
             self.last_error = str(e)
