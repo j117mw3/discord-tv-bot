@@ -445,6 +445,18 @@ async def playback_watchdog() -> None:
             core.log.error("[Watchdog] Unhandled exception: %s", e, exc_info=True)
 
 
+async def online_catalog_watchdog() -> None:
+    while True:
+        try:
+            changed = await asyncio.to_thread(core.online_catalog.catalog.refresh)
+            if changed:
+                core.log.info("Online catalog refreshed: %d episodes", len(core.online_catalog.catalog.episodes()))
+                await update_panel()
+        except Exception as exc:
+            core.log.warning("Online catalog refresh failed; using saved catalog: %s", exc)
+        await asyncio.sleep(86400)
+
+
 async def library_watchdog() -> None:
     """Watch network/local library roots and refresh menus when they change.
 
@@ -462,6 +474,24 @@ async def library_watchdog() -> None:
 
 
 async def _restore_stream_state(state: dict) -> None:
+    core.tv.resume_online_episode = state.get("resume_online_episode")
+    core.tv.shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
+    core.tv.resume_show_name = state.get("resume_show_name") or None
+    core.tv.resume_episode_index = state.get("resume_episode_index", 0)
+    core.tv.resume_position_ms = state.get("resume_position_ms", 0)
+    core.tv.resume_shuffle_mode = state.get("resume_shuffle_mode", core.SHUFFLE_OFF)
+    context = state.get("online_episode")
+    if context:
+        core.tv.set_volume(state.get("volume", 70))
+        if state.get("online_continuation_paused"):
+            ep = core.online_catalog.catalog.get(context["episode_id"])
+            core.tv.begin_stream_loading(core.online_catalog.SHOW_NAME, core.online_catalog.display(ep), ep.get("url", ""), core.STREAM_SOURCE_YOUTUBE, context)
+            core.tv.online_continuation_paused = True
+            core.save_state(core.tv)
+            core.tv.last_error = "Online playback was paused after an error. Select an episode or press Next to continue."
+            return
+        await core.tv.play_online_episode(context, position_ms=state.get("position_ms", 0), trigger="restore")
+        return
     stream_category = state.get("stream_category", "")
     stream_name = state.get("stream_name", "")
     stream_original_url = state.get("stream_original_url", "")
@@ -474,6 +504,10 @@ async def _restore_stream_state(state: dict) -> None:
 
     core.tv.shuffle_mode = saved_shuffle_mode
     core.tv.set_volume(saved_volume)
+    core.tv.resume_show_name = state.get("resume_show_name") or None
+    core.tv.resume_episode_index = state.get("resume_episode_index", 0)
+    core.tv.resume_position_ms = state.get("resume_position_ms", 0)
+    core.tv.resume_shuffle_mode = state.get("resume_shuffle_mode", core.SHUFFLE_OFF)
 
     restore_category = stream_category or core.USER_STREAMS_CATEGORY
     restore_name = stream_name or (stream.get("name") if stream else "Restored Stream")
@@ -614,6 +648,7 @@ async def on_ready() -> None:
         ):
             _library_watchdog_task = _create_background_task(library_watchdog(), "library-watchdog")
 
+        _create_background_task(online_catalog_watchdog(), "online-catalog-watchdog")
         _ready_called = True
     except Exception:
         core.log.exception("TV bot startup failed; a later Discord ready event may retry initialization")

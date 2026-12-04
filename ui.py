@@ -10,6 +10,7 @@ import discord
 from discord.ui import Button, Select, View
 
 import core
+import online_catalog
 from yt import yt as yt_tools
 from sptfy import sptfy_core as spotify_tools
 
@@ -883,6 +884,21 @@ def history_browser_embed(page: int = 0) -> discord.Embed:
 
 
 async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any]) -> None:
+    if entry.get("online_episode"):
+        await inter.response.defer()
+        try:
+            identity = entry["online_episode"].get("episode_id", "")
+            if _is_stream_or_show_busy():
+                core.queue_online_episode(identity, inter.user.display_name)
+                message = "Episode added to queue."
+            else:
+                played = await core.tv.play_online_episode(entry["online_episode"], user=inter.user.display_name, trigger="history:selected")
+                message = "Playing episode from history." if played else "Playback was replaced by another selection."
+            await inter.edit_original_response(embed=discord.Embed(description=message, color=COLOR_INFO), view=View(), attachments=[])
+        except Exception as exc:
+            await inter.edit_original_response(embed=discord.Embed(title="Episode unavailable", description=str(exc)[:1000], color=COLOR_ERROR), view=View(), attachments=[])
+        return
+
     stream_url = _history_entry_stream_url(entry)
     ep_name = _history_entry_episode_name(entry)
 
@@ -1878,7 +1894,7 @@ class QueueView(View):
         row=0,
     )
     async def browse_to_add(self, inter: discord.Interaction, btn: Button) -> None:
-        shows = core.get_shows()
+        shows = core.get_browse_shows()
         if not shows:
             await inter.response.send_message("No shows found!", ephemeral=True)
             return
@@ -2092,7 +2108,7 @@ class ShowsMenu(Select):
         choice = self.values[0]
 
         if choice == "browse":
-            shows = core.get_shows()
+            shows = core.get_browse_shows()
             if not shows:
                 await inter.response.send_message("No shows found!", ephemeral=True)
                 return
@@ -2534,8 +2550,8 @@ class MainControlView(View):
             cid = getattr(item, "custom_id", None)
 
             if cid == "tv_prev":
-                item.label = "⏹" if is_stream else "⏮"
-                item.style = discord.ButtonStyle.danger if is_stream else discord.ButtonStyle.secondary
+                item.label = "⏹" if is_stream and not core.tv.current_online_episode else "⏮"
+                item.style = discord.ButtonStyle.danger if is_stream and not core.tv.current_online_episode else discord.ButtonStyle.secondary
                 item.disabled = not bool(core.tv.current_show)
 
             elif cid == "tv_seek":
@@ -2664,6 +2680,13 @@ class MainControlView(View):
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
 
+        if core.tv.current_online_episode:
+            await _defer_component_interaction_safely(inter, "online previous")
+            await core.tv.advance_online_episode(-1)
+            if update_panel is not None:
+                await update_panel()
+            return
+
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
             global STREAM_SKIP_IN_PROGRESS, STREAM_START_IN_PROGRESS
 
@@ -2765,6 +2788,13 @@ class MainControlView(View):
             await inter.response.send_message("Nothing is playing.", ephemeral=True)
             return
 
+        if core.tv.current_online_episode:
+            await _defer_component_interaction_safely(inter, "online next")
+            await core.tv.advance_online_episode(1)
+            if update_panel is not None:
+                await update_panel()
+            return
+
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
             if STREAM_SKIP_IN_PROGRESS:
                 await inter.response.send_message("Skip is already in progress.", ephemeral=True)
@@ -2858,6 +2888,102 @@ class MainControlView(View):
         await inter.edit_original_response(embed=main_panel_embed_or_none(), view=self.sync_state())
 
 
+class OnlineShowBrowserView(View):
+    """Cached online catalog browser. Dropdown values are stable episode IDs."""
+    def __init__(self, season=None, page=0, *, queue_mode=False, return_page=0, season_page=0):
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
+        self.season = season
+        self.queue_mode = queue_mode
+        self.return_page = return_page
+        self.season_page = season_page
+        episodes = online_catalog.catalog.episodes()
+        self.rows = sorted({ep["season"] for ep in episodes}) if season is None else [ep for ep in episodes if ep["season"] == season]
+        self.page = max(0, min(page, max(0, (len(self.rows) - 1) // 25)))
+        self.visible = self.rows[self.page * 25:(self.page + 1) * 25]
+        options = []
+        for row in self.visible:
+            if season is None:
+                subset = [ep for ep in episodes if ep["season"] == row]
+                available = sum(bool(ep.get("url")) for ep in subset)
+                options.append(discord.SelectOption(label=f"Season {row:02d}", value=str(row), description=f"{available}/{len(subset)} available on YouTube"))
+            elif row.get("url"):
+                options.append(discord.SelectOption(label=f"S{row['season']:02d}E{row['number']:02d} · {row['title']}"[:100], value=row["id"], description="Add to queue" if queue_mode else "Play from YouTube"))
+        if options:
+            selector = Select(placeholder="Choose a season…" if season is None else "Choose an episode…", options=options, row=0)
+            selector.callback = self._select
+            self.selector = selector
+            self.add_item(selector)
+        back = Button(label="🔙 Shows" if season is None else "🔙 Seasons", row=1)
+        back.callback = self._back
+        self.add_item(back)
+        for label, destination in (("⬅", self.page - 1), ("➡", self.page + 1)):
+            if 0 <= destination <= (len(self.rows) - 1) // 25:
+                button = Button(label=label, row=1)
+                button.callback = self._page_callback(destination)
+                self.add_item(button)
+
+    def embed(self):
+        lines = []
+        episodes = online_catalog.catalog.episodes()
+        if self.season is None:
+            for season in self.visible:
+                subset = [ep for ep in episodes if ep["season"] == season]
+                lines.append(f"**Season {season:02d}** · {sum(bool(ep.get('url')) for ep in subset)}/{len(subset)} available")
+            title = f"{online_catalog.SHOW_NAME} · YouTube · Seasons"
+        else:
+            for ep in self.visible:
+                status = "YouTube" if ep.get("url") else "Unavailable on YouTube"
+                marker = "▶ " if core.tv.current_online_episode and core.tv.current_online_episode.get("episode_id") == ep["id"] else ""
+                lines.append(f"`S{ep['season']:02d}E{ep['number']:02d}` {marker}**{ep['title'][:65]}** · {status}")
+            if not any(ep.get("url") for ep in self.visible):
+                lines.append("\nNo playable YouTube episodes on this page.")
+            title = f"{online_catalog.SHOW_NAME} · Season {self.season:02d}"
+        embed = discord.Embed(title=title, url="https://www.tvmaze.com/shows/253/hells-kitchen", description="\n".join(lines)[:4096] or "No aired episodes yet.", color=COLOR_QUEUE if self.queue_mode else COLOR_BROWSE)
+        embed.set_footer(text=f"Page {self.page + 1}/{max(1, (len(self.rows) + 24) // 25)} · Episode data: TVmaze (CC BY-SA)")
+        return embed
+
+    async def _show(self, inter, view):
+        await _edit_component_message_safely(inter, action_name="online browser", embed=view.embed(), view=view, attachments=[])
+
+    async def _select(self, inter):
+        if not await _defer_component_interaction_safely(inter, "online episode select"):
+            return
+        value = self.selector.values[0]
+        if self.season is None:
+            await self._show(inter, OnlineShowBrowserView(int(value), queue_mode=self.queue_mode, return_page=self.return_page, season_page=self.page))
+            return
+        # Never use a stale snapshot's URL: refreshes may remove/change mappings.
+        try:
+            if self.queue_mode:
+                core.queue_online_episode(value, inter.user.display_name)
+                title, message = "Added to Queue", "Episode will play from YouTube when its turn arrives."
+            else:
+                played = await core.tv.play_online_episode(online_catalog.catalog.context(value), user=inter.user.display_name)
+                title = "Playing from YouTube" if played else "Selection Replaced"
+                message = online_catalog.display(online_catalog.catalog.get(value)) if played else "Another selection replaced this playback request."
+        except Exception as exc:
+            title, message = "YouTube Episode Unavailable", str(exc)[:1500]
+        await _edit_component_message_safely(inter, action_name="online episode result", embed=discord.Embed(title=title, description=message, color=COLOR_INFO), view=self, attachments=[])
+        if update_panel is not None:
+            await update_panel()
+
+    def _page_callback(self, page):
+        async def callback(inter):
+            if await _defer_component_interaction_safely(inter, "online browser page"):
+                await self._show(inter, OnlineShowBrowserView(self.season, page, queue_mode=self.queue_mode, return_page=self.return_page, season_page=self.season_page))
+        return callback
+
+    async def _back(self, inter):
+        if not await _defer_component_interaction_safely(inter, "online browser back"):
+            return
+        if self.season is not None:
+            await self._show(inter, OnlineShowBrowserView(page=self.season_page, queue_mode=self.queue_mode, return_page=self.return_page))
+        else:
+            shows = core.get_browse_shows()
+            page = min(self.return_page, max(0, (len(shows) - 1) // core.SHOWS_PER_PAGE))
+            await _edit_component_message_safely(inter, action_name="online back to shows", embed=show_browser_embed(shows, page, self.queue_mode), view=ShowBrowserView(shows, page, self.queue_mode), attachments=[])
+
+
 def show_browser_embed(
     shows: dict[str, List[Path]],
     page: int,
@@ -2871,8 +2997,9 @@ def show_browser_embed(
     lines = []
     for i, show_name in enumerate(names[start:end], start=1):
         ep_count = len(shows[show_name])
+        source_note = " · YouTube" if show_name == online_catalog.SHOW_NAME else ""
         marker = "▶ " if core.tv.current_show == show_name and not queue_mode else ""
-        lines.append(f"`{i:>2}.` {marker}**{show_name}**  ·  {ep_count} ep")
+        lines.append(f"`{i:>2}.` {marker}**{show_name}**  ·  {ep_count} ep{source_note}")
 
     prefix = "📑" if queue_mode else "📺"
     title = f"{prefix}  Show Browser  ·  Page {page + 1} of {total_pg}"
@@ -2910,6 +3037,8 @@ class ShowSelect(Select):
         for show_name in page_names[:25]:
             ep_count = len(shows[show_name])
             desc = f"{ep_count} episode{'s' if ep_count != 1 else ''}"
+            if show_name == online_catalog.SHOW_NAME:
+                desc = f"YouTube · {sum(bool(e.get('url')) for e in shows[show_name])}/{ep_count} available"
             if core.tv.current_show == show_name and not queue_mode:
                 desc = f"Current show · {desc}"
             options.append(
@@ -2947,8 +3076,13 @@ class ShowSelect(Select):
             attachments=[],
         )
 
+        if show_name == online_catalog.SHOW_NAME:
+            browser = OnlineShowBrowserView(queue_mode=self.queue_mode, return_page=self.page)
+            await _edit_component_message_safely(inter, action_name="online show", embed=browser.embed(), view=browser, attachments=[])
+            return
+
         def _load_show_browser_data() -> tuple[dict[str, List[Path]], List[core.SeasonEntry], List[Path]]:
-            shows_local = core.get_shows()
+            shows_local = core.get_browse_shows()
             seasons_local, root_episodes_local = core.get_show_seasons(show_name)
             return shows_local, seasons_local, root_episodes_local
 
@@ -3055,7 +3189,7 @@ class ShowBrowserView(View):
         async def cb(inter: discord.Interaction) -> None:
             if not await _defer_component_interaction_safely(inter, "show browser page"):
                 return
-            shows = core.get_shows()
+            shows = core.get_browse_shows()
             await _edit_component_message_safely(
                 inter,
                 action_name="show browser page",
@@ -3077,7 +3211,7 @@ class ShowBrowserView(View):
             core.INTRODB_SKIP_ENABLED = bool(getattr(core, "INTRODB_SKIP_INTROS", False)) or bool(getattr(core, "INTRODB_SKIP_OUTROS", False))
             enabled = bool(core.INTRODB_SKIP_INTROS)
 
-        shows = core.get_shows()
+        shows = core.get_browse_shows()
         if update_panel is not None:
             await update_panel()
 
@@ -3106,7 +3240,7 @@ class ShowBrowserView(View):
             core.INTRODB_SKIP_ENABLED = bool(getattr(core, "INTRODB_SKIP_INTROS", False)) or bool(getattr(core, "INTRODB_SKIP_OUTROS", False))
             enabled = bool(core.INTRODB_SKIP_OUTROS)
 
-        shows = core.get_shows()
+        shows = core.get_browse_shows()
         if update_panel is not None:
             await update_panel()
 
@@ -3149,6 +3283,7 @@ def season_browser_embed(
     seasons: List[core.SeasonEntry],
     root_episodes: List[Path],
     queue_mode: bool = False,
+    page: int = 0,
 ) -> discord.Embed:
     lines = []
     if root_episodes:
@@ -3156,6 +3291,7 @@ def season_browser_embed(
     for folder_name, eps in seasons:
         lines.append(f"📁 **{folder_name}** — {len(eps)} ep")
 
+    lines = lines[page * 25:(page + 1) * 25]
     title = (
         f"📑  {show_name}  ·  Select Season to Queue"
         if queue_mode else
@@ -3177,12 +3313,14 @@ class SeasonSelect(Select):
         root_episodes: List[Path],
         queue_mode: bool = False,
         return_page: int = 0,
+        page: int = 0,
     ) -> None:
         self.show_name = show_name
         self.seasons = seasons
         self.root_episodes = root_episodes
         self.queue_mode = queue_mode
         self.return_page = return_page
+        self.page = page
 
         options: List[discord.SelectOption] = []
 
@@ -3211,7 +3349,7 @@ class SeasonSelect(Select):
             placeholder=placeholder,
             min_values=1,
             max_values=1,
-            options=options[:25],
+            options=options[page * 25:(page + 1) * 25],
             row=0,
         )
 
@@ -3233,6 +3371,7 @@ class SeasonSelect(Select):
             episodes,
             0,
             season_context=(self.seasons, self.root_episodes),
+            season_page=self.page,
             queue_mode=self.queue_mode,
             return_page=self.return_page,
         )
@@ -3254,6 +3393,7 @@ class SeasonBrowserView(View):
         root_episodes: List[Path],
         queue_mode: bool = False,
         return_page: int = 0,
+        page: int = 0,
     ) -> None:
         super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.show_name = show_name
@@ -3261,6 +3401,7 @@ class SeasonBrowserView(View):
         self.root_episodes = root_episodes
         self.queue_mode = queue_mode
         self.return_page = return_page
+        self.page = page
 
         self.add_item(
             SeasonSelect(
@@ -3269,17 +3410,36 @@ class SeasonBrowserView(View):
                 root_episodes,
                 queue_mode=queue_mode,
                 return_page=return_page,
+                page=page,
             )
         )
 
         back = Button(label="🔙 Shows", style=discord.ButtonStyle.secondary, row=1)
         back.callback = self._back_to_shows
         self.add_item(back)
+        count = len(seasons) + bool(root_episodes)
+        for label, destination in (("⬅", page - 1), ("➡", page + 1)):
+            if 0 <= destination <= (count - 1) // 25:
+                button = Button(label=label, row=1)
+                button.callback = self._page_callback(destination)
+                self.add_item(button)
+
+    def _page_callback(self, page):
+        async def callback(inter):
+            if not await _defer_component_interaction_safely(inter, "season browser page"):
+                return
+            await _edit_component_message_safely(
+                inter, action_name="season browser page",
+                embed=season_browser_embed(self.show_name, self.seasons, self.root_episodes, self.queue_mode, page),
+                view=SeasonBrowserView(self.show_name, self.seasons, self.root_episodes, self.queue_mode, self.return_page, page),
+                attachments=[],
+            )
+        return callback
 
     async def _back_to_shows(self, inter: discord.Interaction) -> None:
         if not await _defer_component_interaction_safely(inter, "back to shows"):
             return
-        shows = core.get_shows()
+        shows = core.get_browse_shows()
         await _edit_component_message_safely(
             inter,
             action_name="back to shows",
@@ -3500,6 +3660,7 @@ class EpisodeBrowserView(View):
         season_context: _SeasonContext = None,
         queue_mode: bool = False,
         return_page: int = 0,
+        season_page: int = 0,
     ) -> None:
         super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.show_name = show_name
@@ -3508,6 +3669,7 @@ class EpisodeBrowserView(View):
         self.season_context = season_context
         self.queue_mode = queue_mode
         self.return_page = return_page
+        self.season_page = season_page
 
         if episodes:
             self.add_item(
@@ -3561,6 +3723,7 @@ class EpisodeBrowserView(View):
                 season_context=season_context,
                 queue_mode=queue_mode,
                 return_page=return_page,
+                season_page=self.season_page,
             )
             await _edit_component_message_safely(
                 inter,
@@ -3586,6 +3749,7 @@ class EpisodeBrowserView(View):
             seasons,
             root_episodes,
             queue_mode=self.queue_mode,
+            page=self.season_page,
         )
         view = SeasonBrowserView(
             self.show_name,
@@ -3593,6 +3757,7 @@ class EpisodeBrowserView(View):
             root_episodes,
             queue_mode=self.queue_mode,
             return_page=self.return_page,
+            page=self.season_page,
         )
 
         await _edit_component_message_safely(
@@ -3606,7 +3771,7 @@ class EpisodeBrowserView(View):
     async def _back_to_shows(self, inter: discord.Interaction) -> None:
         if not await _defer_component_interaction_safely(inter, "back to shows"):
             return
-        shows = core.get_shows()
+        shows = core.get_browse_shows()
         await _edit_component_message_safely(
             inter,
             action_name="back to shows",

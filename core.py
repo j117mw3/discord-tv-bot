@@ -20,6 +20,7 @@ import discord
 import vlc
 
 import platform_runtime
+import online_catalog
 try:
     import introdb as introdb_tools
 except Exception:
@@ -362,6 +363,9 @@ def find_show_art(show_name: str) -> Optional[Path]:
 def save_state(player: "TVPlayer") -> None:
     pos_ms = max(0, player.get_time_ms())
     state = {
+        "online_episode": player.current_online_episode,
+        "resume_online_episode": player.resume_online_episode,
+        "online_continuation_paused": player.online_continuation_paused,
         "media_kind": player.current_media_kind,
         "show": player.current_show,
         "episode": player.current_index,
@@ -398,6 +402,16 @@ def load_state() -> dict:
         return {}
 
     state: dict = {}
+
+    context = raw.get("online_episode")
+    if isinstance(context, dict) and context.get("show_id") == online_catalog.SHOW_ID and online_catalog.catalog.get(context.get("episode_id", "")):
+        state["online_episode"] = dict(context)
+    resume = raw.get("resume_online_episode")
+    if isinstance(resume, dict) and isinstance(resume.get("context"), dict):
+        context = resume["context"]
+        if context.get("show_id") == online_catalog.SHOW_ID and online_catalog.catalog.get(context.get("episode_id", "")):
+            state["resume_online_episode"] = {"context": dict(context), "position_ms": resume.get("position_ms") if isinstance(resume.get("position_ms"), int) and resume["position_ms"] >= 0 else 0}
+    state["online_continuation_paused"] = bool(raw.get("online_continuation_paused", False))
 
     media_kind = raw.get("media_kind", MEDIA_KIND_SHOW)
     state["media_kind"] = media_kind if media_kind in {MEDIA_KIND_SHOW, MEDIA_KIND_STREAM} else MEDIA_KIND_SHOW
@@ -533,6 +547,7 @@ def log_history(
     stream_category: str = "",
     stream_title: str = "",
     stream_uploader: str = "",
+    online_episode: Optional[Dict[str, str]] = None,
 ) -> None:
     if not show or not ep_name:
         return
@@ -546,6 +561,8 @@ def log_history(
         "timestamp": time.time(),
     }
 
+    if online_episode:
+        entry["online_episode"] = dict(online_episode)
     if stream_url:
         entry["stream_url"] = stream_url
     if stream_original_url:
@@ -2603,6 +2620,28 @@ def get_shows() -> Dict[str, List[Path]]:
     return shows_cache
 
 
+def get_browse_shows() -> dict:
+    """Compose the browser without exposing remote records to local VLC lists."""
+    result = dict(get_shows())
+    episodes = online_catalog.catalog.episodes()
+    if episodes:
+        for name in list(result):
+            if _show_canonical_key(name) == _show_canonical_key(online_catalog.SHOW_NAME):
+                del result[name]
+        result[online_catalog.SHOW_NAME] = episodes
+    return dict(sorted(result.items(), key=lambda item: _natural_key(item[0])))
+
+
+def queue_online_episode(identity: str, added_by: str) -> Dict[str, Any]:
+    ep = online_catalog.catalog.get(identity)
+    if not ep or not ep.get("url"):
+        raise ValueError("This episode is unavailable on YouTube")
+    return add_stream_to_queue(
+        online_catalog.display(ep), ep["url"], added_by, online_catalog.SHOW_NAME, STREAM_SOURCE_YOUTUBE,
+        extra_fields={"online_episode": online_catalog.catalog.context(identity)}, auto_prefetch=False,
+    )
+
+
 def library_path_summary() -> str:
     roots = active_library_roots_cache or [
         {"name": str(item.get("name") or "Library"), "path": str(item.get("path") or "")}
@@ -3277,6 +3316,10 @@ class TVPlayer:
         self.resume_episode_index: int = 0
         self.resume_position_ms: int = 0
         self.resume_shuffle_mode: str = SHUFFLE_OFF
+        self.current_online_episode: Optional[Dict[str, str]] = None
+        self.resume_online_episode: Optional[Dict[str, Any]] = None
+        self.online_continuation_paused = False
+        self._online_transition_lock = asyncio.Lock()
         self.episodes: List[Path] = []
         self.current_index: int = 0
         self.shuffle_mode: str = SHUFFLE_OFF
@@ -3323,6 +3366,78 @@ class TVPlayer:
         self._introdb_current_key: str = ""
         self._introdb_skipped_segment_keys: set[str] = set()
         self._recreate_player(stream_mode=False)
+
+    def _switch_online_context(self, context=None) -> None:
+        if context:
+            self.current_online_episode = dict(context)
+            self.resume_online_episode = None
+            self.online_continuation_paused = False
+        elif self.current_online_episode:
+            self.resume_online_episode = {
+                "context": dict(self.current_online_episode), "position_ms": max(0, self.get_time_ms())
+            }
+            self.current_online_episode = None
+            self.online_continuation_paused = False
+
+    async def play_online_episode(self, context: Dict[str, str], *, position_ms=0, user="Auto", trigger="selected") -> bool:
+        if not isinstance(context, dict) or context.get("show_id") != online_catalog.SHOW_ID:
+            raise ValueError("Unknown online show")
+        ep = online_catalog.catalog.get(context.get("episode_id", ""))
+        if not ep or not ep.get("url"):
+            raise ValueError("This episode is unavailable on YouTube")
+        context = online_catalog.catalog.context(ep["id"])
+        title = online_catalog.display(ep)
+        async with player_lock:
+            self.begin_stream_loading(online_catalog.SHOW_NAME, title, ep["url"], STREAM_SOURCE_YOUTUBE, context)
+        request_token = self._playback_token
+        await _update_panel_safe()
+        try:
+            async with player_lock:
+                # Another interaction may have replaced the loading item while the panel updated.
+                if self.current_online_episode != context or self._playback_token != request_token:
+                    return False
+                await asyncio.to_thread(
+                    self.play_stream, online_catalog.SHOW_NAME, title, ep["url"], STREAM_SOURCE_YOUTUBE,
+                    None, None, {"title": title, "uploader": "Hell's Kitchen"}, False, context,
+                )
+                if self.last_error:
+                    raise RuntimeError(self.last_error)
+                if position_ms > 0:
+                    self.restore_position(position_ms)
+        except Exception as exc:
+            self.online_continuation_paused = True
+            self.last_error = f"YouTube episode could not start: {exc}. Select an episode or press Next to retry."
+            save_state(self)
+            await _update_panel_safe()
+            raise
+        log_history(online_catalog.SHOW_NAME, title, ep["number"] - 1, trigger, user=user,
+                    stream_url=ep["url"], stream_original_url=ep["url"], stream_source_type=STREAM_SOURCE_YOUTUBE,
+                    stream_category=online_catalog.SHOW_NAME, online_episode=context)
+        return True
+
+    async def advance_online_episode(self, direction=1, *, expected_token=None) -> bool:
+        async with self._online_transition_lock:
+            if expected_token is not None and expected_token != self._playback_token:
+                return False
+            context = self.current_online_episode
+            if not context:
+                return False
+            following = online_catalog.catalog.adjacent(context["episode_id"], direction)
+            if direction > 0 and play_queue:
+                # Temporary streams resume at the following episode after this one ended.
+                self.current_online_episode = None
+                self.resume_online_episode = ({"context": online_catalog.catalog.context(following["id"]), "position_ms": 0}
+                                              if following else None)
+                if await self._play_next_queue_item():
+                    return True
+            if following:
+                try:
+                    return await self.play_online_episode(online_catalog.catalog.context(following["id"]), trigger="auto:ended" if expected_token is not None else "skipped")
+                except Exception:
+                    return False  # Never cascade through the catalog on network/authentication failures.
+            if direction > 0:
+                await self.stop_everything(clear_queue_items=False)
+            return False
 
     def _capture_resume_from_current_show(self) -> None:
         if self.current_media_kind != MEDIA_KIND_SHOW:
@@ -3844,6 +3959,9 @@ class TVPlayer:
                     return
 
     def _reset_to_idle_state(self) -> None:
+        self.current_online_episode = None
+        self.resume_online_episode = None
+        self.online_continuation_paused = False
         self.current_media_kind = MEDIA_KIND_SHOW
         self.current_show = None
         self.current_stream_category = None
@@ -3912,6 +4030,14 @@ class TVPlayer:
         return True
 
     async def _resume_previous_local_video(self) -> bool:
+        if self.resume_online_episode:
+            saved = self.resume_online_episode
+            self.resume_online_episode = None
+            try:
+                return await self.play_online_episode(saved["context"], position_ms=saved.get("position_ms", 0), trigger="restore")
+            except Exception as exc:
+                log.warning("Could not resume online show: %s", exc)
+                return False
         show_name = self.resume_show_name
         if not show_name:
             return False
@@ -4330,6 +4456,8 @@ class TVPlayer:
         await _update_panel_safe()
 
     async def _play_queue_item(self, item: Dict[str, Any]) -> bool:
+        if item.get("online_episode"):
+            return await self.play_online_episode(item["online_episode"], user=str(item.get("added_by") or "Auto"), trigger="auto:queue")
         kind = str(item.get("media_kind") or MEDIA_KIND_SHOW)
         user = str(item.get("added_by") or "Auto")
 
@@ -4438,6 +4566,10 @@ class TVPlayer:
             except Exception as e:
                 log.warning("[Queue] Failed to play queued item: %s", e)
                 played = False
+                if next_item.get("online_episode") and self.online_continuation_paused:
+                    # Failure is already surfaced on the panel. Treat it as handled,
+                    # leaving remaining queued requests intact for an explicit Next.
+                    return True
 
             if played:
                 return True
@@ -4518,6 +4650,9 @@ class TVPlayer:
         return await self._play_next_queue_item(resume_previous=False)
 
     def _clear_current_stream_state_after_stop(self) -> None:
+        self.current_online_episode = None
+        self.resume_online_episode = None
+        self.online_continuation_paused = False
         """Return the player to local-TV idle state after a stream was stopped."""
         self._ensure_vlc(stream_mode=False)
         self.current_media_kind = MEDIA_KIND_SHOW
@@ -4614,6 +4749,8 @@ class TVPlayer:
     def _should_ignore_stream_end(self) -> bool:
         if self.current_media_kind != MEDIA_KIND_STREAM:
             return False
+        if self.current_stream_name == STREAM_LOADING_TITLE:
+            return True
 
         now = time.monotonic()
         if now < self._ignore_stream_end_until:
@@ -4636,14 +4773,23 @@ class TVPlayer:
         return False
 
     async def _handle_end_reached(self) -> None:
+        token = self._playback_token
         await asyncio.sleep(VLC_END_GRACE_SECONDS)
+        if token != self._playback_token:
+            return
 
         if self.current_media_kind == MEDIA_KIND_STREAM:
             if self._should_ignore_stream_end():
                 await _update_panel_safe()
                 return
 
-            if await self._play_next_queue_item(resume_previous=self.current_stream_source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}):
+            if self.current_online_episode:
+                if not self.online_continuation_paused:
+                    await self.advance_online_episode(expected_token=token)
+                await _update_panel_safe()
+                return
+
+            if await self._play_next_queue_item(resume_previous=bool(self.resume_online_episode) or self.current_stream_source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}):
                 channel = await _get_tv_channel_safe()
                 await _repost_panel_safe(channel)
                 return
@@ -4741,6 +4887,9 @@ class TVPlayer:
                 and await self._retry_youtube_startup_once("VLC playback error")
             ):
                 return
+            if self.current_online_episode:
+                self.online_continuation_paused = True
+                save_state(self)
             self.last_error = f"VLC error on: {ep_name}"
             await _update_panel_safe()
             return
@@ -4913,6 +5062,9 @@ class TVPlayer:
         save_state(self)
 
     def load_show(self, show_name: str, episodes: List[Path], start_index: int = 0) -> None:
+        self.current_online_episode = None
+        self.resume_online_episode = None
+        self.online_continuation_paused = False
         self._stop_youtube_remux_bridge()
         self._stop_spotify_browser()
         if not episodes:
@@ -5637,6 +5789,7 @@ class TVPlayer:
                 None,
                 stored_metadata,
                 True,
+                self.current_online_episode,
             )
             return True
         except Exception as e:
@@ -5697,6 +5850,13 @@ class TVPlayer:
             if await self._retry_youtube_startup_once("startup watchdog timeout"):
                 return
 
+        if self.current_online_episode:
+            self.online_continuation_paused = True
+            self.last_error = "YouTube episode did not start after retry. Select an episode or press Next to continue."
+            save_state(self)
+            await _update_panel_safe()
+            return
+
         self.last_error = "Stream did not start. Trying the next queued item if available."
 
         try:
@@ -5722,7 +5882,10 @@ class TVPlayer:
         stream_name: str,
         stream_url: str,
         source_type: str = "",
+        online_episode: Optional[Dict[str, str]] = None,
     ) -> None:
+        self._switch_online_context(online_episode)
+        self._playback_token += 1
         self._cancel_stream_start_watchdog()
         if self.current_media_kind == MEDIA_KIND_SHOW:
             self._capture_resume_from_current_show()
@@ -5769,7 +5932,10 @@ class TVPlayer:
         spotify_prefetched: Optional[Dict[str, Any]] = None,
         youtube_metadata: Optional[Dict[str, str]] = None,
         youtube_startup_retry: bool = False,
+        online_episode: Optional[Dict[str, str]] = None,
     ) -> None:
+        if not youtube_startup_retry:
+            self._switch_online_context(online_episode)
         if self.current_media_kind == MEDIA_KIND_SHOW:
             self._capture_resume_from_current_show()
         self._cancel_introdb_skip_monitor()
@@ -5977,10 +6143,13 @@ class TVPlayer:
             self.current_media_kind = MEDIA_KIND_STREAM
             youtube_title = str(stream_metadata.get("title") or "").strip()
             youtube_uploader = str(stream_metadata.get("uploader") or "").strip()
-            display_title = youtube_title or stream_name
+            online_ep = online_catalog.catalog.get(self.current_online_episode["episode_id"]) if self.current_online_episode else None
+            display_title = online_catalog.display(online_ep) if online_ep else (youtube_title or stream_name)
 
             self.current_stream_category = youtube_uploader or category
-            self.current_show = f"Stream · {self.current_stream_category}"
+            self.current_show = online_catalog.SHOW_NAME if online_ep else f"Stream · {self.current_stream_category}"
+            if online_ep:
+                self.current_stream_category = online_catalog.SHOW_NAME
             self.current_stream_name = display_title
             self.current_stream_title = display_title
             self.current_stream_uploader = youtube_uploader or category
@@ -6009,7 +6178,7 @@ class TVPlayer:
         except Exception as e:
             self.last_error = str(e)
             restore_like_startup = _startup_restore_matches_saved_stream(category, stream_name, stream_url, source_type)
-            if restore_like_startup:
+            if restore_like_startup and not self.current_online_episode:
                 self.current_media_kind = MEDIA_KIND_SHOW
                 self.current_show = None
                 self.current_stream_category = None

@@ -1,8 +1,12 @@
-# 9.0.4 - Stream browser and category controls
+# 9.0.5 - Online shows and Hell's Kitchen coverage
 
 ### Added
 
-- Adds stream category browsing, stream submissions, and suggestion controls.
+- Adds online show discovery and expands the Hell's Kitchen episode catalog.
+
+### Changed
+
+- Improves online show metadata and playback selection.
 ## Required configuration
 
 - Set `TV_BOT_TOKEN` in the environment before starting the bot.
