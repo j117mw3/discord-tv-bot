@@ -34,8 +34,8 @@ class AudioTrack:
 def is_english(track: AudioTrack) -> bool:
     language = text(track.language).strip().lower().replace("_", "-")
     if language not in {"", "und", "unknown", "undefined", "mul", "zxx"}:
-        return language.split("-", 1)[0] in {"en", "eng", "english"}
-    return bool(re.search(r"\b(?:english|eng)\b", text(track.label), re.I))
+        return bool(re.match(r"^(?:en|eng|english)(?=$|[^\w])", language))
+    return bool(re.search(r"(?<![^\W_])(?:english|eng|en)(?![^\W_])", text(track.label), re.I))
 
 
 def choose_english(tracks: list[AudioTrack], current_id: int) -> AudioTrack | None:

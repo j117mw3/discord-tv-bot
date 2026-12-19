@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 
 @dataclass(frozen=True)
 class Settings:
+    english_audio: bool = True
     subtitles: bool = False
     live_chat: bool = False
     comments: bool = False
@@ -17,6 +18,7 @@ class Settings:
         if not isinstance(data, dict):
             data = {}
         return cls(
+            english_audio=data.get("english_audio", True) is not False,
             subtitles=data.get("subtitles") is True,
             live_chat=data.get("live_chat") is True,
             comments=data.get("comments") is True,

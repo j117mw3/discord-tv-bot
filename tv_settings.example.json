@@ -1,0 +1,10 @@
+{
+  "english_audio": true,
+  "subtitles": false,
+  "live_chat": false,
+  "comments": false,
+  "chat_layout": "slow",
+  "chat_delay": 10,
+  "local_volume": 70,
+  "stream_volume": 70
+}

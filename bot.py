@@ -280,6 +280,9 @@ def _queue_state_signature() -> tuple:
 
 
 def _build_panel_state_signature() -> tuple:
+    playlist = core.tv.gf3_session
+    episode = playlist.episode if playlist is not None else None
+    replay = core.tv.gf2_replay
     return (
         bool(core.PANEL_HIDDEN),
         bool(getattr(core, "INTRODB_SKIP_ENABLED", False)),
@@ -301,6 +304,9 @@ def _build_panel_state_signature() -> tuple:
         _panel_progress_bucket(),
         core.tv.last_error,
         core.tv.gf3_notice,
+        bool(playlist),
+        (episode["season"], episode["episode"]) if episode else None,
+        replay.mode if replay and core.tv.can_replay_gf2() else None,
         core.tv.rumble_loading,
         _queue_state_signature(),
     )
@@ -480,13 +486,18 @@ async def library_watchdog() -> None:
             core.log.warning("[Library Watchdog] Could not refresh TV libraries: %s", e, exc_info=True)
 
 
+def _load_interrupted_episode(state: dict) -> None:
+    core.tv.resume_show_name = state.get("resume_show_name") or None
+    core.tv.resume_episode_index = state.get("resume_episode_index", 0)
+    core.tv.resume_episode_path = state.get("resume_episode_path")
+    core.tv.resume_position_ms = state.get("resume_position_ms", 0)
+    core.tv.resume_shuffle_mode = state.get("resume_shuffle_mode", core.SHUFFLE_OFF)
+
+
 async def _restore_stream_state(state: dict) -> None:
     core.tv.resume_online_episode = state.get("resume_online_episode")
     core.tv.shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
-    core.tv.resume_show_name = state.get("resume_show_name") or None
-    core.tv.resume_episode_index = state.get("resume_episode_index", 0)
-    core.tv.resume_position_ms = state.get("resume_position_ms", 0)
-    core.tv.resume_shuffle_mode = state.get("resume_shuffle_mode", core.SHUFFLE_OFF)
+    _load_interrupted_episode(state)
     if state.get("gf3_show"):
         if core.GF3_ENABLED:
             await core.tv._play_queue_item(state["gf3_show"])
@@ -509,15 +520,9 @@ async def _restore_stream_state(state: dict) -> None:
     stream_original_url = state.get("stream_original_url", "")
     stream_url = state.get("stream_url", "")
     stream_source_type = state.get("stream_source_type", "")
-    saved_shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
+    replay = state.get("gf2_replay")
 
     stream = core.get_stream_by_name(stream_category, stream_name) if stream_category and stream_name else None
-
-    core.tv.shuffle_mode = saved_shuffle_mode
-    core.tv.resume_show_name = state.get("resume_show_name") or None
-    core.tv.resume_episode_index = state.get("resume_episode_index", 0)
-    core.tv.resume_position_ms = state.get("resume_position_ms", 0)
-    core.tv.resume_shuffle_mode = state.get("resume_shuffle_mode", core.SHUFFLE_OFF)
 
     restore_category = stream_category or core.USER_STREAMS_CATEGORY
     restore_name = stream_name or (stream.get("name") if stream else "Restored Stream")
@@ -527,7 +532,7 @@ async def _restore_stream_state(state: dict) -> None:
     if restore_name and restore_url:
         if core.rumble_media.handles(restore_url):
             try:
-                playback = await core.tv.start_rumble(restore_category, restore_name, restore_url)
+                playback = await core.tv.start_rumble(restore_category, restore_name, restore_url, gf2_replay=replay)
             except core.rumble_media.RumbleError as exc:
                 core.log.warning("Saved Rumble playback could not be restored: %s", exc)
                 return
@@ -542,6 +547,7 @@ async def _restore_stream_state(state: dict) -> None:
                     restore_name,
                     restore_url,
                     restore_source_type,
+                    gf2_replay=replay,
                 )
         except Exception as e:
             if restore_source_type == core.STREAM_SOURCE_YOUTUBE and core.is_youtube_auth_error(e):
@@ -570,6 +576,11 @@ async def _restore_show_state(state: dict, shows: dict) -> None:
     episode_index = state.get("episode", 0)
     position_ms = state.get("position_ms", 0)
     saved_shuffle_mode = state.get("shuffle_mode", core.SHUFFLE_OFF)
+
+    if show_name and show_name == state.get("resume_show_name") and state.get("resume_episode_path"):
+        _load_interrupted_episode(state)
+        await core.tv._resume_previous_local_video()
+        return
 
     if not show_name or show_name not in shows:
         core.tv.shuffle_mode = saved_shuffle_mode
@@ -615,6 +626,10 @@ async def on_ready() -> None:
         await asyncio.to_thread(core.load_shows_cache)
         await asyncio.to_thread(core.load_streams_cache)
         await asyncio.to_thread(core.load_queue)
+        try:
+            await asyncio.to_thread(core.recover_stremio)
+        except Exception:
+            core.log.exception("Stremio recovery failed")
         core.schedule_prefetch_for_existing_queue()
 
         try:
@@ -722,11 +737,12 @@ async def _handle_browser_request(message: discord.Message, request_id: str, url
 
     try:
         youtube_url = canonical_youtube_share(url) if gf2 else url
+        replay = {"gf2_replay": core.gf2_media.default_replay(url)} if gf2 else {}
         if youtube_url:
-            result = await ui.submit_browser_video(youtube_url, "GF browser")
+            result = await ui.submit_browser_video(youtube_url, "GF browser", **replay)
         else:
             source_type = core.gf2_media.source_type(url)
-            result = await ui.submit_browser_video(url, "GF share", source_type=source_type)
+            result = await ui.submit_browser_video(url, "GF share", source_type=source_type, **replay)
         core.log.info("GF request %s: %s", request_id, result)
     except Exception:
         core.log.exception("Could not play GF request %s", request_id)
@@ -783,7 +799,6 @@ def main() -> None:
         )
 
     if core.TV_CHANNEL_ID <= 0:
-
         raise RuntimeError("TV_CHANNEL_ID must be set in the environment")
 
     bot.run(core.BOT_TOKEN)

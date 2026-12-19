@@ -1,8 +1,10 @@
 import ipaddress
+import os
 import socket
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -11,12 +13,50 @@ from browser_requests import gf2_http_url
 DIRECT = "gf2_direct"
 SOCIAL = "gf2_social"
 SOURCES = {DIRECT, SOCIAL}
+REPLAY_OFF = "off"
+REPLAY_ONCE = "once"
+REPLAY_LOOP = "loop"
+REPLAY_MODES = (REPLAY_OFF, REPLAY_ONCE, REPLAY_LOOP)
+
+
+@dataclass
+class Replay:
+    mode: str
+    replaying: bool = False
+
+
+def default_replay(url: str) -> str:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    parts = parsed.path.strip("/").lower().split("/")
+    first = parts[0]
+    short_form = (
+        (host in {"youtube.com", "www.youtube.com", "m.youtube.com"} and first == "shorts" and len(parts) == 2)
+        or (host in {"tiktok.com", "www.tiktok.com", "m.tiktok.com"} and (
+            (len(parts) == 3 and first.startswith("@") and parts[1] == "video")
+            or (len(parts) == 2 and first == "t")
+        ))
+        or (host in {"vm.tiktok.com", "vt.tiktok.com"} and bool(first))
+        or (host in {"instagram.com", "www.instagram.com", "m.instagram.com"}
+            and first in {"reel", "reels"} and len(parts) == 2)
+        or (host in {"facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com", "fb.com"}
+            and ((first in {"reel", "reels"} and len(parts) == 2)
+                 or (len(parts) == 3 and parts[:2] == ["share", "r"])))
+    )
+    return REPLAY_ONCE if short_form else REPLAY_OFF
+
+
 MAX_BYTES = 500_000_000
+
+
+def is_direct_host(hostname):
+    configured = os.getenv("GOONFLIX_GF2_DIRECT_HOST", "").strip().lower()
+    return bool(configured and hostname == configured)
 
 
 def source_type(url):
     parsed = urlsplit(url)
-    if parsed.hostname == "stremio.xevio.org" or parsed.path.lower().endswith((".mp4", ".mkv", ".webm", ".m3u8")):
+    if is_direct_host(parsed.hostname) or parsed.path.lower().endswith((".mp4", ".mkv", ".webm", ".m3u8")):
         return DIRECT
     return SOCIAL
 

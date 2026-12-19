@@ -39,8 +39,8 @@ python -m pip install --no-build-isolation PyAudio==0.2.14
 Your shows are in your user's Videos folder, so run_bot.sh now defaults to:
 
 TV_SHOWS_PATH="$HOME/Videos"
-Set the token in your shell environment before starting the bot.
-export TV_BOT_TOKEN="YOUR_DISCORD_BOT_TOKEN"
+
+Set TV_BOT_TOKEN, TV_GUILD_ID and TV_CHANNEL_ID in your private environment or service manager. See .env.example for names.
 
 Do not paste your token in Discord or chat.
 

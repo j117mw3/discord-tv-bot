@@ -1,0 +1,27 @@
+# Local configuration and runtime data, never share
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.log
+*.bak
+*.tmp
+*.so
+*.zip
+*cookie*.txt
+_edge_cdp_profile/
+spotify_firefox_profile/
+libraries.json
+Streams.json
+introdb_show_ids.json
+tv_settings.json
+tv_state.json
+tv_queue.json
+tv_show_bookmarks.json
+stremio_playlists.json
+suggestions.json
+watch_history.json
+*_cache.json

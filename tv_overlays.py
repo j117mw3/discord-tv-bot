@@ -57,7 +57,8 @@ def source_for(url, metadata, settings):
         source = urlsplit(url or "")
         if source.scheme != "https" or source.username or source.password or source.port not in (None, 443):
             return None
-        if source.hostname == "gf.xevio.org" and settings.live_chat:
+        relay = os.getenv("GOONFLIX_TWITCH_RELAY_HOST", "").strip().lower()
+        if relay and source.hostname == relay and settings.live_chat:
             match = SHARE_ID.fullmatch(source.path)
             if match:
                 return ("chat", match[1])
@@ -239,7 +240,7 @@ class Overlays:
         self.comment_cache = OrderedDict()
         self.preferences = preferences
         self.display = display or OverlayDisplay()
-        endpoint = os.getenv("GOONFLIX_OVERLAY_URL", "https://gf.xevio.org").rstrip("/")
+        endpoint = os.getenv("GOONFLIX_OVERLAY_URL", "").rstrip("/")
         try:
             parsed = urlsplit(endpoint)
             allowed = parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1")

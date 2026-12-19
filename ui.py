@@ -10,6 +10,7 @@ import discord
 from discord.ui import Button, Select, View
 
 import core
+import stremio_accounts
 import online_catalog
 from yt import yt as yt_tools
 from sptfy import sptfy_core as spotify_tools
@@ -58,6 +59,12 @@ MODE_LABELS = {
     core.SHUFFLE_OFF: "Normal",
     core.SHUFFLE_EPISODES: "Shuffle Episodes",
     core.SHUFFLE_SHOWS: "Random",
+}
+
+GF2_REPLAY_LABELS = {
+    core.gf2_media.REPLAY_OFF: "Off",
+    core.gf2_media.REPLAY_ONCE: "Replay once",
+    core.gf2_media.REPLAY_LOOP: "Loop",
 }
 
 COLOR_BROWSE = 0x5865F2
@@ -122,7 +129,7 @@ def _is_stream_busy() -> bool:
     if tv is None:
         return False
 
-    if getattr(tv, "rumble_loading", False):
+    if tv.rumble_loading or tv._restoring_interrupted_show:
         return True
 
     if getattr(tv, "current_media_kind", None) != getattr(core, "MEDIA_KIND_STREAM", "stream"):
@@ -163,6 +170,8 @@ def _queue_stream_for_later(
     user_name: str,
     stream_category: str,
     source_type: str,
+    *,
+    gf2_replay: Optional[str] = None,
 ) -> Any:
     queued_item = core.add_stream_to_queue(
         stream_name,
@@ -170,6 +179,7 @@ def _queue_stream_for_later(
         user_name,
         stream_category,
         source_type,
+        extra_fields={"gf2_replay": gf2_replay} if gf2_replay is not None else None,
     )
 
     if queued_item is None and getattr(core, "play_queue", None):
@@ -720,26 +730,6 @@ async def _edit_original_stream_notice(
         asyncio.create_task(_delete_original_response_later(inter, delete_after))
 
 
-async def _play_stream_async(
-    category: str,
-    stream_name: str,
-    stream_url: str,
-    source_type: str = "",
-    youtube_metadata: Optional[dict[str, str]] = None,
-) -> None:
-    async with core.player_lock:
-        await asyncio.to_thread(
-            core.tv.play_stream,
-            category,
-            stream_name,
-            stream_url,
-            source_type,
-            None,
-            None,
-            youtube_metadata if isinstance(youtube_metadata, dict) else None,
-        )
-
-
 def _load_history_entries() -> List[dict[str, Any]]:
     loaders = [
         getattr(core, "load_history", None),
@@ -952,26 +942,10 @@ async def _play_history_entry(inter: discord.Interaction, entry: dict[str, Any])
                                          "stream:history", inter.user.display_name)
                 ep_name = playback.title or ep_name
             else:
-                async with core.player_lock:
-                    core.tv.begin_stream_loading(
-                        stream_category,
-                        ep_name,
-                        stream_url,
-                        stream_source_type,
-                    )
-
-                await _release_stream_start_reservation()
-                reserved = False
-
-                if update_panel is not None:
-                    await update_panel()
-
-                await _play_stream_async(
-                    stream_category,
-                    ep_name,
-                    stream_url,
-                    stream_source_type,
-                )
+                await core.tv.start_stream(stream_category, ep_name, stream_url, stream_source_type)
+                if reserved:
+                    await _release_stream_start_reservation()
+                    reserved = False
 
                 core.log_history(
                     f"Stream · {stream_category}",
@@ -1246,6 +1220,18 @@ def _build_playback_embed() -> discord.Embed:
 
     e.add_field(name="Progress", value=progress, inline=False)
 
+    playlist = core.tv.gf3_session
+    if playlist is not None:
+        episode = playlist.episode
+        where = f"Season {episode['season']}, episode {episode['episode']}" if episode else "Loading episodes"
+        e.add_field(
+            name="GF playlist",
+            value=f"**{playlist.title}** · {where}\nSkip advances episodes. Use Stop to play the queue now.",
+            inline=False,
+        )
+    if core.tv.can_replay_gf2():
+        e.add_field(name="GF2 replay", value=GF2_REPLAY_LABELS[core.tv.gf2_replay.mode], inline=True)
+
     if core.play_queue:
         q = core.play_queue[0]
         queue_label_fn = getattr(core, "get_queue_quantity_label", None)
@@ -1266,7 +1252,7 @@ def _build_playback_embed() -> discord.Embed:
                 f"{q['episode_name'][:40]}\n({qty} in queue)"
             )
         e.add_field(
-            name="⏭  Up Next (Queue)",
+            name="After GF playlist" if playlist is not None else "⏭  Up Next (Queue)",
             value=queue_value,
             inline=False,
         )
@@ -1508,10 +1494,11 @@ async def _start_submitted_stream(
     *,
     reserved: bool,
     youtube_metadata: Optional[dict[str, str]] = None,
+    gf2_replay: Optional[str] = None,
 ) -> tuple[str, str]:
     if core.rumble_media.handles(url):
         try:
-            playback = await core.tv.start_rumble(category, name, url)
+            playback = await core.tv.start_rumble(category, name, url, gf2_replay=gf2_replay)
             core.tv.log_rumble_start(category, name, url, playback, "stream:selected", added_by)
         finally:
             if reserved:
@@ -1521,15 +1508,12 @@ async def _start_submitted_stream(
         return playback.title or name, core.STREAM_SOURCE_DIRECT
 
     try:
-        async with core.player_lock:
-            core.tv.begin_stream_loading(category, name, url, source_type)
+        await core.tv.start_stream(
+            category, name, url, source_type, youtube_metadata=youtube_metadata, gf2_replay=gf2_replay,
+        )
     finally:
         if reserved:
             await _release_stream_start_reservation()
-
-    if update_panel is not None:
-        await update_panel()
-    await _play_stream_async(category, name, url, source_type, youtube_metadata)
 
     played_name = core.tv.current_stream_title or core.tv.current_stream_name or name
     played_category = core.tv.current_stream_category or category
@@ -1559,39 +1543,41 @@ async def _start_submitted_stream(
     return played_name, played_source_type
 
 
-async def submit_gf3_show(token: str, title: str) -> None:
+async def submit_gf3_show(token: str, title: str, *, saved=False) -> bool:
+    if not saved:
+        try:
+            core.remember_show(token, title)
+        except OSError:
+            core.log.exception("Could not save Stremio playlist")
     play_now, reserved = await _reserve_stream_start()
     try:
-        core.add_stream_to_queue(title, "", "GF share", "Goonflix show", core.STREAM_SOURCE_DIRECT,
-                                 extra_fields={"gf3_token": token}, auto_prefetch=False)
-        if play_now:
-            await core.tv._play_next_queue_item()
+        if play_now and core.tv.current_media_kind == core.MEDIA_KIND_SHOW and core.tv.current_show:
+            await core.tv._play_queue_item({"gf3_token": token, "stream_name": title})
+        else:
+            core.add_stream_to_queue(title, "", "GF share", "Goonflix show", core.STREAM_SOURCE_DIRECT,
+                                     extra_fields={"gf3_token": token}, auto_prefetch=False)
+            if play_now:
+                await core.tv._play_next_queue_item()
     finally:
         if reserved:
             await _release_stream_start_reservation()
+    return play_now
 
 
-async def submit_browser_video(url: str, added_by: str, *, source_type: str = core.STREAM_SOURCE_YOUTUBE) -> str:
+async def submit_browser_video(
+    url: str, added_by: str, *, source_type: str = core.STREAM_SOURCE_YOUTUBE, gf2_replay: Optional[str] = None,
+) -> str:
     category = core.USER_STREAMS_CATEGORY
     name = "YouTube Stream" if source_type == core.STREAM_SOURCE_YOUTUBE else (core.urlparse(url).hostname or "Shared Video")
     play_now, reserved = await _reserve_stream_start()
     if not play_now:
-        _queue_stream_for_later(name, url, added_by, category, source_type)
+        _queue_stream_for_later(name, url, added_by, category, source_type, gf2_replay=gf2_replay)
         if update_panel is not None:
             await update_panel()
         return "queued"
 
-    try:
-        await _start_submitted_stream(category, name, url, source_type, added_by, reserved=reserved)
-    except core.rumble_media.RumbleError:
-        raise
-    except Exception:
-        if core.tv.current_stream_original_url == url and core.tv.last_error:
-            if not core.play_queue or not await core.tv._play_next_queue_item(resume_previous=True):
-                await core.tv.stop_stream_and_resume_local(clear_queue_items=False)
-            if update_panel is not None:
-                await update_panel()
-        raise
+    await _start_submitted_stream(category, name, url, source_type, added_by,
+                                  reserved=reserved, gf2_replay=gf2_replay)
     return "starting"
 
 
@@ -2140,6 +2126,7 @@ class QueueView(View):
         )
 
 _SETTINGS_TOGGLES = {
+    "english_audio": "English Audio",
     "subtitles": "Subtitles", "live_chat": "Live Chat", "comments": "Comments",
     "skip_intro": "Skip Intro", "skip_outro": "Skip Outro",
 }
@@ -2163,6 +2150,8 @@ def settings_embed(note: str = "") -> discord.Embed:
     rows.append(f"**Chat Layout**  {'Side Panel' if core.settings.chat_layout == 'side' else 'Slow Mode'}")
     for key, (label, _, unit) in _SETTINGS_NUMBERS.items():
         rows.append(f"**{label}**  {getattr(core.settings, key)}{unit}")
+    rows.append("English Audio: On prefers English; Off uses the first audio track. Changes apply now.")
+    rows.append("Subtitles: English only; hidden when English is unavailable.")
     rows.append("Default volumes apply the next time the bot starts.")
     youtube_status = core.tv.youtube_feature_status()
     if youtube_status:
@@ -2251,7 +2240,7 @@ def _shows_menu_options() -> list[discord.SelectOption]:
     mode_label = MODE_LABELS.get(core.tv.shuffle_mode, "Normal")
     vol = core.tv.get_effective_volume()
 
-    return [
+    options = [
         discord.SelectOption(
             label="Browse Shows",
             value="browse",
@@ -2310,6 +2299,34 @@ def _shows_menu_options() -> list[discord.SelectOption]:
             emoji="🔉",
         ),
     ]
+    if core.tv.can_replay_gf2():
+        options.append(discord.SelectOption(label="GF2 Replay", value="gf2_replay", emoji="🔁"))
+    return options
+
+
+class GF2ReplayView(View):
+    def __init__(self, replay: core.gf2_media.Replay) -> None:
+        super().__init__(timeout=60)
+        self.replay = replay
+        for mode, label in GF2_REPLAY_LABELS.items():
+            style = discord.ButtonStyle.primary if mode == replay.mode else discord.ButtonStyle.secondary
+            button = Button(label=label, style=style)
+            button.callback = self._choose(mode)
+            self.add_item(button)
+
+    def _choose(self, mode: str):
+        async def apply(inter: discord.Interaction) -> None:
+            if not await _defer_component_interaction_safely(inter, "GF2 replay"):
+                return
+            if await core.tv.set_gf2_replay(self.replay, mode):
+                label = GF2_REPLAY_LABELS[mode]
+                await inter.edit_original_response(content=f"GF2 replay is set to **{label}**.", view=None)
+                if update_panel is not None:
+                    await update_panel()
+            else:
+                await inter.edit_original_response(content="This GF2 video is no longer playing.", view=None)
+
+        return apply
 
 
 class ShowsMenu(Select):
@@ -2329,6 +2346,16 @@ class ShowsMenu(Select):
             return
 
         choice = self.values[0]
+
+        if choice == "gf2_replay":
+            replay = core.tv.gf2_replay
+            if replay is None or not core.tv.can_replay_gf2():
+                await inter.response.send_message("No GF2 video is available to replay.", ephemeral=True)
+                return
+            await inter.response.send_message(
+                "Choose the replay mode for this video.", view=GF2ReplayView(replay), ephemeral=True,
+            )
+            return
 
         if choice == "browse":
             shows = core.get_browse_shows()
@@ -2812,20 +2839,18 @@ class MainControlView(View):
             return
 
         if core.tv.current_media_kind == core.MEDIA_KIND_STREAM:
-            global STREAM_SKIP_IN_PROGRESS, STREAM_START_IN_PROGRESS
-
             stopping_show = core.tv.gf3_session
-            await inter.response.defer()
-            STREAM_SKIP_IN_PROGRESS = False
-            STREAM_START_IN_PROGRESS = False
+            replay = core.tv.gf2_replay
+            playback_token = core.tv._playback_token
+            if not await _defer_component_interaction_safely(inter, "stream stop"):
+                return
 
-            source_type = str(getattr(core.tv, "current_stream_source_type", "") or "").strip().lower()
             if stopping_show is not None:
                 await core.tv.finish_gf3(stopping_show, save=True)
-            elif source_type in {getattr(core, "STREAM_SOURCE_SPOTIFY", "spotify"), getattr(core, "STREAM_SOURCE_YOUTUBE", "youtube")}:
-                await core.tv.stop_stream_and_resume_local(clear_queue_items=True)
             else:
-                await core.tv.stop_everything(clear_queue_items=True)
+                if replay is not None and core.tv.gf2_replay is replay:
+                    playback_token = core.tv._playback_token
+                await core.tv.stop_stream_and_resume_local(expected_token=playback_token)
 
             if update_panel is not None:
                 await update_panel()
@@ -2942,6 +2967,8 @@ class MainControlView(View):
             # VLC stop/start, or panel throttling can take longer than Discord's
             # short interaction window. The real panel is refreshed through
             # update_panel(), not through the interaction token.
+            playback_token = core.tv._playback_token
+            replay = core.tv.gf2_replay
             if not await _defer_component_interaction_safely(inter, "stream next"):
                 return
             if STREAM_SKIP_IN_PROGRESS:
@@ -2950,7 +2977,9 @@ class MainControlView(View):
             STREAM_SKIP_IN_PROGRESS = True
             core.log.info("Stream next requested")
             try:
-                played_next = await core.tv.skip_stream_to_next_queued()
+                if replay is not None and core.tv.gf2_replay is replay:
+                    playback_token = core.tv._playback_token
+                await core.tv.skip_stream_to_next_queued(expected_token=playback_token)
             finally:
                 STREAM_SKIP_IN_PROGRESS = False
                 core.log.info("Stream next finished")
@@ -2958,21 +2987,6 @@ class MainControlView(View):
             if update_panel is not None:
                 await update_panel()
 
-            if not played_next:
-                try:
-                    await _send_self_deleting_ephemeral(
-                        inter,
-                        embed=discord.Embed(
-                            title="⏭  Nothing Queued",
-                            description="There is no queued stream ready to play next.",
-                            color=COLOR_INFO,
-                        ),
-                    )
-                except Exception as e:
-                    try:
-                        core.log.warning("Could not send no-queue stream skip notice: %s", e)
-                    except Exception:
-                        pass
             return
 
         # Acknowledge local navigation before touching libVLC.
@@ -3976,16 +3990,187 @@ class EpisodeBrowserView(View):
         )
 
 
-def stream_category_browser_embed(page: int) -> discord.Embed:
+def _stream_categories():
     categories = core.get_stream_categories()
+    categories.insert(5, "Stremio")
+    return categories
+
+
+def _stremio_shows(scope=None):
+    return stremio_accounts.grouped(core.stremio_rows(), scope)
+
+
+def stremio_account_embed():
+    return discord.Embed(title="Stremio", description="Choose Goonflix or Personal playlists.", color=COLOR_BROWSE)
+
+
+class StremioAccountView(View):
+    def __init__(self, return_page=0):
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
+        self.return_page = return_page
+        for scope, label in (("goonflix", "Goonflix"), ("personal", "Personal")):
+            button = Button(label=label, style=discord.ButtonStyle.primary, row=0)
+            button.callback = self._open(scope)
+            self.add_item(button)
+        button = Button(label="↩ Categories", style=discord.ButtonStyle.secondary, row=1)
+        button.callback = self._back
+        self.add_item(button)
+
+    def _open(self, scope):
+        async def open_account(inter):
+            if await _defer_component_interaction_safely(inter, "Stremio account"):
+                view = StremioAccountListView(scope, 0, self.return_page)
+                await _edit_component_message_safely(inter, action_name="Stremio account",
+                    embed=view.embed, view=view, attachments=[])
+        return open_account
+
+    async def _back(self, inter):
+        if await _defer_component_interaction_safely(inter, "back to stream categories"):
+            await _edit_component_message_safely(inter, action_name="back to stream categories",
+                embed=stream_category_browser_embed(self.return_page),
+                view=StreamCategoryBrowserView(self.return_page), attachments=[])
+
+
+class StremioAccountListView(View):
+    def __init__(self, scope, page, return_page=0):
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
+        self.scope, self.return_page = scope, return_page
+        rows = _stremio_shows(scope)
+        size = core.SHOWS_PER_PAGE
+        pages = max(1, (len(rows)+size-1)//size)
+        self.page = page = max(0,min(page,pages-1))
+        self.add_item(StremioSelect(rows, page, scope=scope))
+        start = page*size
+        lines = [f"{i:>2}. **{row['label'][:140]}**"
+                 for i,row in enumerate(list(rows.values())[start:start+size],start+1)]
+        self.embed = discord.Embed(title=f"Stremio · {scope.title()} · Page {page+1} of {pages}",
+            description="\n".join(lines) or "No saved playlists for this account group.", color=COLOR_BROWSE)
+        for label, target in (("⬅", page-1),("➡", page+1),("↩ Stremio", None)):
+            if target is not None and not 0<=target<pages:
+                continue
+            button=Button(label=label,style=discord.ButtonStyle.secondary,row=1)
+            button.callback=self._navigation(target)
+            self.add_item(button)
+
+    def _navigation(self, target):
+        async def navigate(inter):
+            if not await _defer_component_interaction_safely(inter, "Stremio list navigation"):
+                return
+            if target is None:
+                view,embed=StremioAccountView(self.return_page),stremio_account_embed()
+            else:
+                view=StremioAccountListView(self.scope,target,self.return_page)
+                embed=view.embed
+            await _edit_component_message_safely(inter,action_name="Stremio list navigation",
+                embed=embed,view=view,attachments=[])
+        return navigate
+
+
+class StremioSeasonView(View):
+    def __init__(self, show, parent, page=0):
+        super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
+        seasons = dict(sorted(show["seasons"].items(), key=lambda pair: pair[1]["number"]))
+        self.add_item(StremioSelect(seasons, page, seasons=True))
+        labels = [option.label for option in self.children[0].options]
+        self.embed = discord.Embed(title=show["label"][:250], description="\n".join(labels), color=COLOR_BROWSE)
+
+        def navigation(label, target):
+            button = Button(label=label, style=discord.ButtonStyle.secondary, row=1)
+            async def navigate(inter):
+                if not await _defer_component_interaction_safely(inter, "Stremio navigation"):
+                    return
+                if target is None:
+                    view = StremioAccountListView(parent.scope, parent.page, parent.return_page)
+                    embed = view.embed
+                else:
+                    view = StremioSeasonView(show, parent, target)
+                    embed = view.embed
+                await _edit_component_message_safely(
+                    inter, action_name="Stremio navigation", embed=embed, view=view, attachments=[])
+            button.callback = navigate
+            self.add_item(button)
+
+        if page:
+            navigation("⬅", page - 1)
+        if (page + 1) * core.SHOWS_PER_PAGE < len(seasons):
+            navigation("➡", page + 1)
+        navigation("🔙 Stremio", None)
+
+
+
+
+def _stream_count(category):
+    count = len(_stremio_shows()) if category == "Stremio" else len(core.get_streams(category))
+    noun = "show" if category == "Stremio" else "stream"
+    return f"{count} {noun}{'s' if count != 1 else ''}"
+
+
+class StremioSelect(Select):
+    def __init__(self, rows, page, *, seasons=False, scope=None):
+        self.seasons = seasons
+        self.scope = scope
+        start = page * core.SHOWS_PER_PAGE
+        self.entries = list(rows.items())[start:start + core.SHOWS_PER_PAGE]
+        def short_label(row):
+            label = row.get("label",row["title"])
+            if not seasons and self.scope == "personal":
+                owner = row["account"]
+                return f"{row['title'][:97-len(owner)]} · {owner}"
+            return label[:100]
+        options = [discord.SelectOption(label=short_label(row), value=str(i))
+                   for i, (_, row) in enumerate(self.entries)]
+        super().__init__(placeholder="Choose a season" if seasons else "Choose a show", disabled=not options, row=0,
+                         options=options or [discord.SelectOption(label="No playlists yet")])
+
+    async def callback(self, inter):
+        if not await _defer_component_interaction_safely(inter, "Stremio playlist"):
+            return
+        if not self.entries:
+            return
+        key, saved = self.entries[int(self.values[0])]
+        if not self.seasons:
+            show = _stremio_shows(self.scope).get(key)
+            if not show:
+                await inter.followup.send("Reopen Stremio to refresh.", ephemeral=True)
+                return
+            old_pairs = {(k,r["gf3_token"]) for k,r in saved["seasons"].items()}
+            current_pairs = {(k,r["gf3_token"]) for k,r in show["seasons"].items()}
+            if old_pairs != current_pairs:
+                await inter.followup.send("This playlist list changed. Reopen Stremio to refresh.", ephemeral=True)
+                return
+            if stremio_accounts.needs_variant(show):
+                view = StremioSeasonView(show, self.view)
+                await _edit_component_message_safely(
+                    inter, action_name="Stremio seasons", embed=view.embed, view=view, attachments=[])
+                return
+            key, saved = next(iter(saved["seasons"].items()))
+        row = core.stremio_rows().get(key)
+        if not core.GF3_ENABLED:
+            message = "Goonflix show playback is disabled."
+        elif not row or row["gf3_token"] != saved["gf3_token"]:
+            message = "This playlist changed. Reopen Stremio to refresh."
+        elif (core.tv.gf3_session and core.tv.gf3_session.token == row["gf3_token"]
+              or any(item.get("gf3_token") == row["gf3_token"] for item in core.play_queue)):
+            message = "This playlist is already playing or queued."
+        else:
+            started = await submit_gf3_show(row["gf3_token"], row["title"], saved=True)
+            if update_panel is not None:
+                await update_panel()
+            message = (core.tv.gf3_notice if started else "") or f"Submitted {row['title']} for playback."
+        await inter.followup.send(message, ephemeral=True)
+
+
+
+
+def stream_category_browser_embed(page: int) -> discord.Embed:
+    categories = _stream_categories()
     total_pg = max(1, (len(categories) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
     start = page * core.SHOWS_PER_PAGE
     end = min(start + core.SHOWS_PER_PAGE, len(categories))
 
     lines = []
     for i, category in enumerate(categories[start:end], start=1):
-        stream_count = len(core.get_streams(category))
-        lines.append(f"`{i:>2}.` **{category}**  ·  {stream_count} stream{'s' if stream_count != 1 else ''}")
+        lines.append(f"`{i:>2}.` **{category}**  ·  {_stream_count(category)}")
 
     if not lines:
         lines.append("No saved stream categories found.\n\nUse **➕ Add Streams** on the TV panel to submit a stream.")
@@ -4000,6 +4185,8 @@ def stream_category_browser_embed(page: int) -> discord.Embed:
 
 
 def stream_browser_embed(category: str, page: int) -> discord.Embed:
+    if category == "Stremio":
+        return stremio_account_embed()
     streams = core.get_streams(category)
     total_pg = max(1, (len(streams) + core.SHOWS_PER_PAGE - 1) // core.SHOWS_PER_PAGE)
     start = page * core.SHOWS_PER_PAGE
@@ -4028,19 +4215,18 @@ def stream_browser_embed(category: str, page: int) -> discord.Embed:
 class StreamCategorySelect(Select):
     def __init__(self, page: int) -> None:
         self.page = page
-        categories = core.get_stream_categories()
+        categories = _stream_categories()
         start = page * core.SHOWS_PER_PAGE
         end = min(start + core.SHOWS_PER_PAGE, len(categories))
         page_categories = categories[start:end]
 
         options = []
         for category in page_categories[:25]:
-            count = len(core.get_streams(category))
             options.append(
                 discord.SelectOption(
                     label=category[:100],
                     value=category,
-                    description=f"{count} stream{'s' if count != 1 else ''}"[:100],
+                    description=f"{_stream_count(category)}"[:100],
                     emoji="📡",
                 )
             )
@@ -4073,7 +4259,8 @@ class StreamCategorySelect(Select):
             inter,
             action_name="stream category select",
             embed=stream_browser_embed(category, 0),
-            view=StreamBrowserView(category, 0, return_page=self.page),
+            view=StremioAccountView(self.page) if category == "Stremio" else
+                 StreamBrowserView(category, 0, return_page=self.page),
             attachments=[],
         )
 
@@ -4082,7 +4269,7 @@ class StreamCategoryBrowserView(View):
     def __init__(self, page: int) -> None:
         super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.page = page
-        categories = core.get_stream_categories()
+        categories = _stream_categories()
 
         self.add_item(StreamCategorySelect(page))
 
@@ -4375,27 +4562,11 @@ class StreamSelect(Select):
                 ))
                 return
 
-            async with core.player_lock:
-                core.tv.begin_stream_loading(
-                    play_category,
-                    play_name,
-                    play_url,
-                    source_type,
-                )
-
-            await _release_stream_start_reservation()
-            reserved = False
-
-            if update_panel is not None:
-                await update_panel()
-
-            await _play_stream_async(
-                play_category,
-                play_name,
-                play_url,
-                source_type,
-                play_youtube_metadata,
-            )
+            await core.tv.start_stream(play_category, play_name, play_url, source_type,
+                                       youtube_metadata=play_youtube_metadata)
+            if reserved:
+                await _release_stream_start_reservation()
+                reserved = False
 
             # Do not schedule hidden YouTube prefetch after playback starts.
 

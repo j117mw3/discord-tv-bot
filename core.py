@@ -12,6 +12,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import unicodedata
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +24,7 @@ import vlc
 
 import gf2_media
 import gf3_show
+import intro_local_policy
 import rumble_media
 import tv_settings
 from tv_audio import StreamGain
@@ -216,8 +218,9 @@ TV_LIBRARY_ROOTS = platform_runtime.get_tv_library_roots()
 TV_SHOWS_PATH = TV_LIBRARY_ROOTS[0]["path"] if TV_LIBRARY_ROOTS else platform_runtime.get_default_shows_path()
 SPOTIFY_BROWSER_LABEL = platform_runtime.SPOTIFY_BROWSER_LABEL
 BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
-GUILD_ID = int(os.getenv("TV_GUILD_ID") or "0")
-TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID") or "0")
+GUILD_ID = int(os.getenv("TV_GUILD_ID", "").strip() or 0)
+TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID", "").strip() or 0)
+
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".webm"}
 EPISODES_PER_PAGE = 25
 SHOWS_PER_PAGE = 25
@@ -408,9 +411,13 @@ def save_state(player: "TVPlayer") -> None:
         "stream_source_type": player.current_stream_source_type or STREAM_SOURCE_DIRECT,
         "resume_show_name": player.resume_show_name or "",
         "resume_episode_index": max(0, player.resume_episode_index),
+        "resume_episode_path": player.resume_episode_path,
+        "gf2_replay": player.gf2_replay.mode if player.gf2_replay else None,
         "resume_position_ms": max(0, player.resume_position_ms),
         "resume_shuffle_mode": player.resume_shuffle_mode if player.resume_shuffle_mode in VALID_SHUFFLE_MODES else SHUFFLE_OFF,
     }
+    if player._restoring_interrupted_show and state["media_kind"] == MEDIA_KIND_SHOW:
+        state["position_ms"] = player.resume_position_ms
     player._last_saved_position_ms = pos_ms
     try:
         _atomic_write_json(STATE_FILE, state)
@@ -432,7 +439,12 @@ def update_tv_settings(**changes) -> None:
     global settings
     candidate = settings.updated(**changes)
     _atomic_write_json(SETTINGS_FILE, asdict(candidate))
-    settings = candidate
+    with tv._vlc_lock:
+        settings = candidate
+        if "english_audio" in changes:
+            tv._cancel_audio_selection()
+    if "english_audio" in changes:
+        tv._schedule_audio_selection()
     if "subtitles" in changes:
         tv.schedule_subtitles()
 
@@ -533,6 +545,11 @@ def load_state() -> dict:
 
     resume_episode_index = raw.get("resume_episode_index", 0)
     state["resume_episode_index"] = resume_episode_index if isinstance(resume_episode_index, int) and resume_episode_index >= 0 else 0
+
+    resume_path = raw.get("resume_episode_path")
+    state["resume_episode_path"] = resume_path if isinstance(resume_path, str) else None
+    replay = raw.get("gf2_replay")
+    state["gf2_replay"] = replay if replay in gf2_media.REPLAY_MODES else None
 
     resume_position_ms = raw.get("resume_position_ms", 0)
     state["resume_position_ms"] = resume_position_ms if isinstance(resume_position_ms, int) and resume_position_ms >= 0 else 0
@@ -669,6 +686,76 @@ play_queue: List[Dict] = []
 
 
 GF3_ENABLED = os.getenv("GOONFLIX_GF3_ENABLED", "").strip() == "1"
+
+
+STREMIO_FILE = "stremio_playlists.json"
+
+
+def stremio_rows():
+    rows = _read_json_file(STREMIO_FILE, {})
+    if not isinstance(rows, dict):
+        return {}
+    return {key: row for key, row in rows.items()
+            if isinstance(row, dict) and isinstance(row.get("title"), str)
+            and row["title"] and gf3_show.identity(row.get("gf3_token"), row["title"])
+            and type(row.get("sequence")) is int and row["sequence"] >= 0}
+
+
+def remember_show(token, title, *, sequence=0, submitted=None, recover=False):
+    identity = gf3_show.identity(token, title)
+    if not identity or not isinstance(title, str) or not title.strip():
+        return
+    name = identity[1].replace("：", ":")
+    suffix = re.search(r"\s*·\s*S(\d+)E(\d+)$", name, re.I)
+    first = not suffix or tuple(map(int, suffix.groups())) == (1, 1)
+    if suffix:
+        name = name[:suffix.start()].strip()
+    if not name or name == "Goonflix show":
+        return
+    key = " ".join(unicodedata.normalize("NFKC", name).casefold().split())
+    with _json_lock_for(STREMIO_FILE):
+        rows = stremio_rows()
+        old = rows.get(key)
+        if old and old["gf3_token"] == token:
+            if sequence <= old["sequence"]:
+                return
+            old["sequence"] = sequence
+        elif old and (not first or old["first"] and (recover or not old.get("expired"))):
+            return
+        else:
+            rows[key] = dict(title=name, gf3_token=token, first=first, sequence=sequence,
+                             submitted_at=submitted if recover else time.time())
+        _atomic_write_json(STREMIO_FILE, rows)
+
+
+def recover_stremio():
+    for filename in (STATE_FILE, QUEUE_FILE, HISTORY_FILE):
+        for path in (filename, filename + ".bak"):
+            records = _read_json_file(path, [])
+            for item in records if isinstance(records, list) else [records]:
+                if not isinstance(item, dict):
+                    continue
+                record = item.get("gf3_show") or item
+                if not isinstance(record, dict) or not record.get("gf3_token"):
+                    continue
+                seq = record.get("sequence", 0)
+                remember_show(record["gf3_token"], record.get("stream_name"),
+                              sequence=seq if type(seq) is int and seq >= 0 else 0,
+                              submitted=record.get("added_at"), recover=True)
+
+
+def stremio_progress(token, sequence, *, expired=None):
+    with _json_lock_for(STREMIO_FILE):
+        rows = stremio_rows()
+        for row in rows.values():
+            if row["gf3_token"] == token:
+                if sequence > row["sequence"] or expired is not None:
+                    row["sequence"] = max(sequence, row["sequence"])
+                    if expired is not None:
+                        row["expired"] = expired
+                    _atomic_write_json(STREMIO_FILE, rows)
+                return row["sequence"]
+    return sequence
 
 
 def load_queue() -> None:
@@ -3392,6 +3479,8 @@ class TVPlayer:
         self.current_stream_source_type: str = STREAM_SOURCE_DIRECT
         self.resume_show_name: Optional[str] = None
         self.resume_episode_index: int = 0
+        self.resume_episode_path: Optional[str] = None
+        self._restoring_interrupted_show = False
         self.resume_position_ms: int = 0
         self.resume_shuffle_mode: str = SHUFFLE_OFF
         self.current_online_episode: Optional[Dict[str, str]] = None
@@ -3405,6 +3494,8 @@ class TVPlayer:
         self.gf3_session = None
         self.gf3_notice = ""
         self._gf3_tasks = set()
+        self.gf2_replay: Optional[gf2_media.Replay] = None
+        self._stream_handoff_token: Optional[int] = None
         self.last_error: Optional[str] = None
         self._fullscreen_task: Optional[asyncio.Task] = None
         self._last_nav_time: float = 0.0
@@ -3612,28 +3703,28 @@ class TVPlayer:
             log.warning("Could not save bookmark for '%s': %s", self.current_show, e)
 
     def _capture_resume_from_current_show(self) -> None:
-        if self.current_media_kind != MEDIA_KIND_SHOW:
+        if self.current_media_kind != MEDIA_KIND_SHOW or not self.current_show or not self.episodes:
             return
-        if not self.current_show:
-            return
-        if not self.episodes:
-            return
+
+        with self._vlc_lock:
+            if self.player is not None and self.player.get_state() == vlc.State.Playing:
+                self.player.set_pause(1)
+            actual_index = self.get_actual_ep_index()
+            episode_index = actual_index if actual_index >= 0 else self.current_index
+            episode_index = max(0, min(episode_index, len(self.episodes) - 1))
+            position_ms = self.get_time_ms() if actual_index >= 0 else 0
 
         self._save_current_show_bookmark()
         self.resume_show_name = self.current_show
-        self.resume_episode_index = max(0, self.current_index)
-
-        try:
-            pos_ms = self.get_time_ms()
-        except Exception:
-            pos_ms = 0
-
-        self.resume_position_ms = max(0, pos_ms)
+        self.resume_episode_index = episode_index
+        self.resume_episode_path = self._episode_error_key(self.episodes[episode_index])
+        self.resume_position_ms = max(0, position_ms)
         self.resume_shuffle_mode = self.shuffle_mode if self.shuffle_mode in VALID_SHUFFLE_MODES else SHUFFLE_OFF
 
     def _clear_resume_state(self) -> None:
         self.resume_show_name = None
         self.resume_episode_index = 0
+        self.resume_episode_path = None
         self.resume_position_ms = 0
         self.resume_shuffle_mode = SHUFFLE_OFF
 
@@ -3678,7 +3769,7 @@ class TVPlayer:
                 pass
 
     def _schedule_audio_selection(self) -> None:
-        if self.current_media_kind != MEDIA_KIND_SHOW or self._audio_check_complete:
+        if self.current_media_kind not in {MEDIA_KIND_SHOW, MEDIA_KIND_STREAM} or self._audio_check_complete:
             return
         if self._audio_check_task is not None and not self._audio_check_task.done():
             return
@@ -3696,7 +3787,7 @@ class TVPlayer:
     def _try_english_audio(self, generation: int, expected_mrl: str):
         """Native calls run on a worker, never a Discord or VLC callback thread."""
         with self._vlc_lock, contextlib.ExitStack() as resources:
-            if generation != self._audio_check_generation or self.current_media_kind != MEDIA_KIND_SHOW or self.player is None:
+            if generation != self._audio_check_generation or self.current_media_kind not in {MEDIA_KIND_SHOW, MEDIA_KIND_STREAM} or self.player is None:
                 return "stale", expected_mrl
             media = self.player.get_media()
             if media is None:
@@ -3709,10 +3800,13 @@ class TVPlayer:
                 return "stale", expected_mrl
             tracks = audio_tracks.read_tracks(vlc, media, self.player)
             current_id = self.player.audio_get_track()
-            selected = audio_tracks.choose_english(tracks, current_id)
+            english_enabled = settings.english_audio
+            selected = (audio_tracks.choose_english(tracks, current_id) if english_enabled
+                        else next((track for track in tracks if track.id >= 0), None))
+            preference = "English" if english_enabled else "first available"
             if selected is None:
                 return "pending", mrl
-            if generation != self._audio_check_generation or self.current_media_kind != MEDIA_KIND_SHOW:
+            if generation != self._audio_check_generation or self.current_media_kind not in {MEDIA_KIND_SHOW, MEDIA_KIND_STREAM}:
                 return "stale", mrl
             current_media = self.player.get_media()
             if current_media is not None:
@@ -3720,10 +3814,10 @@ class TVPlayer:
             if current_media is None or audio_tracks.text(current_media.get_mrl()) != mrl:
                 return "stale", mrl
             if selected.id == current_id:
-                log.info("[Audio] English already selected: track %s (%s)", selected.id, selected.label or selected.language)
+                log.info("[Audio] %s audio already selected: track %s (%s)", preference, selected.id, selected.label or selected.language)
                 return "selected", mrl
             if self.player.audio_set_track(selected.id) == 0:
-                log.info("[Audio] Selected English track %s (%s)", selected.id, selected.label or selected.language)
+                log.info("[Audio] Selected %s audio track %s (%s)", preference, selected.id, selected.label or selected.language)
                 return "selected", mrl
             return "rejected", mrl
 
@@ -3731,7 +3825,7 @@ class TVPlayer:
         mrl = ""
         last_error = ""
         for attempt in range(20):
-            if generation != self._audio_check_generation or self.current_media_kind != MEDIA_KIND_SHOW:
+            if generation != self._audio_check_generation or self.current_media_kind not in {MEDIA_KIND_SHOW, MEDIA_KIND_STREAM}:
                 return
             try:
                 result, mrl = await asyncio.to_thread(self._try_english_audio, generation, mrl)
@@ -3745,21 +3839,22 @@ class TVPlayer:
                     self._audio_check_complete = True
                 return
             if result == "rejected":
-                last_error = "VLC rejected the English track change"
+                last_error = "VLC rejected the audio preference change"
             if attempt < 19:
                 await asyncio.sleep(0.5)
-        if generation == self._audio_check_generation and self.current_media_kind == MEDIA_KIND_SHOW:
+        if generation == self._audio_check_generation and self.current_media_kind in {MEDIA_KIND_SHOW, MEDIA_KIND_STREAM}:
             self._audio_check_complete = True
-            log.info("[Audio] Keeping existing audio: %s", last_error or "no identifiable English track became available")
+            log.info("[Audio] Keeping existing audio: %s", last_error or "no matching audio track became available")
 
-    def _begin_playback_attempt(self) -> int:
+    def _begin_playback_attempt(self, *, reuse_token: bool = False) -> int:
         """Start a new media attempt and invalidate stale VLC error callbacks."""
         self._cancel_local_error_stable_reset()
         self._cancel_audio_selection()
         if self._restore_task and not self._restore_task.done():
             self._restore_task.cancel()
         self._restore_task = None
-        self._playback_token += 1
+        if not reuse_token:
+            self._playback_token += 1
         self._backward_seek_generation += 1
         self._backward_seek_pending = False
         self._backward_seek_failed = False
@@ -3989,11 +4084,14 @@ class TVPlayer:
                 seek_generation = self._backward_seek_generation
                 if (
                     self._stremio_completion_token != playback_token
-                    and self.submitted_stremio_state() == vlc.State.Ended
+                    and self._stream_handoff_token != playback_token
+                    and (self.gf2_replay is not None or self.submitted_stremio_state() is not None)
+                    and self.player is not None
+                    and self.player.get_state() == vlc.State.Ended
                 ):
                     self._dispatch(
                         self._handle_end_reached(playback_token, seek_generation, signal="Ended poll"),
-                        "Submitted Stremio completion",
+                        "Video completion poll",
                     )
                 await _update_panel_safe()
             except Exception as e:
@@ -4110,9 +4208,6 @@ class TVPlayer:
         episodes_snapshot: List[Path],
         episode_index: int,
     ) -> None:
-        if introdb_tools is None:
-            return
-
         # Let VLC report duration first; TheIntroDB can use it for better matching.
         duration_ms = 0
         for _ in range(8):
@@ -4126,23 +4221,42 @@ class TVPlayer:
                 break
             await asyncio.sleep(0.5)
 
-        try:
-            lookup = await asyncio.to_thread(
-                introdb_tools.get_segments_for_episode,
-                show_name,
-                episode_path,
-                episodes_snapshot,
-                episode_index,
-                duration_ms,
-            )
-        except Exception as e:
-            log.debug("TheIntroDB lookup failed for %s: %s", episode_path, e)
-            return
+        lookup = {}
+        if introdb_tools is not None:
+            try:
+                lookup = await asyncio.to_thread(
+                    introdb_tools.get_segments_for_episode,
+                    show_name,
+                    episode_path,
+                    episodes_snapshot,
+                    episode_index,
+                    duration_ms,
+                )
+            except Exception as e:
+                log.debug("TheIntroDB lookup failed for %s: %s", episode_path.name, e)
 
         if not self._introdb_same_episode(token, show_name, episode_path, episode_index):
             return
 
         segments = lookup.get("segments") if isinstance(lookup, dict) else []
+        local_roots = [x["path"] for x in TV_LIBRARY_ROOTS if isinstance(x, dict) and x.get("path")]
+        def actual_mrl():
+            with self._vlc_lock:
+                media = self.player.get_media() if self.player is not None else None
+                return media.get_mrl() if media is not None else ""
+        if duration_ms > 0 and not getattr(self, "current_online_episode", None):
+            try:
+                local_markers = await asyncio.to_thread(
+                    intro_local_policy.automatic_markers, episode_path, local_roots, actual_mrl(),
+                    show_name, duration_ms, lookup, self._introdb_segment_enabled,
+                )
+            except Exception:
+                log.debug("IntroFinder evidence unavailable for current episode", exc_info=True)
+                local_markers = []
+            if not self._introdb_same_episode(token, show_name, episode_path, episode_index):
+                return
+            segments = (segments if isinstance(segments, list) else []) + local_markers
+
         if not isinstance(segments, list) or not segments:
             reason = str(lookup.get("reason") or "no_segments") if isinstance(lookup, dict) else "no_segments"
             log.debug("TheIntroDB: no skip segments for %s (%s)", episode_path.name, reason)
@@ -4198,6 +4312,41 @@ class TVPlayer:
                 if end_ms is not None and current_ms >= max(start_ms, end_ms - 250):
                     continue
 
+                if segment.get("source") == "local_audio_fallback":
+                    target_ms = intro_local_policy.seek_target(
+                        segment, current_ms, length_ms, duration_ms, self.nav_guard_active()
+                    )
+                    if target_ms is None:
+                        continue
+                    mrl = actual_mrl()
+                    if not await asyncio.to_thread(intro_local_policy.still_eligible, episode_path, local_roots, mrl, segment):
+                        continue
+                    async with player_lock:
+                        if (
+                            not self._introdb_same_episode(token, show_name, episode_path, episode_index)
+                            or self.is_paused()
+                            or getattr(self, "current_online_episode", None)
+                            or not self._introdb_segment_enabled(seg_type)
+                            or actual_mrl() != mrl
+                        ):
+                            return
+                        with self._vlc_lock:
+                            if self.player is None:
+                                return
+                            target_ms = intro_local_policy.seek_target(
+                                segment, int(self.get_time_ms()), int(self.get_length_ms()),
+                                duration_ms, self.nav_guard_active(),
+                            )
+                            if target_ms is None:
+                                continue
+                            self._introdb_skipped_segment_keys.add(segment_key)
+                            self.player.set_time(target_ms)
+                    log.info("IntroFinder auto-skipped %s for %s to %s",
+                             seg_type, episode_path.name, format_ms(target_ms))
+                    save_state(self)
+                    await _update_panel_safe()
+                    break
+
                 if seg_type in {"intro", "recap"}:
                     if end_ms is None:
                         continue
@@ -4247,6 +4396,7 @@ class TVPlayer:
         self.current_online_episode = None
         self.resume_online_episode = None
         self.online_continuation_paused = False
+        self.gf2_replay = None
         self.current_media_kind = MEDIA_KIND_SHOW
         self.current_show = None
         self.current_stream_category = None
@@ -4284,13 +4434,14 @@ class TVPlayer:
         self._cancel_spotify_end_task()
         self._cancel_stream_start_watchdog()
         self._cancel_panel_progress_updates()
-        self._stop_youtube_remux_bridge()
+        self._stop_youtube_remux_bridge(keep_gf2_download=True)
         self._stop_spotify_browser()
         spotify_tools.close_current_karaoke()
 
         try:
             async with player_lock:
                 self._save_current_show_bookmark()
+                self._playback_token += 1
                 self._cancel_pending_ui_tasks()
                 try:
                     if self.list_player is not None:
@@ -4304,6 +4455,7 @@ class TVPlayer:
                 except Exception:
                     pass
 
+                self._discard_gf2_download()
                 self._ensure_vlc(stream_mode=False)
                 self._clear_resume_state()
                 self._reset_to_idle_state()
@@ -4327,45 +4479,64 @@ class TVPlayer:
                 log.warning("Could not resume online show: %s", exc)
                 return False
         show_name = self.resume_show_name
-        if not show_name:
+        if not show_name or self._restoring_interrupted_show:
             return False
 
-        shows = get_shows()
-        if show_name not in shows:
-            log.warning("[Resume] Saved show '%s' is no longer in the library", show_name)
-            self._clear_resume_state()
-            save_state(self)
+        episodes = get_shows().get(show_name, [])
+        episode_index = max(0, min(self.resume_episode_index, len(episodes) - 1))
+        saved_path = self.resume_episode_path
+        if saved_path:
+            episode_index = next((idx for idx, episode in enumerate(episodes)
+                                  if self._episode_error_key(episode) == saved_path), -1)
+        if not episodes or episode_index < 0:
+            self.last_error = f"The interrupted episode of {show_name} is unavailable."
+            log.warning("[Resume] %s", self.last_error)
             return False
 
-        episodes = shows[show_name]
-        if not episodes:
-            log.warning("[Resume] Saved show '%s' has no episodes", show_name)
-            self._clear_resume_state()
-            save_state(self)
-            return False
+        position_ms = self.resume_position_ms
+        expected_token = self._playback_token
+        async with player_lock:
+            if expected_token != self._playback_token or self._restoring_interrupted_show:
+                return False
+            self._restoring_interrupted_show = True
+            self.shuffle_mode = self.resume_shuffle_mode
+            try:
+                loaded = await asyncio.to_thread(self.load_show, show_name, episodes, start_index=episode_index)
+            except Exception as exc:
+                self.last_error = str(exc)
+                loaded = False
+            resume_token = self._playback_token
+            task = self.restore_position(position_ms, bookmark=True, confirm=True) if loaded else None
 
-        ep_index = max(0, min(self.resume_episode_index, len(episodes) - 1))
-        pos_ms = max(0, self.resume_position_ms)
-        shuffle_mode = self.resume_shuffle_mode if self.resume_shuffle_mode in VALID_SHUFFLE_MODES else SHUFFLE_OFF
-
-        log.info(
-            "[Resume] Returning from ended YouTube video to %s ep %d at %s",
-            show_name,
-            ep_index + 1,
-            format_ms(pos_ms),
-        )
+        try:
+            restored = bool(task and await task)
+        except asyncio.CancelledError:
+            if resume_token != self._playback_token:
+                return False
+            raise
+        except Exception as exc:
+            self.last_error = str(exc)
+            restored = False
+        finally:
+            self._restoring_interrupted_show = False
 
         async with player_lock:
-            self.shuffle_mode = shuffle_mode
-            self.load_show(show_name, episodes, start_index=ep_index)
-            if pos_ms > 0:
-                self.restore_position(pos_ms)
+            if resume_token != self._playback_token:
+                return False
+            if not restored:
+                error = self.last_error or f"Could not restore {show_name} at {format_ms(position_ms)}."
+                self._playback_token += 1
+                await asyncio.to_thread(self._stop_vlc_media)
+                self._reset_to_idle_state()
+                self.last_error = error
+                save_state(self)
+                log.warning("[Resume] %s", error)
+                return False
 
-        log_history(show_name, episodes[ep_index].stem, ep_index, "restore", user="Auto")
-        self._clear_resume_state()
-        self._stream_started_at = 0.0
-        self._ignore_stream_end_until = 0.0
-        save_state(self)
+            self._clear_resume_state()
+            save_state(self)
+        log_history(show_name, episodes[episode_index].stem, episode_index, "restore", user="Auto")
+        log.info("[Resume] Returned to %s episode %d at %s", show_name, episode_index + 1, format_ms(position_ms))
         return True
 
     def _build_instance(self, stream_mode: bool = False, normalize: bool = False) -> vlc.Instance:
@@ -4945,6 +5116,10 @@ class TVPlayer:
         if position < 0:
             return
         payload = session.progress(position)
+        try:
+            stremio_progress(session.token, session.sequence)
+        except OSError:
+            log.exception("Could not persist Stremio progress")
         duration = self.player.get_length()
         if duration > 0:
             payload["duration_ms"] = duration
@@ -5004,19 +5179,7 @@ class TVPlayer:
                 self._save_gf3_progress(session)
 
     async def finish_gf3(self, session, *, save=False):
-        async with player_lock:
-            if self.gf3_session is not session:
-                return
-            if save:
-                self._save_gf3_progress(session, final=True)
-            self.gf3_session = None
-            self._playback_token += 1
-            self._cancel_stream_start_watchdog()
-            if self.player is not None:
-                self.player.stop()
-        if not await self._play_next_queue_item(resume_previous=True):
-            await self.stop_everything(clear_queue_items=False)
-        await _update_panel_safe()
+        await self._finish_stream(self._playback_token, gf3_session=session, save_gf3=save)
 
     async def advance_gf3_episode(self, session, expected_token):
         if (session is not self.gf3_session or expected_token is None
@@ -5075,12 +5238,19 @@ class TVPlayer:
                     session.ready = episode["position_ms"] == 0
                     self._gf3_background(self._monitor_gf3(session, token, self.player))
             if episode is None:
+                if action == "current":
+                    self.gf3_notice = f"{session.title}: no episode available. Playlist retained."
                 await self.finish_gf3(session)
             else:
                 await _update_panel_safe()
         except Exception as exc:
             if self.gf3_session is session:
                 detail = str(exc) if isinstance(exc, gf3_show.ShowError) else type(exc).__name__
+                if detail in ("current returned HTTP 404", "current returned HTTP 410"):
+                    try:
+                        stremio_progress(session.token, session.sequence, expired=True)
+                    except OSError:
+                        log.exception("Could not record expired Stremio session")
                 log.warning("[GF3] %s request failed: %s", action, detail)
                 self.gf3_notice = f"{session.title}: {action} {after or failed or ''} failed ({detail})."
                 await self.finish_gf3(session)
@@ -5094,17 +5264,14 @@ class TVPlayer:
             if not identity:
                 self.gf3_notice = "Invalid saved Goonflix show."
                 return False
-            session = gf3_show.Session(*identity, sequence=item.get("sequence", 0), stale=item.get("stale", False))
+            session = gf3_show.Session(*identity, sequence=stremio_progress(identity[0], item.get("sequence", 0)), stale=item.get("stale", False))
             async with player_lock:
                 self.begin_stream_loading(USER_STREAMS_CATEGORY, session.title, "", gf2_media.DIRECT)
-                if self.list_player and self.list_player.is_playing():
-                    self.list_player.stop()
-                if self.player:
-                    self.player.stop()
                 self.gf3_session = session
                 self.current_stream_name = self.current_stream_title = session.title
                 self.gf3_notice = ""
                 save_state(self)
+            self._dispatch(_update_panel_safe(), "GF playlist loading")
             await self._resolve_gf3(session)
             return True
         if item.get("online_episode"):
@@ -5122,8 +5289,10 @@ class TVPlayer:
                 log.warning("[Queue] Skipping queued stream with no URL: %s", stream_name)
                 return False
 
+            replay = item.get("gf2_replay")
             if rumble_media.handles(stream_url):
-                playback = await self.start_rumble(stream_category, stream_name, stream_url, recover=False)
+                playback = await self.start_rumble(stream_category, stream_name, stream_url,
+                                                   recover=False, gf2_replay=replay)
                 self.log_rumble_start(stream_category, stream_name, stream_url, playback, "auto:queue", user)
                 return True
 
@@ -5146,22 +5315,11 @@ class TVPlayer:
 
             log.info("[Queue] Loading stream: %s (%s)", stream_name, source_type or "auto")
 
-            async with player_lock:
-                self.begin_stream_loading(stream_category, stream_name, stream_url, source_type)
-
-            await _update_panel_safe()
-
-            async with player_lock:
-                await asyncio.to_thread(
-                    self.play_stream,
-                    stream_category,
-                    stream_name,
-                    stream_url,
-                    source_type,
-                    prefetched,
-                    spotify_prefetched,
-                    youtube_metadata,
-                )
+            await self.start_stream(
+                stream_category, stream_name, stream_url, source_type,
+                prefetched, spotify_prefetched, youtube_metadata,
+                gf2_replay=replay, recover=False,
+            )
 
             schedule_playlist_buffer(item)
 
@@ -5202,7 +5360,8 @@ class TVPlayer:
         log.info("[Queue] Loading show from queue: %s ep %d", q_show, q_ep + 1)
 
         async with player_lock:
-            self.load_show(q_show, episodes, start_index=q_ep)
+            if not await asyncio.to_thread(self.load_show, q_show, episodes, start_index=q_ep):
+                return False
 
         log_history(q_show, episodes[q_ep].stem, q_ep, "auto:queue", user=user)
         return True
@@ -5271,50 +5430,13 @@ class TVPlayer:
         self.last_error = None
         self._force_fresh_spotify_audio_on_next_start = True
 
-    async def skip_stream_to_next_queued(self) -> bool:
-        """Skip the active stream and immediately play the next queued item.
-
-        This intentionally performs the same cleanup as stop_stream() before
-        loading the next queue item, so Spotify lyrics/browser state cannot
-        survive into a YouTube/direct stream. It does not resume the previous
-        local show when the queue is empty because the Skip button should only
-        advance to the next queued item.
-        """
-        if self.current_media_kind != MEDIA_KIND_STREAM:
-            return False
+    async def skip_stream_to_next_queued(self, expected_token: Optional[int] = None) -> bool:
+        """Skip a standalone stream and take the queue or return to the interrupted show."""
         if self.gf3_session:
             await self.finish_gf3(self.gf3_session, save=True)
             return True
-        if not play_queue:
-            return False
-
-        was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
-
-        self._cancel_stream_start_watchdog()
-        self._stop_spotify_browser()
-        spotify_tools.close_current_karaoke(invalidate_pending=True)
-
-        try:
-            async with player_lock:
-                if self.player is not None:
-                    await asyncio.to_thread(self.player.stop)
-        except Exception:
-            log.exception("VLC stop failed during stream skip")
-
-        if was_spotify_stream:
-            await asyncio.to_thread(self._ensure_vlc, stream_mode=False)
-
-        self._stream_started_at = 0.0
-        self._ignore_stream_end_until = 0.0
-        self.last_error = None
-
-        # Manual Skip is the one case where VB-CABLE can still have the old
-        # song's audio tail when the next Spotify track starts preparing.
-        # Tell the next Spotify lyrics window to wait for a brief quiet reset
-        # before it accepts audio detection as the new song start.
-        self._force_fresh_spotify_audio_on_next_start = True
-
-        return await self._play_next_queue_item(resume_previous=False)
+        token = self._playback_token if expected_token is None else expected_token
+        return await self._finish_stream(token)
 
     def _clear_current_stream_state_after_stop(self) -> None:
         self.current_online_episode = None
@@ -5322,6 +5444,7 @@ class TVPlayer:
         self.online_continuation_paused = False
         """Return the player to local-TV idle state after a stream was stopped."""
         self._ensure_vlc(stream_mode=False)
+        self.gf2_replay = None
         self.current_media_kind = MEDIA_KIND_SHOW
         self.current_show = None
         self.current_stream_category = None
@@ -5341,7 +5464,7 @@ class TVPlayer:
         self._cancel_rumble_request()
         was_spotify_stream = self.current_stream_source_type == STREAM_SOURCE_SPOTIFY
 
-        self._stop_youtube_remux_bridge()
+        self._stop_youtube_remux_bridge(keep_gf2_download=True)
         self._cancel_spotify_end_task()
         self._cancel_stream_start_watchdog()
         self._stop_spotify_browser()
@@ -5354,67 +5477,70 @@ class TVPlayer:
         if was_spotify_stream:
             self._ensure_vlc(stream_mode=False)
 
-    async def stop_stream_and_resume_local(self, *, clear_queue_items: bool = True) -> bool:
-        """Manual Stop for Spotify/YouTube mode: stop the stream and resume the saved local file.
+    def _stop_vlc_media(self) -> None:
+        # A rejected stream start may still have the paused local VLC list attached.
+        for player in (self.list_player, self.player):
+            if player is not None:
+                try:
+                    player.stop()
+                except Exception:
+                    log.warning("VLC could not stop playback", exc_info=True)
 
-        This is intentionally different from the automatic stream-end path. Auto-end
-        can continue queued streams, but a user pressing Stop expects to leave stream
-        mode and return to the last local show/episode they interrupted.
-        """
-        if self.current_media_kind != MEDIA_KIND_STREAM:
-            return False
-
-        source_type = str(self.current_stream_source_type or "").strip().lower()
-        should_resume_local = source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}
-
-        if clear_queue_items:
-            clear_queue(cancel_prefetch=True)
-        else:
-            cancel_queue_prefetch_tasks()
-
-        self._cleanup_current_stream_before_stop()
-        self._cancel_pending_ui_tasks()
-
+    async def _finish_stream(
+        self, expected_token: int, *, advance_queue: bool = True, clear_queue_items: bool = False,
+        gf3_session=None, save_gf3: bool = False, error: Optional[str] = None,
+    ) -> bool:
+        handoff_token = None
         try:
             async with player_lock:
-                if self.player is not None:
-                    self.player.stop()
-        except Exception:
-            pass
+                if (self.current_media_kind != MEDIA_KIND_STREAM
+                        or expected_token != self._playback_token
+                        or self._stream_handoff_token == expected_token
+                        or self.gf3_session is not gf3_session):
+                    return False
 
-        if should_resume_local and await self._resume_previous_local_video():
-            try:
-                channel = await _get_tv_channel_safe()
-                await _repost_panel_safe(channel)
-            except Exception as e:
-                log.warning("Could not repost panel after manual stream stop resume: %s", e)
+                if save_gf3:
+                    self._save_gf3_progress(gf3_session, final=True)
+                self._playback_token += 1
+                handoff_token = self._playback_token
+                self._stream_handoff_token = handoff_token
+                self._cancel_pending_ui_tasks()
+                if clear_queue_items:
+                    clear_queue(cancel_prefetch=True)
+                self._cleanup_current_stream_before_stop()
+                await asyncio.to_thread(self._stop_vlc_media)
+                self._discard_gf2_download()
+                self.gf2_replay = None
+
+            if advance_queue and await self._play_next_queue_item():
+                return True
+            resume_token = self._playback_token
+            if await self._resume_previous_local_video():
+                if error is not None:
+                    self.last_error = error
+                return True
+
+            async with player_lock:
+                if resume_token == self._playback_token and self.current_media_kind == MEDIA_KIND_STREAM:
+                    last_error = self.last_error or error
+                    self._reset_to_idle_state()
+                    self.last_error = last_error
+                    save_state(self)
             return True
+        finally:
+            if handoff_token is not None:
+                if self._stream_handoff_token == handoff_token:
+                    self._stream_handoff_token = None
+                self._dispatch(_update_panel_safe(), "stream handoff")
 
-        self._clear_current_stream_state_after_stop()
-        save_state(self)
-        return True
+    async def stop_stream_and_resume_local(
+        self, *, clear_queue_items: bool = True, expected_token: Optional[int] = None,
+    ) -> bool:
+        token = self._playback_token if expected_token is None else expected_token
+        return await self._finish_stream(token, advance_queue=False, clear_queue_items=clear_queue_items)
 
     async def stop_stream(self) -> bool:
-        if self.current_media_kind != MEDIA_KIND_STREAM:
-            return False
-
-        self._cleanup_current_stream_before_stop()
-
-        try:
-            async with player_lock:
-                if self.player is not None:
-                    self.player.stop()
-        except Exception:
-            pass
-
-        if await self._play_next_queue_item(resume_previous=True):
-            channel = await _get_tv_channel_safe()
-            await _repost_panel_safe(channel)
-            return True
-
-        self._clear_current_stream_state_after_stop()
-        save_state(self)
-        return True
+        return await self._finish_stream(self._playback_token)
 
     def _should_ignore_stream_end(self) -> bool:
         if self.current_media_kind != MEDIA_KIND_STREAM:
@@ -5450,7 +5576,7 @@ class TVPlayer:
         ):
             return None
         try:
-            if not self.gf3_session and urlparse(self.current_stream_original_url or "").hostname != "stremio.xevio.org":
+            if not self.gf3_session and not gf2_media.is_direct_host(urlparse(self.current_stream_original_url or "").hostname):
                 return None
         except ValueError:
             return None
@@ -5458,67 +5584,89 @@ class TVPlayer:
         with self._vlc_lock:
             return self.player.get_state() if self.player is not None else vlc.State.Stopped
 
+    def can_replay_gf2(self) -> bool:
+        return (self.gf2_replay is not None and self.current_media_kind == MEDIA_KIND_STREAM
+                and self.get_length_ms() > 0 and not self.is_current_youtube_live())
+
+    async def set_gf2_replay(self, replay: gf2_media.Replay, mode: str) -> bool:
+        async with player_lock:
+            if self.gf2_replay is not replay or not self.can_replay_gf2() or mode not in gf2_media.REPLAY_MODES:
+                return False
+            replay.mode = mode
+            save_state(self)
+            return True
+
+    async def _replay_gf2_at_end(self, token: int, generation: int) -> bool:
+        async with player_lock:
+            if token != self._playback_token or generation != self._backward_seek_generation:
+                return True
+            replay = self.gf2_replay
+            player = self.player
+            if (replay is None or replay.mode == gf2_media.REPLAY_OFF or player is None
+                    or not self.can_replay_gf2() or player.get_state() != vlc.State.Ended):
+                return False
+
+            if replay.mode == gf2_media.REPLAY_ONCE:
+                replay.mode = gf2_media.REPLAY_OFF
+            replay.replaying = True
+            token = self._begin_playback_attempt()
+            self._stream_started_at = time.monotonic()
+            self._ignore_stream_end_until = 0.0
+            # LibVLC needs an explicit stop after EOF before it can reopen the
+            # same input. Keep the media, HTTP options, and any retained bytes.
+            try:
+                await asyncio.to_thread(player.stop)
+                if await asyncio.to_thread(player.play) == -1:
+                    raise RuntimeError("VLC rejected the replay")
+                self._schedule_stream_start_watchdog(self.current_stream_original_url, self._stream_started_at)
+                save_state(self)
+                log.info("[GF2] Replaying current video")
+                self._dispatch(_update_panel_safe(), "GF2 replay")
+                return True
+            except Exception as exc:
+                log.warning("[GF2] Replay failed: %s", exc)
+        await self._finish_stream(token, error="The GF2 video could not be replayed.")
+        return True
+
     async def _handle_end_reached(self, playback_token=None, seek_generation=None, *, signal="EndReached") -> None:
         token = self._playback_token if playback_token is None else playback_token
         generation = self._backward_seek_generation if seek_generation is None else seek_generation
         await asyncio.sleep(VLC_END_GRACE_SECONDS)
         if token != self._playback_token or generation != self._backward_seek_generation:
             return
-
         if self.current_media_kind == MEDIA_KIND_STREAM:
+            if self._stream_handoff_token == token:
+                return
             if self._backward_seek_pending or self._backward_seek_failed:
                 await _update_panel_safe()
                 return
+
             cache = self._youtube_retained_stream
             if cache is not None and cache.error:
                 self.last_error = f"YouTube playback interrupted: {cache.error}"
-                await _update_panel_safe()
-                return
-            if self._should_ignore_stream_end():
-                await _update_panel_safe()
+                if self.gf2_replay is not None or self.resume_show_name:
+                    await self._finish_stream(token, error=self.last_error)
+                else:
+                    await _update_panel_safe()
                 return
 
-            if self.gf3_session and self.gf3_session.playback != token:
+            state = self.player.get_state() if self.player is not None else None
+            confirmed_end = state == vlc.State.Ended and self._started_playback
+            if state == vlc.State.Paused or (signal == "Ended poll" and not confirmed_end):
                 return
-            stremio_state = self.submitted_stremio_state()
-            if stremio_state is not None:
-                if self._stremio_completion_token == token or stremio_state == vlc.State.Paused:
-                    return
-                if signal == "Ended poll" and stremio_state != vlc.State.Ended:
-                    return
-                if token != self._playback_token or generation != self._backward_seek_generation:
+            if not confirmed_end and self._should_ignore_stream_end():
+                return
+
+            session = self.gf3_session
+            if session is not None:
+                if session.playback != token or self._stremio_completion_token == token:
                     return
                 self._stremio_completion_token = token
-                session = self.gf3_session
-                if session is not None:
-                    if session.playback == token and session.ready:
-                        await self.advance_gf3_episode(session, token)
-                    elif session.playback == token:
-                        self.gf3_notice = f"{session.title}: ended before resume could be verified. Saved bookmark retained."
-                        await self.finish_gf3(session)
-                    return
-                log.info(
-                    "[Submitted Stremio] Completion signal=%s state=%s position_ms=%d duration_ms=%d",
-                    signal, stremio_state, self.get_time_ms(), self.get_length_ms(),
-                )
-                if await self._play_next_queue_item():
-                    outcome = "queue"
-                elif token != self._playback_token or generation != self._backward_seek_generation:
-                    outcome = "playback changed"
-                elif await self._resume_previous_local_video():
-                    outcome = "saved playback"
-                elif token != self._playback_token or generation != self._backward_seek_generation:
-                    outcome = "playback changed"
+                if session.ready:
+                    await self.advance_gf3_episode(session, token)
                 else:
-                    stopped = await self.stop_everything(clear_queue_items=False)
-                    outcome = "idle" if stopped else "stop failed"
-                log.info("[Submitted Stremio] Completion outcome=%s", outcome)
-                if outcome in ("queue", "saved playback"):
-                    channel = await _get_tv_channel_safe()
-                    await _repost_panel_safe(channel)
-                return
-
-            if signal == "Ended poll":
+                    self.gf3_notice = f"{session.title}: ended before resume could be verified. Saved bookmark retained."
+                    await self.finish_gf3(session)
                 return
 
             if self.current_online_episode:
@@ -5527,12 +5675,10 @@ class TVPlayer:
                 await _update_panel_safe()
                 return
 
-            if await self._play_next_queue_item(resume_previous=bool(self.resume_online_episode) or self.current_stream_source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}):
-                channel = await _get_tv_channel_safe()
-                await _repost_panel_safe(channel)
+            if confirmed_end and self.gf2_replay is not None and await self._replay_gf2_at_end(token, generation):
                 return
 
-            await _update_panel_safe()
+            await self._finish_stream(token)
             return
 
         if self._vlc_advanced:
@@ -5627,14 +5773,20 @@ class TVPlayer:
             if (
                 self.current_stream_source_type == STREAM_SOURCE_YOUTUBE
                 and not started
-                and await self._retry_youtube_startup_once("VLC playback error")
+                and not (self.gf2_replay and self.gf2_replay.replaying)
+                and await self._retry_youtube_startup_once("VLC playback error", playback_token)
             ):
+                return
+            if playback_token != self._playback_token:
                 return
             if self.current_online_episode:
                 self.online_continuation_paused = True
                 save_state(self)
             self.last_error = f"VLC error on: {ep_name}"
-            await _update_panel_safe()
+            if not self.current_online_episode and (self.gf2_replay is not None or self.resume_show_name):
+                await self._finish_stream(self._playback_token, error=self.last_error)
+            else:
+                await _update_panel_safe()
             return
 
         # The bounded retry/skip path below is only for local-show episodes.
@@ -5831,6 +5983,7 @@ class TVPlayer:
             return False
 
         self.current_media_kind = MEDIA_KIND_SHOW
+        self.gf2_replay = None
         self.current_stream_category = None
         self.current_stream_name = None
         self.current_stream_title = None
@@ -5853,9 +6006,11 @@ class TVPlayer:
             for ep in episodes:
                 media_mrl = get_episode_playback_mrl(ep)
                 media = self.instance.media_new(media_mrl)
-                media.add_option(":audio-language=eng,en,English")
+                if settings.english_audio:
+                    media.add_option(":audio-language=eng,en,English")
                 media.add_option(":avcodec-hw=none")
                 media.add_option(":no-avcodec-dr")
+                media.add_option(":sub-track=-1")
                 media.add_option(":no-sub-autodetect-file")
                 media_list.add_media(media)
 
@@ -5866,7 +6021,9 @@ class TVPlayer:
             self._stamp_nav()
             self._begin_playback_attempt()
             self._apply_target_volume()
-            if self.list_player.play_item_at_index(self.current_index) == -1:
+            result = self.list_player.play_item_at_index(self.current_index)
+            # Some LibVLC 3 builds return -1 after selecting and opening the item.
+            if result == -1 and self.get_actual_ep_index() != self.current_index:
                 raise RuntimeError("VLC rejected the selected episode")
             self._set_fullscreen()
             self._restart_introdb_skip_monitor()
@@ -5878,6 +6035,8 @@ class TVPlayer:
                 len(episodes),
             )
             self._restart_panel_progress_updates()
+            if not self._restoring_interrupted_show:
+                self._clear_resume_state()
             save_state(self)
 
         except Exception as e:
@@ -5886,12 +6045,19 @@ class TVPlayer:
             return False
         return True
 
-    def _stop_youtube_remux_bridge(self) -> None:
-        """Release a completed/replaced stream's retained video data and producer."""
+    def _discard_gf2_download(self) -> None:
         download = getattr(self, "_gf2_download", None)
         if download is not None:
-            download.cleanup()
             self._gf2_download = None
+            try:
+                download.cleanup()
+            except OSError:
+                log.warning("Could not remove the GF2 temporary download", exc_info=True)
+
+    def _stop_youtube_remux_bridge(self, *, keep_gf2_download: bool = False) -> None:
+        """Release a completed/replaced stream's retained video data and producer."""
+        if not keep_gf2_download:
+            self._discard_gf2_download()
         self._backward_seek_generation += 1
         self._backward_seek_pending = False
         server = self._youtube_remux_server
@@ -6208,64 +6374,68 @@ class TVPlayer:
         except RuntimeError:
             log.warning("Could not schedule Spotify auto-stop: no running event loop")
 
-    async def _retry_youtube_startup_once(self, reason: str) -> bool:
-        original_url = str(self.current_stream_original_url or "").strip()
-        if not original_url or self.current_stream_source_type != STREAM_SOURCE_YOUTUBE:
-            return False
-        if self._started_playback:
-            return False
+    async def _retry_youtube_startup_once(self, reason: str, expected_token: int) -> bool:
+        async with player_lock:
+            if expected_token != self._playback_token or self._stream_handoff_token == expected_token:
+                return False
+            original_url = str(self.current_stream_original_url or "").strip()
+            if not original_url or self.current_stream_source_type != STREAM_SOURCE_YOUTUBE:
+                return False
+            if self._started_playback:
+                return False
 
-        if self._youtube_startup_retry_url != original_url:
-            self._youtube_startup_retry_url = original_url
-            self._youtube_startup_retry_count = 0
+            if self._youtube_startup_retry_url != original_url:
+                self._youtube_startup_retry_url = original_url
+                self._youtube_startup_retry_count = 0
 
-        if self._youtube_startup_retry_count >= YOUTUBE_STARTUP_RETRY_MAX:
-            return False
+            if self._youtube_startup_retry_count >= YOUTUBE_STARTUP_RETRY_MAX:
+                return False
 
-        self._youtube_startup_retry_count += 1
-        attempt = self._youtube_startup_retry_count
-        category = str(self.current_stream_category or self.current_stream_uploader or USER_STREAMS_CATEGORY)
-        stream_name = str(self.current_stream_title or self.current_stream_name or "YouTube Stream")
-        stored_metadata = {
-            "title": str(self.current_stream_title or self.current_stream_name or "").strip(),
-            "uploader": str(self.current_stream_uploader or self.current_stream_category or "").strip(),
-        }
-        stored_metadata = {key: value for key, value in stored_metadata.items() if value}
+            self._youtube_startup_retry_count += 1
+            attempt = self._youtube_startup_retry_count
+            category = str(self.current_stream_category or self.current_stream_uploader or USER_STREAMS_CATEGORY)
+            stream_name = str(self.current_stream_title or self.current_stream_name or "YouTube Stream")
+            stored_metadata = {
+                "title": str(self.current_stream_title or self.current_stream_name or "").strip(),
+                "uploader": str(self.current_stream_uploader or self.current_stream_category or "").strip(),
+            }
+            stored_metadata = {key: value for key, value in stored_metadata.items() if value}
 
-        self._cancel_stream_start_watchdog()
-        try:
-            if self.player is not None:
-                self.player.stop()
-        except Exception:
-            pass
+            self._cancel_stream_start_watchdog()
+            try:
+                if self.player is not None:
+                    self.player.stop()
+            except Exception:
+                pass
 
-        log.warning(
-            "[YouTube Recovery] %s before startup; refreshing signed URLs and retrying (%d/%d): %s",
-            reason,
-            attempt,
-            YOUTUBE_STARTUP_RETRY_MAX,
-            original_url,
-        )
-        self.last_error = None
-
-        try:
-            await asyncio.to_thread(
-                self.play_stream,
-                category,
-                stream_name,
+            log.warning(
+                "[YouTube Recovery] %s before startup; refreshing signed URLs and retrying (%d/%d): %s",
+                reason,
+                attempt,
+                YOUTUBE_STARTUP_RETRY_MAX,
                 original_url,
-                STREAM_SOURCE_YOUTUBE,
-                None,
-                None,
-                stored_metadata,
-                True,
-                self.current_online_episode,
             )
-            return True
-        except Exception as e:
-            self.last_error = f"YouTube retry failed: {e}"
-            log.warning("[YouTube Recovery] Fresh resolve/retry failed: %s", e)
-            return False
+            self.last_error = None
+
+            try:
+                await asyncio.to_thread(
+                    self.play_stream,
+                    category,
+                    stream_name,
+                    original_url,
+                    STREAM_SOURCE_YOUTUBE,
+                    None,
+                    None,
+                    stored_metadata,
+                    True,
+                    self.current_online_episode,
+                    loading_token=expected_token,
+                )
+                return True
+            except Exception as e:
+                self.last_error = f"YouTube retry failed: {e}"
+                log.warning("[YouTube Recovery] Fresh resolve/retry failed: %s", e)
+                return False
 
     def _cancel_stream_start_watchdog(self) -> None:
         task = self._stream_start_watchdog_task
@@ -6311,6 +6481,7 @@ class TVPlayer:
             self._started_playback = True
             return
 
+        playback_token = self._playback_token
         log.warning("[Stream] Startup watchdog: stream did not start within %.1fs: %s", STREAM_STARTUP_WATCHDOG_SECONDS, original_url)
 
         if self.gf3_session is not None:
@@ -6318,12 +6489,15 @@ class TVPlayer:
             await self._recover_gf3(self.gf3_session)
             return
 
-        if self.current_stream_source_type == STREAM_SOURCE_YOUTUBE:
+        if (self.current_stream_source_type == STREAM_SOURCE_YOUTUBE
+                and not (self.gf2_replay and self.gf2_replay.replaying)):
             # This coroutine is the watchdog currently stored in the slot. Clear
             # the slot before play_stream() starts the replacement attempt so it
             # does not cancel the coroutine that is performing the recovery.
             self._stream_start_watchdog_task = None
-            if await self._retry_youtube_startup_once("startup watchdog timeout"):
+            if await self._retry_youtube_startup_once("startup watchdog timeout", playback_token):
+                return
+            if playback_token != self._playback_token:
                 return
 
         if self.current_online_episode:
@@ -6333,24 +6507,29 @@ class TVPlayer:
             await _update_panel_safe()
             return
 
-        self.last_error = "Stream did not start. Trying the next queued item if available."
+        self._stream_start_watchdog_task = None
+        await self._finish_stream(playback_token, error="The stream did not start.")
 
+    async def start_stream(
+        self, category: str, name: str, url: str, source_type: str = "",
+        prefetched=None, spotify_prefetched=None, youtube_metadata=None,
+        *, gf2_replay: Optional[str] = None, recover: bool = True,
+    ) -> Optional[int]:
+        """Start VLC independently of the Discord panel update."""
+        token = None
         try:
-            if self.player is not None:
-                self.player.stop()
+            async with player_lock:
+                token = self.begin_stream_loading(category, name, url, source_type, gf2_replay=gf2_replay)
+                self._dispatch(_update_panel_safe(), "stream loading")
+                return await asyncio.to_thread(
+                    self.play_stream, category, name, url, source_type,
+                    prefetched, spotify_prefetched, youtube_metadata,
+                    gf2_replay=gf2_replay, loading_token=token,
+                )
         except Exception:
-            pass
-
-        resume_previous = self.current_stream_source_type in {STREAM_SOURCE_YOUTUBE, STREAM_SOURCE_SPOTIFY}
-        if await self._play_next_queue_item(resume_previous=resume_previous):
-            try:
-                channel = await _get_tv_channel_safe()
-                await _repost_panel_safe(channel)
-            except Exception as e:
-                log.warning("Could not repost panel after startup watchdog recovery: %s", e)
-            return
-
-        await _update_panel_safe()
+            if recover and token is not None:
+                await self._finish_stream(token, error=self.last_error)
+            raise
 
     def begin_stream_loading(
         self,
@@ -6359,7 +6538,9 @@ class TVPlayer:
         stream_url: str,
         source_type: str = "",
         online_episode: Optional[Dict[str, str]] = None,
-    ) -> None:
+        *,
+        gf2_replay: Optional[str] = None,
+    ) -> int:
         self._cancel_audio_selection()
         self.gf3_session = None
         self._switch_online_context(online_episode)
@@ -6390,6 +6571,7 @@ class TVPlayer:
         self.current_stream_url = None
         self.current_stream_original_url = stream_url
         self.current_stream_source_type = normalized_source_type
+        self.gf2_replay = gf2_media.Replay(gf2_replay) if gf2_replay in gf2_media.REPLAY_MODES else None
         self.last_error = None
         self._vlc_advanced = False
         self._started_playback = False
@@ -6400,6 +6582,7 @@ class TVPlayer:
         self._stamp_nav()
         self._restart_panel_progress_updates()
         save_state(self)
+        return self._playback_token
 
     def _cancel_rumble_request(self) -> None:
         self._rumble_request += 1
@@ -6415,7 +6598,7 @@ class TVPlayer:
                 raise rumble_media.RumbleError("VLC could not open the Rumble stream.")
             return state == vlc.State.Playing and bool(self.player.has_vout())
 
-    async def start_rumble(self, category, name, url, *, recover=True) -> rumble_media.Playback:
+    async def start_rumble(self, category, name, url, *, recover=True, gf2_replay=None) -> rumble_media.Playback:
         self._rumble_request += 1
         request, previous_token = self._rumble_request, self._playback_token
         self.rumble_loading = True
@@ -6428,7 +6611,7 @@ class TVPlayer:
                     raise rumble_media.Superseded("A newer playback request replaced this Rumble selection.")
                 try:
                     token = await asyncio.to_thread(self.play_stream, category, name, url,
-                                                    rumble_playback=playback)
+                                                    rumble_playback=playback, gf2_replay=gf2_replay)
                 except Exception as exc:
                     if self._rumble_startup_token == self._playback_token:
                         token = self._playback_token
@@ -6492,7 +6675,12 @@ class TVPlayer:
         youtube_startup_retry: bool = False,
         online_episode: Optional[Dict[str, str]] = None,
         rumble_playback: Optional[rumble_media.Playback] = None,
+        *,
+        gf2_replay: Optional[str] = None,
+        loading_token: Optional[int] = None,
     ) -> Optional[int]:
+        if loading_token is not None and loading_token != self._playback_token:
+            return None
         if rumble_playback is None and rumble_media.handles(stream_url):
             raise rumble_media.RumbleError("Rumble playback requires a resolved video stream.")
         self._cancel_audio_selection()
@@ -6516,6 +6704,15 @@ class TVPlayer:
                     normalized_source_type = STREAM_SOURCE_YOUTUBE
                 else:
                     normalized_source_type = STREAM_SOURCE_DIRECT
+
+            if not youtube_startup_retry:
+                mode = gf2_replay
+                if mode not in gf2_media.REPLAY_MODES and normalized_source_type in gf2_media.SOURCES:
+                    mode = gf2_media.default_replay(stream_url)
+                if self.gf3_session or self.current_online_episode or mode not in gf2_media.REPLAY_MODES:
+                    self.gf2_replay = None
+                elif self.gf2_replay is None or loading_token is None:
+                    self.gf2_replay = gf2_media.Replay(mode)
 
             if normalized_source_type == STREAM_SOURCE_YOUTUBE and not youtube_startup_retry:
                 self._youtube_startup_retry_count = 0
@@ -6622,10 +6819,7 @@ class TVPlayer:
 
             self._stop_spotify_browser()
             self._recreate_player(stream_mode=True)
-            previous_download = getattr(self, "_gf2_download", None)
-            if previous_download is not None:
-                previous_download.cleanup()
-                self._gf2_download = None
+            self._discard_gf2_download()
 
             if self.instance is None or self.player is None:
                 raise RuntimeError("VLC is not available")
@@ -6702,12 +6896,15 @@ class TVPlayer:
                 media = self._youtube_retained_stream.new_media(self.instance, vlc)
             else:
                 media = self.instance.media_new(playback_url)
+            if settings.english_audio:
+                media.add_option(":audio-language=eng,en,English")
             media.add_option(":input-repeat=0")
             media.add_option(":network-caching=8000")
             media.add_option(":live-caching=8000")
             media.add_option(":file-caching=3000")
             media.add_option(":avcodec-hw=none")
             media.add_option(":no-avcodec-dr")
+            media.add_option(":sub-track=-1")
             media.add_option(":no-sub-autodetect-file")
 
             # Combined YouTube formats still go directly to VLC and need yt-dlp's
@@ -6742,12 +6939,13 @@ class TVPlayer:
             self.episodes = []
             self.current_index = 0
             self._stamp_nav()
-            token = self._begin_playback_attempt()
+            token = self._begin_playback_attempt(reuse_token=loading_token is not None)
             if rumble_playback is not None:
                 self._rumble_startup_token = token
             self._apply_target_volume()
-            if self.player.play() == -1 and rumble_playback is not None:
-                raise rumble_media.RumbleError("VLC rejected the Rumble stream.")
+            if self.player.play() == -1:
+                self._cancel_stream_start_watchdog()
+                raise RuntimeError("VLC rejected the stream.")
             self._set_fullscreen()
 
             log.info(
@@ -6776,6 +6974,7 @@ class TVPlayer:
                 self.current_stream_url = None
                 self.current_stream_original_url = None
                 self.current_stream_source_type = STREAM_SOURCE_DIRECT
+                self.gf2_replay = None
                 self.episodes = []
                 self.current_index = 0
                 log.warning("play_stream restore skipped during startup: %s", e)
@@ -6783,13 +6982,13 @@ class TVPlayer:
             log.error("play_stream failed: %s", e)
             raise
 
-    def restore_position(self, position_ms: int, *, bookmark: bool = False) -> None:
-        if self.current_media_kind == MEDIA_KIND_STREAM:
-            return
-        if position_ms < (1 if bookmark else POSITION_MIN_RESTORE_MS):
-            return
-        if self.player is None:
-            return
+    def restore_position(
+        self, position_ms: int, *, bookmark: bool = False, confirm: bool = False,
+    ) -> Optional[asyncio.Task]:
+        if self.current_media_kind == MEDIA_KIND_STREAM or self.player is None:
+            return None
+        if not confirm and position_ms < (1 if bookmark else POSITION_MIN_RESTORE_MS):
+            return None
 
         if self._restore_task and not self._restore_task.done():
             self._restore_task.cancel()
@@ -6798,28 +6997,49 @@ class TVPlayer:
         episode_index = self.current_index
         player = self.player
 
-        async def _do() -> None:
-            for _ in range(16):
-                await asyncio.sleep(0.5)
-                if token != self._playback_token or self.player is not player:
-                    return
-                if self.current_media_kind != MEDIA_KIND_SHOW:
-                    return
+        def current() -> bool:
+            return (token == self._playback_token and self.player is player
+                    and self.current_media_kind == MEDIA_KIND_SHOW)
+
+        async def _do() -> bool:
+            for _ in range(40 if confirm else 16):
+                await asyncio.sleep(0.2 if confirm else 0.5)
+                if not current():
+                    return False
                 if not self._started_playback:
                     continue
-                if bookmark and (self.get_actual_ep_index() != episode_index or not player.is_seekable()):
+                if bookmark and self.get_actual_ep_index() != episode_index:
                     continue
-                dur = player.get_length()
-                if dur > 0:
-                    if bookmark or position_ms < dur - POSITION_END_MARGIN_MS:
-                        player.set_time(min(position_ms, dur - 1))
-                        log.info("Restored position: %s", format_ms(position_ms))
+                if confirm and position_ms == 0:
+                    return True
+                if bookmark and not player.is_seekable():
+                    continue
+                duration = player.get_length()
+                if duration <= 0:
+                    continue
+                if not bookmark and position_ms >= duration - POSITION_END_MARGIN_MS:
+                    log.info("Saved position near end; starting from the beginning")
+                    return False
+
+                target = min(position_ms, duration - 1)
+                if player.set_time(target) == -1:
+                    continue
+                if confirm:
+                    for _ in range(15):
+                        await asyncio.sleep(0.1)
+                        if not current() or self.get_actual_ep_index() != episode_index:
+                            return False
+                        if abs(player.get_time() - target) <= 1000:
+                            break
                     else:
-                        log.info("Saved position near end — starting from beginning")
-                    return
-            log.warning("Could not restore position — no duration reported")
+                        return False
+                log.info("Restored position: %s", format_ms(target))
+                return True
+            log.warning("Could not restore position; VLC did not report the requested episode as ready")
+            return False
 
         self._restore_task = asyncio.create_task(_do())
+        return self._restore_task
 
     def next_episode(self) -> None:
         if self.current_media_kind == MEDIA_KIND_STREAM:

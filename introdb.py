@@ -821,6 +821,7 @@ def get_segments_for_episode(
     The return value is always a dict with `segments`; empty means there is
     nothing safe to auto-skip.
     """
+    from intro_local_policy import request_identity, current_absence, empty_status
     episode_info = detect_episode_info(show_name, episode_path, episodes, episode_index)
     if not episode_info:
         return {
@@ -843,6 +844,7 @@ def get_segments_for_episode(
     season = int(episode_info["season"])
     episode = int(episode_info["episode"])
     cache_key = _segment_cache_key(ids, season, episode, duration_ms)
+    identity = request_identity(episode_path, show_name, episode_info, cache_key, duration_ms)
 
     with _CACHE_LOCK:
         cache = _read_json_file(SEGMENT_CACHE_FILE, {})
@@ -850,8 +852,12 @@ def get_segments_for_episode(
         if isinstance(cached, dict):
             fetched_at = float(cached.get("fetched_at") or 0.0)
             ttl = SEGMENT_CACHE_OK_SECONDS if cached.get("segments") else SEGMENT_CACHE_EMPTY_SECONDS
-            if _now() - fetched_at < ttl:
+            if 0 <= _now() - fetched_at < ttl and (
+                cached.get("segments") or identity is None or current_absence(cached,identity)
+            ):
                 return {
+                    "negative_evidence": cached.get("negative_evidence"),
+                    "reason": cached.get("reason"),
                     "segments": cached.get("segments") if isinstance(cached.get("segments"), list) else [],
                     "cached": True,
                     "cache_key": cache_key,
@@ -883,6 +889,11 @@ def get_segments_for_episode(
             "episode": episode_info,
         }
 
+    evidence = None
+    if identity is not None and empty_status(status, body, segments) and (
+        identity == request_identity(episode_path, show_name, episode_info, cache_key, duration_ms)
+    ):
+        evidence = {"identity":identity, "status":status}
     with _CACHE_LOCK:
         cache = _read_json_file(SEGMENT_CACHE_FILE, {})
         if not isinstance(cache, dict):
@@ -895,6 +906,7 @@ def get_segments_for_episode(
             "segments": segments,
             "reason": reason,
             "source": "theintrodb",
+            "negative_evidence": evidence,
             "fetched_at": _now(),
         }
         _write_json_file(SEGMENT_CACHE_FILE, cache)
@@ -906,5 +918,6 @@ def get_segments_for_episode(
         "ids": ids,
         "episode": episode_info,
         "reason": reason,
+        "negative_evidence": evidence,
         "source": "theintrodb",
     }
