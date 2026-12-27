@@ -1,5 +1,5 @@
+from bot_env import setting
 import ipaddress
-import os
 import socket
 import subprocess
 import sys
@@ -49,14 +49,9 @@ def default_replay(url: str) -> str:
 MAX_BYTES = 500_000_000
 
 
-def is_direct_host(hostname):
-    configured = os.getenv("GOONFLIX_GF2_DIRECT_HOST", "").strip().lower()
-    return bool(configured and hostname == configured)
-
-
 def source_type(url):
     parsed = urlsplit(url)
-    if is_direct_host(parsed.hostname) or parsed.path.lower().endswith((".mp4", ".mkv", ".webm", ".m3u8")):
+    if parsed.hostname == setting("STREMIO_HOST") or parsed.path.lower().endswith((".mp4", ".mkv", ".webm", ".m3u8")):
         return DIRECT
     return SOCIAL
 

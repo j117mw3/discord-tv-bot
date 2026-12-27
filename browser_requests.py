@@ -1,4 +1,5 @@
 from __future__ import annotations
+from bot_env import setting
 
 import os
 import re
@@ -7,7 +8,7 @@ from collections import OrderedDict, deque
 from urllib.parse import parse_qs, urlsplit
 
 _REQUEST = re.compile(r"GF1_([A-Za-z0-9_-]{11})_([0-9a-f]{32})")
-_DEFAULT_WEBHOOK_ID = ""
+_DEFAULT_WEBHOOK_ID = setting("GOONFLIX_WEBHOOK_IDS")
 _MAX_AGE = 120
 _GF2_DUPLICATE_SECONDS = 600
 _GF2_REQUEST = re.compile(r"GF2_([0-9a-f]{32})")

@@ -1,17 +1,16 @@
 """Goonflix whole-show protocol and per-submission progress."""
+from bot_env import setting
 import asyncio
 from dataclasses import dataclass, field
 import json
-import os
 import re
 import unicodedata
-from urllib.parse import urlsplit
 
 import aiohttp
 
 from browser_requests import gf2_http_url
 
-BASE = os.getenv("GOONFLIX_GF3_BASE_URL", "").strip().rstrip("/")
+BASE = setting("GOONFLIX_GF3_URL")
 REQUEST_TIMEOUT = 50
 RESTORE_ATTEMPTS = 120
 TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,512}")
@@ -52,11 +51,6 @@ class StaleProgress(ShowError):
 async def request(token, action, *, after=None, failed=None, progress=None):
     if not TOKEN.fullmatch(token):
         raise ShowError("Invalid show token")
-    if not BASE or gf2_http_url(BASE) != BASE:
-        raise ShowError("Set GOONFLIX_GF3_BASE_URL before using Stremio")
-    base = urlsplit(BASE)
-    if base.scheme != "https" or base.query or base.fragment:
-        raise ShowError("GOONFLIX_GF3_BASE_URL must be an HTTPS base without a query or fragment")
     url = f"{BASE}/{token}/{action}"
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
     async with aiohttp.ClientSession(timeout=timeout) as client:

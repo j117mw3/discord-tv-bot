@@ -1,33 +1,46 @@
-# Discord TV Bot 9.2.0
+# Discord TV Bot 9.2.2
 
-Sanitized public source package. Private setup and playback data are not included.
+Control VLC playback on a host computer from Discord. Browse local shows, manage queues and use optional YouTube, Spotify and stream integrations.
 
-## What is included
+## Setup
 
-- Discord control panel, VLC playback, queue and bookmark logic, local/network libraries,
-  YouTube and Spotify support, Rumble, and the GF browser extension (1.2.3).
-- 9.1.3 GF playback fixes and the follow-on English audio and subtitle controls.
-- New **Streams → Stremio** browsing for saved shows, seasons and full playlists. The bot
-  keeps playlist sequence and can reconstruct the saved list from that installation's
-  own playback state, queue and history. A fresh copy has no existing playlists.
-- Native loudness-filter source and license, plus the unchanged previously published Linux binary.
-  Build for your VLC/Linux version if the existing binary is not compatible.
-- The public Hell's Kitchen catalog seed with YouTube and TVmaze attribution.
+1. Install Python 3.11 or newer, VLC matching your Python architecture and FFmpeg. Linux audio builds may need PortAudio development headers, Tk and a desktop session.
+2. Create a Discord bot, enable Message Content Intent and invite it to your server with access to the target channel. Use Discord Developer Mode to copy the server and channel IDs.
+3. Run the commands for your operating system from this folder. Copy the template only on first setup.
 
-## Configure a fresh installation
+### Windows PowerShell
 
-Use a separate private runtime directory. Install Python, the workspace virtual environment,
-VLC/LibVLC and FFmpeg for your platform; pip dependencies are in requirements.txt. See
-LINUX_SETUP.txt for Linux prerequisites. Set TV_BOT_TOKEN, TV_GUILD_ID and TV_CHANNEL_ID
-privately in the environment before starting. This snapshot does not auto-load .env.example.
-Make private copies of the example JSON files with their .example suffix removed as needed.
+~~~powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+~~~
 
-GF browser submissions require GOONFLIX_WEBHOOK_IDS. Configure the webhook in the public extension popup; the value stays in your browser.
-Stremio/GF3 requires GOONFLIX_GF3_ENABLED=1 and GOONFLIX_GF3_BASE_URL (a HTTPS service API
-base without an episode token, credentials, or query). Set GOONFLIX_GF2_DIRECT_HOST to the
-bare hostname used for direct Stremio shares if applicable. Optional social overlay service
-settings are listed in .env.example; the server-side companion is not included.
+### Linux
 
-No active settings, Discord credentials, private media endpoints, cookies, session tokens,
-watch history, queue, user profiles, playback caches, packaged ZIPs or compiled files are included.
-Use an existing deployment's private configuration only locally. This copy does not upload anything.
+~~~sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+install -m 600 .env.example .env
+~~~
+
+## Configure and start
+
+Edit **.env** beside bot.py. Set TV_BOT_TOKEN, GUILD_ID, TV_CHANNEL_ID and TV_SHOWS_PATH. Use an absolute media path. Double-quoted values use JSON escapes. Forward slashes work for Windows paths. Nonempty process variables take priority.
+
+For multiple roots, create a private libraries.json file and set the corresponding variables in .env.
+
+~~~json
+{"libraries":[{"name":"Shows","path":"${TV_LIBRARY_1_PATH}","enabled":true}]}
+~~~
+
+Run **run_bot.bat** on Windows or **bash run_bot.sh** on Linux. The host needs access to the desktop where VLC plays.
+
+## Optional integrations
+
+- Set GOONFLIX_WEBHOOK_IDS to comma-separated webhook IDs. Configure your own service endpoints before enabling GF3 or overlays. Private services and the browser extension are separate.
+- Set YOUTUBE_PLAYLIST_IDS to space-separated IDs. The cookie filename is relative to yt/ or can be an absolute path. Use a dedicated browser profile for Spotify.
+- Configure your own streams in private Streams.json. The bot can save playlist additions there. To override a saved URL, use TV_STREAM_ followed by the first 12 uppercase hexadecimal digits of the SHA-256 of its original UTF-8 URL as the variable name in .env.
+- Supply your own intro lookup and TV guide endpoints. The optional native VLC plugin must be built separately using native/Makefile.
+
+Keep credentials, cookies, media libraries and generated state outside version control. RELEASE_MANIFEST.json lists SHA-256 checksums of distributed files except itself.

@@ -1,4 +1,3 @@
-# Install in a virtual environment: python -m pip install -r requirements.txt
 discord.py
 python-vlc
 aiohttp
@@ -14,5 +13,3 @@ Pillow
 requests
 beautifulsoup4
 sounddevice
-pygetwindow; platform_system == "Windows"
-uiautomation; platform_system == "Windows"

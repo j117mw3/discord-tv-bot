@@ -793,6 +793,8 @@ def _history_entry_action(entry: dict[str, Any]) -> str:
 
 
 def _history_entry_stream_url(entry: dict[str, Any]) -> str:
+    if entry.get("gf2_link"):
+        return core.history_replay_url(entry["gf2_link"])
     return str(
         entry.get("stream_original_url")
         or entry.get("stream_url")
@@ -1564,11 +1566,50 @@ async def submit_gf3_show(token: str, title: str, *, saved=False) -> bool:
     return play_now
 
 
+def movie_label(movie):
+    year = movie["year"]
+    return f"{movie['title']} ({year})" if year else movie["title"]
+
+
+async def submit_movie(movie):
+    return await submit_browser_video(
+        movie["url"], "Stremio", source_type=core.gf2_media.source_type(movie["url"]),
+        gf2_replay=core.gf2_media.default_replay(movie["url"]), display_name=movie_label(movie))
+
+
+class MovieSelect(Select):
+    def __init__(self, rows, page):
+        start = page * core.SHOWS_PER_PAGE
+        entries = list(rows.items())[start:start + core.SHOWS_PER_PAGE]
+        options = [discord.SelectOption(label=row["label"][:100], value=key)
+                   for key, row in entries]
+        super().__init__(placeholder="Choose a movie", disabled=not options, row=0,
+                         options=options or [discord.SelectOption(label="No movies yet")])
+
+    async def callback(self, inter):
+        if not await _defer_component_interaction_safely(inter, "Stremio movie"):
+            return
+        movie = core.movie_rows().get(self.values[0])
+        if not movie:
+            message = "This movie is unavailable. Reopen Movies to refresh."
+        else:
+            try:
+                result = await submit_movie(movie)
+                action = "Queued" if result == "queued" else "Starting"
+                message = f"{action} {movie_label(movie)}."
+            except Exception:
+                core.log.warning("Could not play saved movie")
+                message = "Playback failed. The movie is still saved."
+        await inter.followup.send(message, ephemeral=True)
+
+
+
 async def submit_browser_video(
     url: str, added_by: str, *, source_type: str = core.STREAM_SOURCE_YOUTUBE, gf2_replay: Optional[str] = None,
+    display_name: Optional[str] = None,
 ) -> str:
     category = core.USER_STREAMS_CATEGORY
-    name = "YouTube Stream" if source_type == core.STREAM_SOURCE_YOUTUBE else (core.urlparse(url).hostname or "Shared Video")
+    name = display_name or ("YouTube Stream" if source_type == core.STREAM_SOURCE_YOUTUBE else (core.urlparse(url).hostname or "Shared Video"))
     play_now, reserved = await _reserve_stream_start()
     if not play_now:
         _queue_stream_for_later(name, url, added_by, category, source_type, gf2_replay=gf2_replay)
@@ -4001,14 +4042,14 @@ def _stremio_shows(scope=None):
 
 
 def stremio_account_embed():
-    return discord.Embed(title="Stremio", description="Choose Goonflix or Personal playlists.", color=COLOR_BROWSE)
+    return discord.Embed(title="Stremio", description="Choose Goonflix or Personal for series, or Movies for films shared by everyone.", color=COLOR_BROWSE)
 
 
 class StremioAccountView(View):
     def __init__(self, return_page=0):
         super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.return_page = return_page
-        for scope, label in (("goonflix", "Goonflix"), ("personal", "Personal")):
+        for scope, label in (("goonflix", "Goonflix"), ("personal", "Personal"), ("movies", "Movies")):
             button = Button(label=label, style=discord.ButtonStyle.primary, row=0)
             button.callback = self._open(scope)
             self.add_item(button)
@@ -4035,16 +4076,20 @@ class StremioAccountListView(View):
     def __init__(self, scope, page, return_page=0):
         super().__init__(timeout=BROWSER_VIEW_TIMEOUT_SECONDS)
         self.scope, self.return_page = scope, return_page
-        rows = _stremio_shows(scope)
+        movies = scope == "movies"
+        if movies:
+            rows = {key: {"label": movie_label(row)} for key, row in core.movie_rows().items()}
+        else:
+            rows = _stremio_shows(scope)
         size = core.SHOWS_PER_PAGE
         pages = max(1, (len(rows)+size-1)//size)
         self.page = page = max(0,min(page,pages-1))
-        self.add_item(StremioSelect(rows, page, scope=scope))
+        self.add_item(MovieSelect(rows, page) if movies else StremioSelect(rows, page, scope=scope))
         start = page*size
         lines = [f"{i:>2}. **{row['label'][:140]}**"
                  for i,row in enumerate(list(rows.values())[start:start+size],start+1)]
         self.embed = discord.Embed(title=f"Stremio · {scope.title()} · Page {page+1} of {pages}",
-            description="\n".join(lines) or "No saved playlists for this account group.", color=COLOR_BROWSE)
+            description="\n".join(lines) or ("No saved movies yet." if movies else "No saved playlists for this account group."), color=COLOR_BROWSE)
         for label, target in (("⬅", page-1),("➡", page+1),("↩ Stremio", None)):
             if target is not None and not 0<=target<pages:
                 continue
@@ -4100,8 +4145,11 @@ class StremioSeasonView(View):
 
 
 def _stream_count(category):
-    count = len(_stremio_shows()) if category == "Stremio" else len(core.get_streams(category))
-    noun = "show" if category == "Stremio" else "stream"
+    if category == "Stremio":
+        shows, movies = len(_stremio_shows()), len(core.movie_rows())
+        return f"{shows} show{'s' if shows != 1 else ''} · {movies} movie{'s' if movies != 1 else ''}"
+    count = len(core.get_streams(category))
+    noun = "stream"
     return f"{count} {noun}{'s' if count != 1 else ''}"
 
 

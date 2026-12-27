@@ -1,4 +1,5 @@
 """Runtime controls for the optional Linux VLC stream audio filter."""
+from bot_env import setting
 import ctypes
 import mmap
 import os
@@ -16,8 +17,8 @@ class StreamGain:
         self.plugin_dir = None
         if not sys.platform.startswith("linux"):
             return
-        default = Path(__file__).resolve().parent / "native"
-        plugin_dir = Path(os.getenv("GOONFLIX_VLC_PLUGIN_DIR", str(default))).resolve()
+        default = Path(__file__).resolve().parent / setting("TV_NATIVE_FOLDER")
+        plugin_dir = Path(setting("GOONFLIX_VLC_PLUGIN_DIR") or default).resolve()
         plugin = plugin_dir / "libgoonflix_loudness_plugin.so"
         if not plugin.is_file():
             return

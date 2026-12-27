@@ -1,4 +1,5 @@
 from __future__ import annotations
+from bot_env import setting
 
 import importlib.metadata
 import importlib.util
@@ -64,7 +65,7 @@ YOUTUBE_FORMAT_SORT_1080 = f"res:{YOUTUBE_MAX_HEIGHT},codec:avc1:m4a"
 LAST_YTDLP_AUTH_ERROR = ""
 LAST_YTDLP_COOKIE_SOURCE = ""
 YTDLP_AUTH_NEEDED = False
-YTDLP_COOKIES_TXT_CANDIDATES = ["cookies.txt"]
+YTDLP_COOKIES_TXT_CANDIDATES = [setting("YTDLP_COOKIE_FILE")]
 YTDLP_LOGGED_COOKIES_FILE = ""
 
 # A small process gate protects the host from bursts of simultaneous yt-dlp
@@ -542,7 +543,7 @@ def _find_cookies_txt_file() -> Optional[str]:
             if p.is_file():
                 resolved = str(p.resolve())
                 if YTDLP_LOGGED_COOKIES_FILE != resolved:
-                    log.info("yt-dlp will use cookies.txt: %s", resolved)
+                    log.info("Using configured YouTube cookies")
                 YTDLP_LOGGED_COOKIES_FILE = resolved
                 return resolved
         except Exception:

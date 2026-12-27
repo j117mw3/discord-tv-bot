@@ -1,4 +1,5 @@
 from __future__ import annotations
+from bot_env import setting, configured_stream
 import asyncio
 import contextlib
 import json
@@ -23,6 +24,7 @@ import discord
 import vlc
 
 import gf2_media
+from browser_requests import gf2_http_url
 import gf3_show
 import intro_local_policy
 import rumble_media
@@ -217,9 +219,9 @@ def _env_float(name: str, default: float) -> float:
 TV_LIBRARY_ROOTS = platform_runtime.get_tv_library_roots()
 TV_SHOWS_PATH = TV_LIBRARY_ROOTS[0]["path"] if TV_LIBRARY_ROOTS else platform_runtime.get_default_shows_path()
 SPOTIFY_BROWSER_LABEL = platform_runtime.SPOTIFY_BROWSER_LABEL
-BOT_TOKEN = os.getenv("TV_BOT_TOKEN", "")
-GUILD_ID = int(os.getenv("TV_GUILD_ID", "").strip() or 0)
-TV_CHANNEL_ID = int(os.getenv("TV_CHANNEL_ID", "").strip() or 0)
+BOT_TOKEN = setting("TV_BOT_TOKEN")
+GUILD_ID = int(setting("GUILD_ID"))
+TV_CHANNEL_ID = int(setting("TV_CHANNEL_ID"))
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".webm"}
 EPISODES_PER_PAGE = 25
@@ -606,6 +608,14 @@ def _save_history(history: List[Dict]) -> None:
         log.warning("Could not save history: %s", e)
 
 
+GF2_REPLAY_FILE = "gf2_replay_links.json"
+
+
+def history_replay_url(key):
+    links = _read_json_file(GF2_REPLAY_FILE, {})
+    return links.get(key, "") if isinstance(links, dict) else ""
+
+
 def log_history(
     show: str,
     ep_name: str,
@@ -649,6 +659,20 @@ def log_history(
 
     with _json_lock_for(HISTORY_FILE):
         history = load_history()
+        if stream_source_type in gf2_media.SOURCES and (stream_original_url or stream_url):
+            # Keep private playback links out of watch history and its backups.
+            link = entry.pop("stream_original_url", "") or stream_url
+            entry.pop("stream_url", None)
+            key = str(time.time_ns())
+            live = {item.get("gf2_link") for item in history[-(HISTORY_MAX_DISK - 1):] if isinstance(item, dict)}
+            links = _read_json_file(GF2_REPLAY_FILE, {})
+            links = {k: v for k, v in links.items() if k in live} if isinstance(links, dict) else {}
+            links[key] = link
+            try:
+                _atomic_write_json(GF2_REPLAY_FILE, links)
+                entry["gf2_link"] = key
+            except OSError:
+                log.warning("Could not save GF2 replay reference")
         history.append(entry)
         _save_history(history)
     log.debug("[History] %s — %s (%s by %s)", show, ep_name, trigger, user)
@@ -686,6 +710,67 @@ play_queue: List[Dict] = []
 
 
 GF3_ENABLED = os.getenv("GOONFLIX_GF3_ENABLED", "").strip() == "1"
+
+
+MOVIE_FILE = "stremio_movies.json"
+
+
+def movie_record(data):
+    """Accept only explicit movie metadata and validated GF2 playback links."""
+    if not isinstance(data, dict):
+        return None
+    imdb, title, url = (data.get(k) for k in ("imdb", "title", "url"))
+    if not all(isinstance(s, str) for s in (imdb, title, url)):
+        return None
+    if not re.fullmatch(r"tt[0-9]{7,12}", imdb):
+        return None
+    if gf2_http_url(url) != url:
+        return None
+    title = " ".join(title.split())
+    if not title or "://" in title or any(unicodedata.category(c) in {"Cc", "Cs"} for c in title):
+        return None
+    year = data.get("year")
+    if year is not None and (type(year) is not int or not 1000 <= year <= 9999):
+        return None
+    title = title[:180].translate({ord(c): ord(c) + 0xfee0 for c in r"*_~`|[]<>@/\#"})
+    return dict(imdb=imdb, title=title, year=year, url=url)
+
+
+def movie_submission(content):
+    if not isinstance(content, str) or len(content) > 2000:
+        return None
+    try:
+        data = json.loads(content)
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(data, dict) or type(data.get("v")) is not int
+            or data["v"] != 1 or data.get("type") != "movie"):
+        return None
+    return movie_record(data)
+
+
+def movie_rows():
+    data = _read_json_file(MOVIE_FILE, {})
+    if not isinstance(data, dict):
+        return {}
+    return {key: movie for key, row in data.items()
+            if (movie := movie_record(row)) and movie["imdb"] == key}
+
+
+def save_movie(movie, message_id):
+    # Discord snowflakes order submissions even if deletion retries finish out of order.
+    with _json_lock_for(MOVIE_FILE):
+        rows = _read_json_file(MOVIE_FILE, {})
+        if not isinstance(rows, dict):
+            raise ValueError("Invalid movie library")
+        key = movie["imdb"]
+        old = rows.get(key)
+        if isinstance(old, dict) and int(old.get("message_id", 0)) >= message_id:
+            return
+        rows[key] = dict(movie, message_id=message_id)
+        _atomic_write_json(MOVIE_FILE, rows)
+
+
 
 
 STREMIO_FILE = "stremio_playlists.json"
@@ -1453,7 +1538,7 @@ def is_youtube_playlist_in_streams(playlist_url: str) -> bool:
     if not isinstance(raw, dict):
         return False
 
-    return _playlist_exists_in_items(raw.get(YOUTUBE_PLAYLISTS_CATEGORY, []), playlist_url)
+    return _playlist_exists_in_items([configured_stream(row) for row in raw.get(YOUTUBE_PLAYLISTS_CATEGORY, [])], playlist_url)
 
 
 def add_youtube_playlist_to_streams(name: str, url: str, added_by: str) -> bool:
@@ -1483,7 +1568,7 @@ def add_youtube_playlist_to_streams(name: str, url: str, added_by: str) -> bool:
         items = []
         raw[YOUTUBE_PLAYLISTS_CATEGORY] = items
 
-    if _playlist_exists_in_items(items, playlist_url):
+    if _playlist_exists_in_items([configured_stream(row) for row in items], playlist_url):
         load_streams_cache()
         return False
 
@@ -2366,7 +2451,7 @@ def load_streams_cache() -> None:
 
             parsed: List[Dict[str, Any]] = []
             for item in items:
-                normalized = _normalize_stream_item(item)
+                normalized = _normalize_stream_item(configured_stream(item))
                 if normalized is not None:
                     parsed.append(normalized)
 
@@ -3441,7 +3526,7 @@ def _get_local_ipv4_for_youtube() -> str:
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         # UDP connect chooses the outbound interface without sending traffic.
-        sock.connect(("8.8.8.8", 53))
+        sock.connect((setting("YOUTUBE_ROUTE_HOST"), 53))
         value = str(sock.getsockname()[0] or "").strip()
         if value and value != "0.0.0.0":
             _YOUTUBE_LOCAL_IPV4_CACHE = value
@@ -5576,7 +5661,7 @@ class TVPlayer:
         ):
             return None
         try:
-            if not self.gf3_session and not gf2_media.is_direct_host(urlparse(self.current_stream_original_url or "").hostname):
+            if not self.gf3_session and urlparse(self.current_stream_original_url or "").hostname != setting("STREMIO_HOST"):
                 return None
         except ValueError:
             return None
@@ -6482,7 +6567,7 @@ class TVPlayer:
             return
 
         playback_token = self._playback_token
-        log.warning("[Stream] Startup watchdog: stream did not start within %.1fs: %s", STREAM_STARTUP_WATCHDOG_SECONDS, original_url)
+        log.warning("[Stream] Startup watchdog: stream did not start within %.1fs", STREAM_STARTUP_WATCHDOG_SECONDS)
 
         if self.gf3_session is not None:
             self._stream_start_watchdog_task = None
@@ -6962,7 +7047,8 @@ class TVPlayer:
             if gf2_download is not None:
                 gf2_download.cleanup()
                 self._gf2_download = None
-            self.last_error = str(e)
+            private = source_type in gf2_media.SOURCES
+            self.last_error = "GF2 video playback failed." if private else str(e)
             restore_like_startup = _startup_restore_matches_saved_stream(category, stream_name, stream_url, source_type)
             if restore_like_startup and not self.current_online_episode and rumble_playback is None:
                 self.current_media_kind = MEDIA_KIND_SHOW
@@ -6977,8 +7063,10 @@ class TVPlayer:
                 self.gf2_replay = None
                 self.episodes = []
                 self.current_index = 0
-                log.warning("play_stream restore skipped during startup: %s", e)
+                log.warning("play_stream restore skipped during startup: %s", self.last_error)
                 return
+            if private:
+                raise RuntimeError(self.last_error) from None
             log.error("play_stream failed: %s", e)
             raise
 

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from bot_env import setting
 
 import os
 import platform
@@ -40,7 +41,7 @@ def _is_truthy_config_value(value: Any) -> bool:
 def library_requires_mount(library: Dict[str, Any]) -> bool:
     """Return True when a library root should only count while mounted.
 
-    This is meant for SMB/NAS/network-drive mount points such as /mnt/Shows.
+    This is meant for SMB/NAS/network-drive mount points such as /media/example.
     If the Windows PC/NAS is turned off, the mount disappears or becomes
     inaccessible, and the library watcher can remove those shows from the bot.
     """
@@ -70,7 +71,7 @@ def library_playback_url_base(library: Dict[str, Any]) -> str:
 
     This lets a mounted cloud library be scanned through its local mount path
     while VLC plays the matching public URL. Example:
-        path: /mnt/BBShows
+        path: /media/example
         playback_url_base: https://storage.example.com/Shows/
 
     If no value is configured, the bot plays files by their local/mounted path.
@@ -208,6 +209,13 @@ def _libraries_from_json_file() -> List[Dict[str, Any]]:
     try:
         with open(config_path, encoding="utf-8") as f:
             raw = json.load(f)
+        if isinstance(raw, dict):
+            for entry in raw.get("libraries", []):
+                if isinstance(entry, dict):
+                    for field in ("path", "playback_url_base"):
+                        value = entry.get(field)
+                        if isinstance(value, str) and value.startswith("$" + "{TV_LIBRARY_") and value.endswith("}"):
+                            entry[field] = setting(value[2:-1])
     except Exception:
         return []
 
@@ -279,7 +287,7 @@ def get_tv_library_roots() -> List[Dict[str, Any]]:
     4. OS default (C:\\Shows on Windows, ~/Videos on Linux).
 
     Each library root is a dict with name, path, and source. The paths can be
-    local folders or already-mounted network shares such as /mnt/Shows.
+    local folders or already-mounted network shares such as /media/example.
     Optional playback_url_base lets a mounted/cloud library browse locally but
     play through a public/CDN URL.
     """
@@ -327,9 +335,9 @@ def get_default_shows_path() -> str:
         return str(Path(override).expanduser())
 
     if IS_WINDOWS:
-        return r"C:\Shows"
+        return setting("TV_WINDOWS_SHOWS_PATH")
 
-    return str(Path.home() / "Videos")
+    return str(Path.home() / setting("TV_DEFAULT_SHOWS_FOLDER"))
 
 
 def _run_quiet(cmd: list[str], timeout: float = 2.5) -> bool:

@@ -1,5 +1,6 @@
 """Metadata-only online shows. No media files or expiring playback URLs are stored."""
 from __future__ import annotations
+from bot_env import setting
 
 import copy
 import json
@@ -17,31 +18,8 @@ log = logging.getLogger("tv_bot.online")
 ROOT = Path(__file__).resolve().parent
 SHOW_ID = "hells-kitchen-us"
 SHOW_NAME = "Hell's Kitchen"
-CHANNEL_ID = "UCt1fxPc6KaOeMxdhtUcEEEA"
-PLAYLIST_IDS = """
-PL4eV63y2JNDHuv-nZYPClsuBTbv5WgNgy
-PL4eV63y2JNDGXBdJDfXkImw-eNeTihdjx
-PL4eV63y2JNDFvzic4KceEJ8V34OO8rZlO
-PL4eV63y2JNDHY4BrDwGjClm39HSCwGADI
-PL4eV63y2JNDGurbkZIAnpXQtnm7ufJeOk
-PL4eV63y2JNDGBL3Q6xBggRy1xaCASUFdt
-PL4eV63y2JNDEOK7h_iBbOkgR30yDxqlZ6
-PL4eV63y2JNDExrf3bpZtV3HLgTOMQoNQr
-PL4eV63y2JNDHhjDG0bhftZluCmeqr8gfa
-PL4eV63y2JNDGYJIi9djRN9R4l9bepf_v8
-PL4eV63y2JNDFo34fgLF8eigiPU8Kks4Qm
-PL4eV63y2JNDGd9x09LrUneci3J1PicE50
-PL4eV63y2JNDFG79LN_37LHPjHZZID6aGB
-PL4eV63y2JNDFz2Rs1UFMAtqu2XSLFBWMf
-PL4eV63y2JNDGRylaowhNUc4Lg8pkmdDhj
-PL4eV63y2JNDEeiixNosTCwO0qnYSVEfXt
-PL4eV63y2JNDFLgCQSxjehhAskdQ2XZfxO
-PL4eV63y2JNDHzwZ14CCVQuCD0SQOWLae_
-PL4eV63y2JNDHO9F2LN9PQHTypA47LS2T1
-PL4eV63y2JNDEsiao_5bfKuIydU5N59dJw
-PL4eV63y2JNDG3mg3rj5qPOJIaswzVMtWt
-PL4eV63y2JNDGNRUbK3UV4IAMIiHibXX-b
-""".split()
+CHANNEL_ID = setting("YOUTUBE_CHANNEL_ID")
+PLAYLIST_IDS = setting("YOUTUBE_PLAYLIST_IDS").split()
 
 
 def episode_id(season: int, number: int) -> str:
@@ -240,7 +218,7 @@ class Catalog:
         try:
             if not force and time.time() - self.data.get("refreshed_at", 0) < 86400:
                 return False
-            guide_fetch = guide_fetch or (lambda: json.loads(_request("https://api.tvmaze.com/shows/253/episodes")))
+            guide_fetch = guide_fetch or (lambda: json.loads(_request(setting("TV_GUIDE_URL"))))
             playlist_fetch = playlist_fetch or get_playlist_metadata
             episodes = aired_guide(guide_fetch())
             if not episodes:

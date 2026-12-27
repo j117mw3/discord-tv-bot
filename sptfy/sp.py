@@ -1,4 +1,5 @@
 from __future__ import annotations
+from bot_env import setting
 
 import json
 import logging
@@ -922,7 +923,7 @@ def _spotify_firefox_profile_dir() -> Path:
     if override:
         profile_dir = Path(override).expanduser()
     else:
-        profile_dir = Path.cwd() / "spotify_firefox_profile"
+        profile_dir = Path.cwd() / setting("SPOTIFY_DEFAULT_PROFILE")
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     return profile_dir
@@ -950,7 +951,7 @@ def _open_spotify_in_firefox(url: str, auto_close_after_ms: int = 0) -> Dict[str
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        log.info("Opened Spotify in Firefox using profile: %s", profile_dir)
+        log.info("Using configured Spotify browser profile")
 
         browser_info: Dict[str, Any] = {
             "browser": "firefox",

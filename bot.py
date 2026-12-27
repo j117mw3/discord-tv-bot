@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+import bot_env  # Load private settings before importing the bot modules.
 import asyncio
 import time
 from typing import Any, Coroutine, Optional
@@ -730,6 +730,23 @@ async def _handle_browser_request(message: discord.Message, request_id: str, url
         await update_panel()
         return
 
+    if gf2 and message.content.lstrip().startswith("{"):
+        movie = core.movie_submission(message.content)
+        if movie is None:
+            core.log.warning("Rejected invalid GF2 movie request %s", request_id)
+            return
+        try:
+            core.save_movie(movie, message.id)
+        except (OSError, ValueError, TypeError):
+            core.log.exception("Could not save Stremio movie")
+        try:
+            await ui.submit_movie(movie)
+        except Exception:
+            core.log.warning("Could not play Stremio movie")
+            core.tv.last_error = "Could not play the submitted movie."
+            await update_panel()
+        return
+
     if url is None:
         core.tv.last_error = "GF2 requires one HTTP or HTTPS video URL."
         await update_panel()
@@ -745,7 +762,7 @@ async def _handle_browser_request(message: discord.Message, request_id: str, url
             result = await ui.submit_browser_video(url, "GF share", source_type=source_type, **replay)
         core.log.info("GF request %s: %s", request_id, result)
     except Exception:
-        core.log.exception("Could not play GF request %s", request_id)
+        core.log.warning("Could not play GF request %s", request_id)
         if gf2 and not core.tv.last_error:
             core.tv.last_error = "Could not play the shared video."
             await update_panel()
@@ -794,12 +811,9 @@ async def on_error(event: str, *args, **kwargs) -> None:
 def main() -> None:
     if not core.BOT_TOKEN:
         raise RuntimeError(
-            "BOT_TOKEN is empty. Set TV_BOT_TOKEN in your environment "
-            "or expose BOT_TOKEN from core.py."
-        )
+            "Set TV_BOT_TOKEN in the private .env beside bot.py."
 
-    if core.TV_CHANNEL_ID <= 0:
-        raise RuntimeError("TV_CHANNEL_ID must be set in the environment")
+        )
 
     bot.run(core.BOT_TOKEN)
 

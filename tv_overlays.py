@@ -1,5 +1,6 @@
 """Playback-scoped social overlays. Provider and display failures are optional."""
 from __future__ import annotations
+from bot_env import setting
 
 import asyncio
 from bisect import bisect_right
@@ -57,8 +58,7 @@ def source_for(url, metadata, settings):
         source = urlsplit(url or "")
         if source.scheme != "https" or source.username or source.password or source.port not in (None, 443):
             return None
-        relay = os.getenv("GOONFLIX_TWITCH_RELAY_HOST", "").strip().lower()
-        if relay and source.hostname == relay and settings.live_chat:
+        if source.hostname == setting("GOONFLIX_SHARE_HOST") and settings.live_chat:
             match = SHARE_ID.fullmatch(source.path)
             if match:
                 return ("chat", match[1])
@@ -240,7 +240,7 @@ class Overlays:
         self.comment_cache = OrderedDict()
         self.preferences = preferences
         self.display = display or OverlayDisplay()
-        endpoint = os.getenv("GOONFLIX_OVERLAY_URL", "").rstrip("/")
+        endpoint = setting("GOONFLIX_OVERLAY_URL").rstrip("/")
         try:
             parsed = urlsplit(endpoint)
             allowed = parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1")
@@ -249,7 +249,7 @@ class Overlays:
             ) else ""
         except ValueError:
             self.endpoint = ""
-        self.token = os.getenv("GOONFLIX_OVERLAY_TOKEN", "")
+        self.token = setting("GOONFLIX_OVERLAY_TOKEN")
         self.chat = Chat()
         self.comments = []
 

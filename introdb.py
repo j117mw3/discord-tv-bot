@@ -1,4 +1,5 @@
 from __future__ import annotations
+from bot_env import setting
 
 """TheIntroDB integration for Discord TV Bot.
 
@@ -23,14 +24,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-THEINTRODB_API_BASE = os.getenv("THEINTRODB_API_BASE", "https://api.theintrodb.org/v3").rstrip("/")
-TVMAZE_API_BASE = os.getenv("TVMAZE_API_BASE", "https://api.tvmaze.com").rstrip("/")
-THEINTRODB_API_KEY = os.getenv("THEINTRODB_API_KEY", "").strip()
+THEINTRODB_API_BASE = setting("THEINTRODB_API_BASE").rstrip("/")
+TVMAZE_API_BASE = setting("TVMAZE_API_BASE").rstrip("/")
+THEINTRODB_API_KEY = setting("THEINTRODB_API_KEY").strip()
 
-IDS_FILE = os.getenv("TV_INTRODB_IDS_FILE", "introdb_show_ids.json")
-SHOW_ID_CACHE_FILE = os.getenv("TV_INTRODB_SHOW_ID_CACHE_FILE", "introdb_show_id_cache.json")
-TVMAZE_EPISODE_CACHE_FILE = os.getenv("TV_INTRODB_TVMAZE_EPISODE_CACHE_FILE", "introdb_tvmaze_episode_cache.json")
-SEGMENT_CACHE_FILE = os.getenv("TV_INTRODB_SEGMENT_CACHE_FILE", "introdb_segments_cache.json")
+IDS_FILE = setting("TV_INTRODB_IDS_FILE")
+SHOW_ID_CACHE_FILE = setting("TV_INTRODB_SHOW_ID_CACHE_FILE")
+TVMAZE_EPISODE_CACHE_FILE = setting("TV_INTRODB_TVMAZE_EPISODE_CACHE_FILE")
+SEGMENT_CACHE_FILE = setting("TV_INTRODB_SEGMENT_CACHE_FILE")
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("TV_INTRODB_TIMEOUT_SECONDS", "8") or 8)
 
 SEGMENT_CACHE_OK_SECONDS = int(float(os.getenv("TV_INTRODB_SEGMENT_CACHE_SECONDS", str(30 * 24 * 3600)) or (30 * 24 * 3600)))
